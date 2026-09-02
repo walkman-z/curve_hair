@@ -96,8 +96,22 @@ def _ensure_profile_in_scene(context, prof):
     return prof.name in context.view_layer.objects
 
 
+def _sync_local_view_membership(space):
+    """把局部视图成员同步为「仅轮廓集合内的物体」。
+    使用 5.2 的 Object.local_view_get/set(space, state)，无需选择状态杂技。"""
+    if space is None or space.type != 'VIEW_3D' or space.local_view is None:
+        return
+    for obj in bpy.context.view_layer.objects:
+        want = is_profile(obj)
+        try:
+            if obj.local_view_get(space) != want:
+                obj.local_view_set(space, want)
+        except RuntimeError:
+            pass
+
+
 def _setup_profile_area_content(context, win, area, prof):
-    """把分割出的 3D 面板设置为：只显示轮廓集合（局部集合）+ 顶视正交 + 编辑模式。"""
+    """把分割出的 3D 面板设置为：局部视图仅含轮廓集合物体 + 顶视正交 + 编辑模式。"""
     region = _view3d_region(area)
     if region is None:
         return
@@ -113,6 +127,7 @@ def _setup_profile_area_content(context, win, area, prof):
         bpy.ops.object.select_all(action='DESELECT')
         prof.select_set(True)
         context.view_layer.objects.active = prof
+        bpy.ops.view3d.localview()
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.ops.view3d.view_axis(type='TOP')          # 正对轮廓 XY 平面
         bpy.ops.view3d.view_selected()                # 聚焦取景
@@ -123,9 +138,7 @@ def _setup_profile_area_content(context, win, area, prof):
             space.overlay.show_axis_y = False
             space.show_region_ui = False              # 收起侧栏/工具栏
             space.show_region_toolbar = False
-            # 集合隔离：该视口只显示轮廓集合，其他物体（新建网格/测试路径等）不可见
-            space.use_local_collection = True
-            space.local_collection = get_profile_collection(context)
+            _sync_local_view_membership(space)
             r3d = space.region_3d
             r3d.view_perspective = 'ORTHO'
             r3d.view_rotation = _TOP_ROT.copy()
@@ -168,12 +181,26 @@ def _profile_guard_timer():
             if loc and (r3d.view_location - Vector(loc)).length > 1e-5:
                 r3d.view_location = Vector(loc)
 
-            # 2) 集合过滤自愈：面板应只显示轮廓集合
-            coll = bpy.data.collections.get(PROFILE_COLLECTION_NAME)
-            if coll is not None:
-                if not space.use_local_collection or space.local_collection != coll:
-                    space.use_local_collection = True
-                    space.local_collection = coll
+            # 2) 局部视图成员自愈：面板内只保留轮廓集合的物体；
+            #    局部视图丢失（撤销等）时用当前轮廓重建
+            if space.local_view is None:
+                if prof is not None and is_profile(prof) \
+                        and _ensure_profile_in_scene(context, prof):
+                    try:
+                        with context.temp_override(window=win, screen=win.screen,
+                                                   area=area, region=region,
+                                                   scene=context.scene,
+                                                   view_layer=context.view_layer):
+                            bpy.ops.object.select_all(action='DESELECT')
+                            prof.select_set(True)
+                            context.view_layer.objects.active = prof
+                            bpy.ops.view3d.localview()
+                            bpy.ops.object.mode_set(mode='EDIT')
+                            area.tag_redraw()
+                    except RuntimeError:
+                        pass
+            else:
+                _sync_local_view_membership(space)
     except Exception:
         _timer_running["v"] = False
         return None  # 异常即停，避免无限刷错
@@ -281,9 +308,12 @@ class CH_OT_profile_close_window(bpy.types.Operator):
                     space.overlay.show_axis_y = True
                     space.show_region_ui = True
                     space.show_region_toolbar = True
-                    space.use_local_collection = False
-                bpy.ops.object.mode_set(mode='OBJECT')
-                bpy.ops.object.select_all(action='DESELECT')
+                    if space.local_view is not None:
+                        bpy.ops.object.mode_set(mode='OBJECT')
+                        bpy.ops.object.select_all(action='DESELECT')
+                        bpy.ops.view3d.localview()          # 退出局部视图（空选）
+                    else:
+                        bpy.ops.object.mode_set(mode='OBJECT')
         except RuntimeError:
             pass
 
