@@ -1,11 +1,12 @@
 """用户测试会话：空场景 + 仅启用本插件 + 演示内容。
 
-用法: blender.exe --python tools/session_setup.py
-注意：本会话基于出厂设置（不加载用户其他扩展），请勿点击“保存偏好设置”。
+必须用以下方式启动（--factory-startup 保证不加载任何用户扩展）:
+    blender.exe --factory-startup --python tools/session_setup.py
+
+注意：不要把本脚本用于普通启动方式——运行时禁用用户扩展可能触发
+第三方扩展（如 CleanPanels）的 unregister 崩溃。
 """
 import bpy
-
-bpy.ops.wm.read_factory_settings(use_empty=True)
 
 MOD = "bl_ext.user_default.curve_hair"
 bpy.ops.preferences.addon_enable(module=MOD)
