@@ -15,6 +15,21 @@ bpy.ops.preferences.addon_enable(module=MOD)
 bpy.ops.curve_hair.profile_new()
 bpy.ops.curve_hair.demo_setup()
 
+# 自测：主场景加一个方块（隔离正常时不应出现在轮廓面板）
+bpy.ops.mesh.primitive_cube_add(size=1.0, location=(5.0, 0.0, 0.0))
+
+# 自测：自动打开轮廓编辑面板（调用两次以验证复用路径不破坏隔离）
+for area in bpy.context.screen.areas:
+    if area.type != 'VIEW_3D':
+        continue
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    with bpy.context.temp_override(area=area, region=region,
+                                   window=bpy.context.window,
+                                   screen=bpy.context.screen):
+        bpy.ops.curve_hair.profile_edit_window()
+        bpy.ops.curve_hair.profile_edit_window()  # 复用/聚焦路径
+    break
+
 # 视口显示与取景
 for area in bpy.context.screen.areas:
     if area.type != 'VIEW_3D':

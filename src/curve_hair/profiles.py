@@ -18,6 +18,18 @@ _TOP_ROT = Quaternion((1.0, 0.0, 0.0, 0.0))
 
 _timer_running = {"v": False}
 
+# 临时调试日志（定位面板隔离问题用，随 v0.7.x 后续版本移除）
+DEBUG_LOG_PATH = r"D:\DEEPSEEK\曲线头发插件\guard_debug.log"
+
+
+def _dbg(msg):
+    try:
+        import time as _t
+        with open(DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(_t.strftime("%H:%M:%S") + " " + msg + "\n")
+    except Exception:
+        pass
+
 
 def is_profile(obj):
     return obj is not None and obj.type == 'CURVE' and obj.get(PROFILE_TAG, False)
@@ -100,14 +112,19 @@ def _sync_local_view_membership(space):
     """把局部视图成员同步为「仅轮廓集合内的物体」。
     使用 5.2 的 Object.local_view_get/set(space, state)，无需选择状态杂技。"""
     if space is None or space.type != 'VIEW_3D' or space.local_view is None:
+        _dbg(f"sync skip: lv={space.local_view if space else 'nospace'}")
         return
+    changed = []
     for obj in bpy.context.view_layer.objects:
         want = is_profile(obj)
         try:
-            if obj.local_view_get(space) != want:
+            cur = obj.local_view_get(space)
+            if bool(cur) != want:
                 obj.local_view_set(space, want)
-        except RuntimeError:
-            pass
+                changed.append(f"{obj.name}:{cur}->{want}")
+        except Exception as e:
+            changed.append(f"{obj.name}:ERR {type(e).__name__} {e}")
+    _dbg(f"sync done changed={changed}")
 
 
 def _setup_profile_area_content(context, win, area, prof):
@@ -127,7 +144,10 @@ def _setup_profile_area_content(context, win, area, prof):
         bpy.ops.object.select_all(action='DESELECT')
         prof.select_set(True)
         context.view_layer.objects.active = prof
-        bpy.ops.view3d.localview()
+        # 注意：局部视图已激活时不能再调 localview()（对唯一成员再切换=退出隔离）
+        if getattr(space, "local_view", None) is None:
+            bpy.ops.view3d.localview()
+        _dbg(f"setup: after localview lv={space.local_view} mode={context.mode}")
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.ops.view3d.view_axis(type='TOP')          # 正对轮廓 XY 平面
         bpy.ops.view3d.view_selected()                # 聚焦取景
@@ -184,6 +204,7 @@ def _profile_guard_timer():
             # 2) 局部视图成员自愈：面板内只保留轮廓集合的物体；
             #    局部视图丢失（撤销等）时用当前轮廓重建
             if space.local_view is None:
+                _dbg("tick: lv is None -> rebuild")
                 if prof is not None and is_profile(prof) \
                         and _ensure_profile_in_scene(context, prof):
                     try:
