@@ -2,10 +2,13 @@
 
 编辑对象：2D 曲线（XY 平面）的第一个样条线，支持 BEZIER / POLY。
 交互：
-  左键点控制点并拖动 = 移动点；左键空白 = 取消选择
+  左键点控制点并拖动 = 移动点；拖贝塞尔手柄 = 编辑手柄（该点转为自由手柄）
   双击线段 = 插入点；DEL / Delete = 删除选中点
   滚轮 = 缩放；中键拖动 = 平移画布；拖动标题栏 = 移动面板
   按钮：闭合/开放、镜像预览、适配视图、完成；Esc 或右键 = 完成退出
+
+健壮性约定：modal 与 draw 全部兜底异常——任何错误都安全回收绘制句柄，
+绝不残留无法关闭的 HUD（v0.1.x 的事故教训）。
 """
 
 import blf
@@ -13,6 +16,7 @@ import bpy
 import gpu
 import math
 import time
+import traceback
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
@@ -29,6 +33,9 @@ C_AXIS_X = (0.85, 0.35, 0.35, 0.55)
 C_AXIS_Y = (0.35, 0.65, 0.85, 0.55)
 C_CURVE = (0.95, 0.95, 0.98, 1.0)
 C_MIRROR = (0.45, 0.65, 1.0, 0.35)
+C_HANDLE_LINE = (1.0, 1.0, 1.0, 0.30)
+C_HANDLE = (0.55, 0.80, 1.0, 0.75)
+C_HANDLE_HOT = (0.35, 0.95, 1.0, 1.0)
 C_POINT = (1.0, 0.80, 0.25, 1.0)
 C_POINT_SEL = (1.0, 0.45, 0.15, 1.0)
 C_POINT_RING = (1.0, 1.0, 1.0, 0.9)
@@ -38,34 +45,38 @@ TITLE_H, TOOLBAR_H, HINT_H = 30, 34, 22
 PAD = 8
 
 
+def _shader():
+    return gpu.shader.from_builtin('UNIFORM_COLOR')
+
+
 def _quad(x0, y0, x1, y1, color):
-    shader = gpu.shader.from_builtin('UNIFORM_COLOR')
-    batch = batch_for_shader(shader, 'TRIS', {
+    s = _shader()
+    batch = batch_for_shader(s, 'TRIS', {
         "pos": [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)],
     })
-    shader.uniform_float("color", color)
-    batch.draw(shader)
+    s.uniform_float("color", color)
+    batch.draw(s)
 
 
 def _line_strip(pts, color, width=1.0):
     if len(pts) < 2:
         return
-    shader = gpu.shader.from_builtin('UNIFORM_COLOR')
-    batch = batch_for_shader(shader, 'LINE_STRIP', {"pos": pts})
+    s = _shader()
+    batch = batch_for_shader(s, 'LINE_STRIP', {"pos": pts})
     gpu.state.line_width_set(width)
-    shader.uniform_float("color", color)
-    batch.draw(shader)
+    s.uniform_float("color", color)
+    batch.draw(s)
     gpu.state.line_width_set(1.0)
 
 
 def _lines(segs, color, width=1.0):
     if not segs:
         return
-    shader = gpu.shader.from_builtin('UNIFORM_COLOR')
-    batch = batch_for_shader(shader, 'LINES', {"pos": segs})
+    s = _shader()
+    batch = batch_for_shader(s, 'LINES', {"pos": segs})
     gpu.state.line_width_set(width)
-    shader.uniform_float("color", color)
-    batch.draw(shader)
+    s.uniform_float("color", color)
+    batch.draw(s)
     gpu.state.line_width_set(1.0)
 
 
@@ -74,18 +85,17 @@ def _circle(cx, cy, r, color, segs=16):
     for i in range(segs + 1):
         a = 2.0 * math.pi * i / segs
         pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
-    shader = gpu.shader.from_builtin('UNIFORM_COLOR')
-    batch = batch_for_shader(shader, 'TRI_FAN', {"pos": pts})
-    shader.uniform_float("color", color)
-    batch.draw(shader)
+    s = _shader()
+    batch = batch_for_shader(s, 'TRI_FAN', {"pos": pts})
+    s.uniform_float("color", color)
+    batch.draw(s)
 
 
 def _text(x, y, s, size=12, color=C_BTN_TEXT):
-    font_id = 0
-    blf.size(font_id, int(size))
-    blf.color(font_id, *color)
-    blf.position(font_id, x, y, 0)
-    blf.draw(font_id, s)
+    blf.size(0, int(size))
+    blf.color(0, *color)
+    blf.position(0, x, y, 0)
+    blf.draw(0, s)
 
 
 def _text_w(s, size=12):
@@ -109,9 +119,22 @@ class CH_OT_profile_editor(bpy.types.Operator):
     bl_description = "打开 2D 轮廓曲线编辑器（视口内浮动窗口，Esc 完成）"
     bl_options = {'REGISTER'}
 
-    _handle = None
+    _handle = None  # draw handler（类属性，保证任何路径都能回收）
+
+    # ---------- 有效性 ----------
+
+    def _obj_valid(self):
+        try:
+            _ = self._obj.name
+            return self._obj.data.splines and self._obj.data.splines[0] is not None
+        except ReferenceError:
+            return False
 
     # ---------- 样条线数据访问 ----------
+
+    def _is_bezier(self):
+        spline = self._spline
+        return spline is not None and spline.type == 'BEZIER'
 
     def _control_points(self):
         """控制点坐标列表 [(x, y), ...]。"""
@@ -121,6 +144,17 @@ class CH_OT_profile_editor(bpy.types.Operator):
         if spline.type == 'BEZIER':
             return [(bp.co.x, bp.co.y) for bp in spline.bezier_points]
         return [(p.co.x, p.co.y) for p in spline.points]
+
+    def _handles_2d(self):
+        """[(点索引, 'L'/'R', (x, y)), ...]，仅 BEZIER。"""
+        spline = self._spline
+        if spline is None or spline.type != 'BEZIER':
+            return []
+        out = []
+        for i, bp in enumerate(spline.bezier_points):
+            out.append((i, 'L', (bp.handle_left.x, bp.handle_left.y)))
+            out.append((i, 'R', (bp.handle_right.x, bp.handle_right.y)))
+        return out
 
     def _sample_points(self, res=10):
         """曲线求值后的显示折线（曲线局部 XY）。"""
@@ -166,6 +200,16 @@ class CH_OT_profile_editor(bpy.types.Operator):
             p = spline.points[index]
             p.co = (co[0], co[1], 0.0, 1.0)
 
+    def _write_handle(self, index, side, co):
+        """拖动手柄：写入位置并把该点两侧手柄转为自由（FREE）。"""
+        bp = self._spline.bezier_points[index]
+        if side == 'L':
+            bp.handle_left = (co[0], co[1], 0.0)
+        else:
+            bp.handle_right = (co[0], co[1], 0.0)
+        bp.handle_left_type = 'FREE'
+        bp.handle_right_type = 'FREE'
+
     def _rebuild(self, items):
         """用 items 重建样条线控制点（bezier item=(co,hl,hr,tl,tr)；poly item=(co,)）。"""
         spline = self._spline
@@ -200,6 +244,7 @@ class CH_OT_profile_editor(bpy.types.Operator):
             pos = (seg_index + 1) % len(items)
             items.insert(pos, (Vector((co[0], co[1], 0.0, 1.0)),))
         self._rebuild(items)
+        self._spline = self._obj.data.splines[0]  # 重建后刷新引用
         return pos
 
     def _delete_point(self, index):
@@ -214,6 +259,7 @@ class CH_OT_profile_editor(bpy.types.Operator):
         else:
             items = [(p.co.copy(),) for i, p in enumerate(spline.points) if i != index]
         self._rebuild(items)
+        self._spline = self._obj.data.splines[0]
         return min(index, len(items) - 1)
 
     # ---------- 坐标映射 ----------
@@ -255,11 +301,22 @@ class CH_OT_profile_editor(bpy.types.Operator):
         self._buttons.append((rect, action))
 
     def _draw(self):
+        try:
+            self._draw_inner()
+        except Exception:
+            # 绘制异常绝不刷屏、绝不导致句柄泄漏：静默跳过本帧，只打印一次
+            if not getattr(self, "_draw_err_printed", False):
+                traceback.print_exc()
+                self._draw_err_printed = True
+
+    def _draw_inner(self):
         context = bpy.context
         if context.area != self._area:
             return
         region = context.region
         if region is None or region.type != 'WINDOW':
+            return
+        if not self._obj_valid():
             return
         self._buttons = []
 
@@ -322,9 +379,8 @@ class CH_OT_profile_editor(bpy.types.Operator):
             sy = self._to_screen(0.0, k * step)[1]
             if cy <= sy <= cy + ch:
                 hsegs.append((cx, sy, cx + cw, sy))
-        _lines(vsegs, (1.0, 1.0, 1.0, 0.05))
-        _lines(hsegs, (1.0, 1.0, 1.0, 0.05))
-        # 轴
+        _lines(vsegs, C_GRID)
+        _lines(hsegs, C_GRID)
         ax = self._to_screen(0.0, 0.0)
         if cy <= ax[1] <= cy + ch:
             _lines([(cx, ax[1], cx + cw, ax[1])], C_AXIS_X, 1.5)
@@ -339,6 +395,17 @@ class CH_OT_profile_editor(bpy.types.Operator):
 
         _line_strip(eval_pts, C_CURVE, 2.0)
 
+        # 贝塞尔手柄（线 + 点）
+        if self._is_bezier():
+            for i, side, (hwx, hwy) in self._handles_2d():
+                sx, sy = self._to_screen(hwx, hwy)
+                pxs, pys = self._to_screen(*self._control_points()[i])
+                _lines([(pxs, pys, sx, sy)], C_HANDLE_LINE)
+                hot = self._hover == ('handle', i, side) or self._drag_handle == (i, side)
+                sel = self._sel == i
+                _circle(sx, sy, 4.0 if hot else 3.0,
+                        C_HANDLE_HOT if (hot or sel) else C_HANDLE)
+
         # 控制点
         for i, (wx, wy) in enumerate(self._control_points()):
             sx, sy = self._to_screen(wx, wy)
@@ -348,28 +415,37 @@ class CH_OT_profile_editor(bpy.types.Operator):
             if i == self._sel:
                 _circle(sx, sy, r + 3.0, C_POINT_RING)
                 _circle(sx, sy, r, C_POINT_SEL)
-            elif i == self._hover:
+            elif self._hover == ('pt', i):
                 _circle(sx, sy, r + 2.0, C_POINT_RING)
                 _circle(sx, sy, r, C_POINT)
             else:
                 _circle(sx, sy, r, C_POINT)
 
         _text(cx, py + HINT_H / 2.0 - 4.0,
-              "左键拖点=移动  双击线段=加点  DEL=删点  滚轮=缩放  中键拖=平移  Esc/右键=完成",
+              "拖点/手柄=移动  双击线段=加点  DEL=删点  滚轮=缩放  中键拖=平移  Esc/右键=完成",
               11, C_HINT_TEXT)
 
         gpu.state.blend_set('NONE')
 
     # ---------- 命中检测 ----------
 
-    def _point_at(self, sx, sy):
-        best, best_d = -1, 12.0
+    def _hit_geometry(self, sx, sy):
+        """优先级：手柄 > 控制点。返回 ('handle', i, side) / ('pt', i) / None。"""
+        best_h, best_hd = None, 9.0
+        for i, side, (hwx, hwy) in self._handles_2d():
+            px, py = self._to_screen(hwx, hwy)
+            d = math.hypot(px - sx, py - sy)
+            if d < best_hd:
+                best_h, best_hd = ('handle', i, side), d
+        if best_h is not None:
+            return best_h
+        best_p, best_pd = None, 12.0
         for i, (wx, wy) in enumerate(self._control_points()):
             px, py = self._to_screen(wx, wy)
             d = math.hypot(px - sx, py - sy)
-            if d < best_d:
-                best, best_d = i, d
-        return best
+            if d < best_pd:
+                best_p, best_pd = ('pt', i), d
+        return best_p
 
     def _segment_at(self, sx, sy):
         """返回 (控制段索引, 世界坐标) 或 None。"""
@@ -394,8 +470,7 @@ class CH_OT_profile_editor(bpy.types.Operator):
             d = math.hypot(px - sx, py - sy)
             if d < best_d:
                 ctrl_seg = min(idx, n_ctrl - 1) if n_ctrl > 1 else 0
-                wco = self._to_world(px, py)
-                best = (ctrl_seg, wco)
+                best = (ctrl_seg, self._to_world(px, py))
                 best_d = d
         return best
 
@@ -425,7 +500,7 @@ class CH_OT_profile_editor(bpy.types.Operator):
         self._obj = obj
         self._spline = obj.data.splines[0]
         self._area = context.area
-        # 注意：从 N 面板调用时 context.region 是 UI 区域，绘制与鼠标换算必须用 WINDOW 区域
+        # 从 N 面板调用时 context.region 是 UI 区域，绘制与鼠标换算必须用 WINDOW 区域
         self._region = next(r for r in context.area.regions if r.type == 'WINDOW')
         self._panel = None
         self._canvas = (0, 0, 10, 10)
@@ -433,18 +508,25 @@ class CH_OT_profile_editor(bpy.types.Operator):
         self._pan = [0.0, 0.0]
         self._zoom = 100.0
         self._sel = -1
-        self._hover = -1
+        self._hover = None
         self._mouse = (-1.0, -1.0)
         self._mouse_prev = (-1.0, -1.0)
         self._mirror = False
         self._buttons = []
         self._drag_point = False
+        self._drag_handle = None  # (点索引, 'L'/'R')
         self._drag_panel = False
         self._drag_pan = False
         self._last_click_t = 0.0
         self._last_click_pos = (0.0, 0.0)
+        self._draw_err_printed = False
 
         cls = type(self)
+        if cls._handle is not None:  # 防御：上次未回收则先移除
+            try:
+                bpy.types.SpaceView3D.draw_handler_remove(cls._handle, 'WINDOW')
+            except Exception:
+                pass
         cls._handle = bpy.types.SpaceView3D.draw_handler_add(
             self._draw, (), 'WINDOW', 'POST_PIXEL')
         context.window_manager.modal_handler_add(self)
@@ -454,15 +536,28 @@ class CH_OT_profile_editor(bpy.types.Operator):
     def _finish(self, context):
         cls = type(self)
         if cls._handle is not None:
-            bpy.types.SpaceView3D.draw_handler_remove(cls._handle, 'WINDOW')
+            try:
+                bpy.types.SpaceView3D.draw_handler_remove(cls._handle, 'WINDOW')
+            except Exception:
+                pass
             cls._handle = None
-        if self._area is not None:
+        if getattr(self, "_area", None) is not None:
             self._area.tag_redraw()
         return {'FINISHED'}
 
     def modal(self, context, event):
+        try:
+            return self._modal_inner(context, event)
+        except Exception:
+            # modal 出错必须回收绘制句柄，否则 HUD 永久残留（v0.1.1 事故）
+            traceback.print_exc()
+            return self._finish(context)
+
+    def _modal_inner(self, context, event):
         if type(self)._handle is None:
             return {'FINISHED'}
+        if not self._obj_valid():
+            return self._finish(context)
         region = self._region
         sx = event.mouse_x - region.x
         sy = event.mouse_y - region.y
@@ -473,6 +568,9 @@ class CH_OT_profile_editor(bpy.types.Operator):
             dy = sy - self._mouse_prev[1]
             if self._drag_point and self._sel >= 0:
                 self._write_point(self._sel, self._to_world(sx, sy))
+            elif self._drag_handle is not None:
+                i, side = self._drag_handle
+                self._write_handle(i, side, self._to_world(sx, sy))
             elif self._drag_panel:
                 self._panel[0] += dx
                 self._panel[1] += dy
@@ -480,7 +578,7 @@ class CH_OT_profile_editor(bpy.types.Operator):
                 self._pan[0] += dx
                 self._pan[1] += dy
             else:
-                self._hover = self._point_at(sx, sy)
+                self._hover = self._hit_geometry(sx, sy)
             self._mouse_prev = (sx, sy)
             self._area.tag_redraw()
 
@@ -498,14 +596,16 @@ class CH_OT_profile_editor(bpy.types.Operator):
                     spline = self._spline
                     if spline is not None:
                         spline.use_cyclic_u = not spline.use_cyclic_u
-                        self._obj.data.update()
                 elif self._in_rect(sx, sy, self._title_rect()):
                     self._drag_panel = True
                 else:
-                    idx = self._point_at(sx, sy)
-                    if idx >= 0:
-                        self._sel = idx
+                    hit = self._hit_geometry(sx, sy)
+                    if hit is not None and hit[0] == 'pt':
+                        self._sel = hit[1]
                         self._drag_point = True
+                    elif hit is not None and hit[0] == 'handle':
+                        self._sel = hit[1]
+                        self._drag_handle = (hit[1], hit[2])
                     elif self._in_rect(sx, sy, self._canvas):
                         now = time.time()
                         if (now - self._last_click_t < 0.35
@@ -524,7 +624,10 @@ class CH_OT_profile_editor(bpy.types.Operator):
             elif event.value == 'RELEASE':
                 if self._drag_point:
                     bpy.ops.ed.undo_push(message="轮廓移动点")
+                if self._drag_handle is not None:
+                    bpy.ops.ed.undo_push(message="轮廓调整手柄")
                 self._drag_point = False
+                self._drag_handle = None
                 self._drag_panel = False
 
         elif event.type == 'MIDDLEMOUSE':
@@ -575,5 +678,13 @@ def register():
 
 
 def unregister():
+    # 防御：插件注销时若编辑器还开着，回收绘制句柄
+    cls = CH_OT_profile_editor
+    if cls._handle is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(cls._handle, 'WINDOW')
+        except Exception:
+            pass
+        cls._handle = None
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
