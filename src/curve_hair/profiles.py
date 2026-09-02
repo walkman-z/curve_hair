@@ -97,7 +97,7 @@ def _ensure_profile_in_scene(context, prof):
 
 
 def _setup_profile_area_content(context, win, area, prof):
-    """把分割出的 3D 面板设置为：顶视正交 + 局部视图仅显示 prof + 编辑模式。"""
+    """把分割出的 3D 面板设置为：只显示轮廓集合（局部集合）+ 顶视正交 + 编辑模式。"""
     region = _view3d_region(area)
     if region is None:
         return
@@ -106,13 +106,6 @@ def _setup_profile_area_content(context, win, area, prof):
             "view_layer": context.view_layer}
     with context.temp_override(**base):
         space = area.spaces.active
-        # 已在局部视图则先退出（换轮廓或重建隔离）
-        try:
-            if getattr(space, "local_view", None) is not None:
-                bpy.ops.object.mode_set(mode='OBJECT')
-                bpy.ops.view3d.localview()
-        except RuntimeError:
-            pass
         try:
             bpy.ops.object.mode_set(mode='OBJECT')
         except RuntimeError:
@@ -120,7 +113,6 @@ def _setup_profile_area_content(context, win, area, prof):
         bpy.ops.object.select_all(action='DESELECT')
         prof.select_set(True)
         context.view_layer.objects.active = prof
-        bpy.ops.view3d.localview()                    # 只显示这条轮廓
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.ops.view3d.view_axis(type='TOP')          # 正对轮廓 XY 平面
         bpy.ops.view3d.view_selected()                # 聚焦取景
@@ -131,6 +123,9 @@ def _setup_profile_area_content(context, win, area, prof):
             space.overlay.show_axis_y = False
             space.show_region_ui = False              # 收起侧栏/工具栏
             space.show_region_toolbar = False
+            # 集合隔离：该视口只显示轮廓集合，其他物体（新建网格/测试路径等）不可见
+            space.use_local_collection = True
+            space.local_collection = get_profile_collection(context)
             r3d = space.region_3d
             r3d.view_perspective = 'ORTHO'
             r3d.view_rotation = _TOP_ROT.copy()
@@ -147,7 +142,7 @@ def _setup_profile_area_content(context, win, area, prof):
             pass
 
 
-# ---------- 面板维持定时器：视角锁定（顶视正交、只留缩放）+ 局部视图自愈 ----------
+# ---------- 面板维持定时器：视角锁定（顶视正交、只留缩放）+ 集合过滤自愈 ----------
 
 def _profile_guard_timer():
     try:
@@ -156,7 +151,6 @@ def _profile_guard_timer():
         if area is None:
             _timer_running["v"] = False
             return None  # 面板已不存在，停止定时器
-        region = _view3d_region(area)
         prof = getattr(context.scene, "hc_active_profile", None)
         space = area.spaces.active
 
@@ -174,23 +168,12 @@ def _profile_guard_timer():
             if loc and (r3d.view_location - Vector(loc)).length > 1e-5:
                 r3d.view_location = Vector(loc)
 
-            # 2) 局部视图自愈：丢失时（撤销等）用当前轮廓重建隔离
-            if getattr(space, "local_view", None) is None \
-                    and prof is not None and is_profile(prof) \
-                    and _ensure_profile_in_scene(context, prof):
-                try:
-                    with context.temp_override(window=win, screen=win.screen,
-                                               area=area, region=region,
-                                               scene=context.scene,
-                                               view_layer=context.view_layer):
-                        bpy.ops.object.select_all(action='DESELECT')
-                        prof.select_set(True)
-                        context.view_layer.objects.active = prof
-                        bpy.ops.view3d.localview()
-                        bpy.ops.object.mode_set(mode='EDIT')
-                        area.tag_redraw()
-                except RuntimeError:
-                    pass
+            # 2) 集合过滤自愈：面板应只显示轮廓集合
+            coll = bpy.data.collections.get(PROFILE_COLLECTION_NAME)
+            if coll is not None:
+                if not space.use_local_collection or space.local_collection != coll:
+                    space.use_local_collection = True
+                    space.local_collection = coll
     except Exception:
         _timer_running["v"] = False
         return None  # 异常即停，避免无限刷错
@@ -215,7 +198,7 @@ def _stop_guard_timer():
 class CH_OT_profile_edit_window(bpy.types.Operator):
     bl_idname = "curve_hair.profile_edit_window"
     bl_label = "打开轮廓编辑面板"
-    bl_description = ("在当前窗口分割出一个轮廓编辑面板（顶视正交、只显示当前轮廓、"
+    bl_description = ("在当前窗口分割出一个轮廓编辑面板（顶视正交、只显示轮廓集合、"
                       "原生曲线编辑工具）；已打开时切换到当前选中的轮廓并重新聚焦")
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -283,10 +266,10 @@ class CH_OT_profile_close_window(bpy.types.Operator):
             return {'CANCELLED'}
         wm = context.window_manager
         _stop_guard_timer()
-
-        # 合并前恢复现场：退出编辑模式、清选择、退出局部视图、还原被精简的叠加层，
-        # 使任意一侧存活时显示状态都正常
         region = _view3d_region(area)
+
+        # 合并前恢复现场：退出编辑模式、清选择、还原叠加层/集合过滤，
+        # 使任意一侧存活时显示状态都正常
         try:
             with context.temp_override(window=win, screen=win.screen, area=area,
                                        region=region, scene=context.scene,
@@ -298,11 +281,8 @@ class CH_OT_profile_close_window(bpy.types.Operator):
                     space.overlay.show_axis_y = True
                     space.show_region_ui = True
                     space.show_region_toolbar = True
-                if getattr(space, "local_view", None) is not None:
-                    bpy.ops.object.mode_set(mode='OBJECT')
-                    bpy.ops.view3d.localview()
-                else:
-                    bpy.ops.object.mode_set(mode='OBJECT')
+                    space.use_local_collection = False
+                bpy.ops.object.mode_set(mode='OBJECT')
                 bpy.ops.object.select_all(action='DESELECT')
         except RuntimeError:
             pass
