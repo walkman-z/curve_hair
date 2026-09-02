@@ -1,34 +1,16 @@
 """轮廓曲线数据管理与相关操作符。"""
 
 import bpy
-from mathutils import Quaternion, Vector
 
 # 轮廓曲线对象的自定义属性标记
 PROFILE_TAG = "hc_profile"
 PROFILE_COLLECTION_NAME = "HC_轮廓曲线"
+CAMERA_NAME = "HC_轮廓相机"
 
 # 轮廓编辑面板在 WindowManager 上的 IDProperty 键（值为指针字符串）
 AREA_PTR_KEY = "hc_profile_area_ptr"
 WIN_PTR_KEY = "hc_profile_area_win"
-VIEW_LOC_KEY = "hc_profile_view_loc"
 SPLIT_FACTOR = 0.68  # 主视图占 68%，轮廓面板占右侧 32%
-
-# 顶视正交的视口旋转量：相机轴与世界轴对齐（X右、Y上、从 +Z 往下看）= 单位旋转
-_TOP_ROT = Quaternion((1.0, 0.0, 0.0, 0.0))
-
-_timer_running = {"v": False}
-
-# 临时调试日志（定位面板隔离问题用，随 v0.7.x 后续版本移除）
-DEBUG_LOG_PATH = r"D:\DEEPSEEK\曲线头发插件\guard_debug.log"
-
-
-def _dbg(msg):
-    try:
-        import time as _t
-        with open(DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(_t.strftime("%H:%M:%S") + " " + msg + "\n")
-    except Exception:
-        pass
 
 
 def is_profile(obj):
@@ -108,27 +90,71 @@ def _ensure_profile_in_scene(context, prof):
     return prof.name in context.view_layer.objects
 
 
+# ---------- 轮廓面板固定相机（相机视角天然禁止旋转，平移/缩放自由） ----------
+
+def _ensure_profile_camera(context):
+    cam_obj = bpy.data.objects.get(CAMERA_NAME)
+    if cam_obj is None or cam_obj.type != 'CAMERA':
+        cam_data = bpy.data.cameras.new(CAMERA_NAME)
+        cam_data.type = 'ORTHO'
+        cam_data.clip_start = 0.1
+        cam_data.clip_end = 200.0
+        cam_obj = bpy.data.objects.new(CAMERA_NAME, cam_data)
+        cam_obj.hide_render = True
+        cam_obj.hide_viewport = True
+        get_profile_collection(context).objects.link(cam_obj)
+    return cam_obj
+
+
+def _aim_camera_at(cam_obj, prof):
+    """把相机移到轮廓正上方（俯视、正交），视野包住轮廓。"""
+    pts = []
+    spline = prof.data.splines[0]
+    if spline.type == 'BEZIER':
+        pts = [(bp.co.x, bp.co.y) for bp in spline.bezier_points]
+    else:
+        pts = [(p.co.x, p.co.y) for p in spline.points]
+    if not pts:
+        pts = [(0.0, 0.0)]
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    cx = (min(xs) + max(xs)) / 2.0
+    cy = (min(ys) + max(ys)) / 2.0
+    span = max(max(xs) - min(xs), max(ys) - min(ys), 1e-4)
+    cam_obj.location = (cx, cy, 10.0)
+    cam_obj.rotation_euler = (0.0, 0.0, 0.0)  # 俯视：-Z 朝下，+Y 屏幕向上
+    cam_obj.data.ortho_scale = span * 1.4
+
+
 def _sync_local_view_membership(space):
-    """把局部视图成员同步为「仅轮廓集合内的物体」。
-    使用 5.2 的 Object.local_view_get/set(space, state)，无需选择状态杂技。"""
+    """把面板局部视图成员同步为「仅轮廓集合内的物体」。
+    使用 5.2 的 Object.local_view_get/set(space, state)。"""
     if space is None or space.type != 'VIEW_3D' or space.local_view is None:
-        _dbg(f"sync skip: lv={space.local_view if space else 'nospace'}")
         return
-    changed = []
     for obj in bpy.context.view_layer.objects:
         want = is_profile(obj)
         try:
-            cur = obj.local_view_get(space)
-            if bool(cur) != want:
+            if bool(obj.local_view_get(space)) != want:
                 obj.local_view_set(space, want)
-                changed.append(f"{obj.name}:{cur}->{want}")
-        except Exception as e:
-            changed.append(f"{obj.name}:ERR {type(e).__name__} {e}")
-    _dbg(f"sync done changed={changed}")
+        except RuntimeError:
+            pass
+
+
+def _on_depsgraph_update(scene, depsgraph):
+    """事件驱动的局部视图成员同步（替代轮询定时器）。"""
+    try:
+        win, area = _find_editor_area(bpy.context)
+        if area is None:
+            return
+        space = area.spaces.active
+        if space is not None and space.type == 'VIEW_3D':
+            _sync_local_view_membership(space)
+    except Exception:
+        pass
 
 
 def _setup_profile_area_content(context, win, area, prof):
-    """把分割出的 3D 面板设置为：局部视图仅含轮廓集合物体 + 顶视正交 + 编辑模式。"""
+    """把分割出的 3D 面板设置为：轮廓相机视角（俯视正交、禁旋转）+ 编辑模式。"""
     region = _view3d_region(area)
     if region is None:
         return
@@ -144,27 +170,13 @@ def _setup_profile_area_content(context, win, area, prof):
         bpy.ops.object.select_all(action='DESELECT')
         prof.select_set(True)
         context.view_layer.objects.active = prof
-        # 注意：局部视图已激活时不能再调 localview()（对唯一成员再切换=退出隔离）
+        # 进入局部视图（若未激活）；切换轮廓时仅需保证其成员资格
         if getattr(space, "local_view", None) is None:
             bpy.ops.view3d.localview()
-        _dbg(f"setup: after localview lv={space.local_view} mode={context.mode}")
+        else:
+            prof.local_view_set(space, True)
         bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.view3d.view_axis(type='TOP')          # 正对轮廓 XY 平面
-        bpy.ops.view3d.view_selected()                # 聚焦取景
-        if space.type == 'VIEW_3D':
-            space.shading.type = 'SOLID'
-            space.overlay.show_floor = False
-            space.overlay.show_axis_x = False
-            space.overlay.show_axis_y = False
-            space.show_region_ui = False              # 收起侧栏/工具栏
-            space.show_region_toolbar = False
-            _sync_local_view_membership(space)
-            r3d = space.region_3d
-            r3d.view_perspective = 'ORTHO'
-            r3d.view_rotation = _TOP_ROT.copy()
-            # 记录锁定视点（定时器据此维持，只留缩放自由）
-            context.window_manager[VIEW_LOC_KEY] = list(r3d.view_location)
-        # 曲线全选需要 edit 上下文，单独 override（不能混入对象级操作）
+        # 曲线全选需要 edit 上下文，单独 override
         try:
             with context.temp_override(object=prof, active_object=prof,
                                        edit_object=prof.data,
@@ -174,80 +186,27 @@ def _setup_profile_area_content(context, win, area, prof):
         except RuntimeError:
             pass
 
-
-# ---------- 面板维持定时器：视角锁定（顶视正交、只留缩放）+ 集合过滤自愈 ----------
-
-def _profile_guard_timer():
-    try:
-        context = bpy.context
-        win, area = _find_editor_area(context)
-        if area is None:
-            _timer_running["v"] = False
-            return None  # 面板已不存在，停止定时器
-        prof = getattr(context.scene, "hc_active_profile", None)
-        space = area.spaces.active
-
-        if space is not None and space.type == 'VIEW_3D':
-            r3d = space.region_3d
-            # 1) 视角锁定：顶视正交、视点固定，缩放距离不干预
-            if r3d.view_perspective != 'ORTHO':
-                r3d.view_perspective = 'ORTHO'
-            try:
-                if r3d.view_rotation.rotation_difference(_TOP_ROT).angle > 1e-3:
-                    r3d.view_rotation = _TOP_ROT.copy()
-            except Exception:
-                r3d.view_rotation = _TOP_ROT.copy()
-            loc = context.window_manager.get(VIEW_LOC_KEY)
-            if loc and (r3d.view_location - Vector(loc)).length > 1e-5:
-                r3d.view_location = Vector(loc)
-
-            # 2) 局部视图成员自愈：面板内只保留轮廓集合的物体；
-            #    局部视图丢失（撤销等）时用当前轮廓重建
-            if space.local_view is None:
-                _dbg("tick: lv is None -> rebuild")
-                if prof is not None and is_profile(prof) \
-                        and _ensure_profile_in_scene(context, prof):
-                    try:
-                        with context.temp_override(window=win, screen=win.screen,
-                                                   area=area, region=region,
-                                                   scene=context.scene,
-                                                   view_layer=context.view_layer):
-                            bpy.ops.object.select_all(action='DESELECT')
-                            prof.select_set(True)
-                            context.view_layer.objects.active = prof
-                            bpy.ops.view3d.localview()
-                            bpy.ops.object.mode_set(mode='EDIT')
-                            area.tag_redraw()
-                    except RuntimeError:
-                        pass
-            else:
-                _sync_local_view_membership(space)
-    except Exception:
-        _timer_running["v"] = False
-        return None  # 异常即停，避免无限刷错
-    return 0.25
-
-
-def _ensure_guard_timer():
-    if not _timer_running["v"]:
-        _timer_running["v"] = True
-        bpy.app.timers.register(_profile_guard_timer, first_interval=0.25)
-
-
-def _stop_guard_timer():
-    _timer_running["v"] = False
-    if bpy.app.timers.is_registered(_profile_guard_timer):
-        try:
-            bpy.app.timers.unregister(_profile_guard_timer)
-        except Exception:
-            pass
+        if space.type == 'VIEW_3D':
+            space.shading.type = 'SOLID'
+            space.overlay.show_floor = False
+            space.overlay.show_axis_x = False
+            space.overlay.show_axis_y = False
+            space.show_region_ui = False              # 收起侧栏/工具栏
+            space.show_region_toolbar = False
+            _sync_local_view_membership(space)
+            # 绑定固定相机：相机视角禁止旋转，平移/缩放驱动相机
+            cam = _ensure_profile_camera(context)
+            _aim_camera_at(cam, prof)
+            space.camera = cam
+            space.lock_camera = True
+            space.region_3d.view_perspective = 'CAMERA'
 
 
 class CH_OT_profile_edit_window(bpy.types.Operator):
     bl_idname = "curve_hair.profile_edit_window"
     bl_label = "打开轮廓编辑面板"
-    bl_description = ("在当前窗口分割出一个轮廓编辑面板（顶视正交、只显示轮廓集合、"
-                      "原生曲线编辑工具）；已打开时切换到当前选中的轮廓并重新聚焦")
+    bl_description = ("在当前窗口分割出一个轮廓编辑面板（固定相机俯视、只显示轮廓集合、"
+                      "可平移缩放不可旋转）；已打开时切换到当前选中的轮廓并重新取景")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -264,9 +223,8 @@ class CH_OT_profile_edit_window(bpy.types.Operator):
         win, area = _find_editor_area(context)
 
         if win is not None and area is not None:
-            # 复用既有面板：换内容 + 重新聚焦
+            # 复用既有面板：换内容 + 重新取景
             _setup_profile_area_content(context, win, area, prof)
-            _ensure_guard_timer()
             area.tag_redraw()
             self.report({'INFO'}, f"轮廓编辑面板已切换到「{prof.name}」")
             return {'FINISHED'}
@@ -292,7 +250,6 @@ class CH_OT_profile_edit_window(bpy.types.Operator):
         wm[WIN_PTR_KEY] = str(context.window.as_pointer())
 
         _setup_profile_area_content(context, context.window, area, prof)
-        _ensure_guard_timer()
         cur_area.tag_redraw()
         area.tag_redraw()
         self.report({'INFO'}, f"轮廓编辑面板已打开：「{prof.name}」")
@@ -313,10 +270,9 @@ class CH_OT_profile_close_window(bpy.types.Operator):
         if area is None:
             return {'CANCELLED'}
         wm = context.window_manager
-        _stop_guard_timer()
         region = _view3d_region(area)
 
-        # 合并前恢复现场：退出编辑模式、清选择、还原叠加层/集合过滤，
+        # 合并前恢复现场：退出编辑模式、清选择、退出局部视图、还原显示设置，
         # 使任意一侧存活时显示状态都正常
         try:
             with context.temp_override(window=win, screen=win.screen, area=area,
@@ -335,6 +291,9 @@ class CH_OT_profile_close_window(bpy.types.Operator):
                         bpy.ops.view3d.localview()          # 退出局部视图（空选）
                     else:
                         bpy.ops.object.mode_set(mode='OBJECT')
+                    if space.region_3d.view_perspective == 'CAMERA':
+                        space.region_3d.view_perspective = 'PERSP'
+                    space.lock_camera = False
         except RuntimeError:
             pass
 
@@ -568,10 +527,13 @@ def register():
         poll=lambda self, obj: is_profile(obj),
         name="活动轮廓",
     )
+    if _on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
 
 
 def unregister():
-    _stop_guard_timer()
+    if _on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_update)
     del bpy.types.Scene.hc_active_profile
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
