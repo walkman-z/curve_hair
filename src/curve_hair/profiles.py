@@ -284,16 +284,26 @@ class CH_OT_profile_close_window(bpy.types.Operator):
         wm = context.window_manager
         _stop_guard_timer()
 
-        # 合并前先退出面板的局部视图/编辑模式，保证任意一侧存活时状态都正常
+        # 合并前恢复现场：退出编辑模式、清选择、退出局部视图、还原被精简的叠加层，
+        # 使任意一侧存活时显示状态都正常
         region = _view3d_region(area)
         try:
             with context.temp_override(window=win, screen=win.screen, area=area,
                                        region=region, scene=context.scene,
                                        view_layer=context.view_layer):
                 space = area.spaces.active
+                if space.type == 'VIEW_3D':
+                    space.overlay.show_floor = True
+                    space.overlay.show_axis_x = True
+                    space.overlay.show_axis_y = True
+                    space.show_region_ui = True
+                    space.show_region_toolbar = True
                 if getattr(space, "local_view", None) is not None:
                     bpy.ops.object.mode_set(mode='OBJECT')
                     bpy.ops.view3d.localview()
+                else:
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                bpy.ops.object.select_all(action='DESELECT')
         except RuntimeError:
             pass
 
