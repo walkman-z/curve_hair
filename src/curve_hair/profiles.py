@@ -210,18 +210,46 @@ class CH_OT_profile_close_window(bpy.types.Operator):
         win, area = _find_editor_area(context)
         if area is None:
             return {'CANCELLED'}
-        # 光标放在面板内靠近共享边的一侧，让它并入左侧主视图
-        cursor = (area.x + 6, area.y + area.height // 2)
         wm = context.window_manager
-        ok = False
-        for cx, cy in (cursor, (area.x + area.width // 2, area.y + area.height // 2)):
-            try:
-                with context.temp_override(window=win, screen=win.screen, area=area):
-                    bpy.ops.screen.area_join(cursor=(cx, cy))
-                ok = True
-                break
-            except RuntimeError:
+
+        # 合并前先退出面板的局部视图/编辑模式，保证任意一侧存活时状态都正常
+        region = _view3d_region(area)
+        try:
+            with context.temp_override(window=win, screen=win.screen, area=area,
+                                       region=region, scene=context.scene,
+                                       view_layer=context.view_layer):
+                space = area.spaces.active
+                if getattr(space, "local_view", None) is not None:
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                    bpy.ops.view3d.localview()
+        except RuntimeError:
+            pass
+
+        # 找与轮廓面板共享左边缘的相邻面板作为存活方
+        target = None
+        for other in win.screen.areas:
+            if other == area:
                 continue
+            if (abs((other.x + other.width) - area.x) <= 2
+                    and other.y < area.y + area.height
+                    and other.y + other.height > area.y):
+                target = other
+                break
+        source_xy = (int(area.x + area.width / 2), int(area.y + area.height / 2))
+        if target is not None:
+            target_xy = (int(target.x + target.width / 2),
+                         int(target.y + target.height / 2))
+        else:
+            target_xy = (max(area.x - 8, 0), int(area.y + area.height / 2))
+
+        ok = False
+        try:
+            with context.temp_override(window=win, screen=win.screen):
+                # 5.2：area_join 已无 cursor，改为 source_xy（被吞）+ target_xy（存活）
+                bpy.ops.screen.area_join(source_xy=source_xy, target_xy=target_xy)
+            ok = True
+        except RuntimeError:
+            pass
         wm[AREA_PTR_KEY] = ""
         wm[WIN_PTR_KEY] = ""
         if context.area is not None:
