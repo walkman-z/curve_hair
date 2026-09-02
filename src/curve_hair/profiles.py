@@ -2,19 +2,14 @@
 
 import bpy
 
-# Windows 下用 ctypes 缩放轮廓编辑窗口（Blender API 的 Window 尺寸只读）
-WINDOWS = __import__("sys").platform == "win32"
-if WINDOWS:
-    import ctypes
-    import ctypes.wintypes as _wt
-
 # 轮廓曲线对象的自定义属性标记
 PROFILE_TAG = "hc_profile"
 PROFILE_COLLECTION_NAME = "HC_轮廓曲线"
 
-# 轮廓编辑窗口（在 WindowManager 上的 IDProperty 键，值为窗口指针字符串）
-WIN_PTR_KEY = "hc_profile_win_ptr"
-PROFILE_WIN_W, PROFILE_WIN_H = 440, 480
+# 轮廓编辑面板在 WindowManager 上的 IDProperty 键（值为指针字符串）
+AREA_PTR_KEY = "hc_profile_area_ptr"
+WIN_PTR_KEY = "hc_profile_area_win"
+SPLIT_FACTOR = 0.68  # 主视图占 68%，轮廓面板占右侧 32%
 
 
 def is_profile(obj):
@@ -49,72 +44,40 @@ def _active_profile(context):
     return getattr(context.scene, "hc_active_profile", None)
 
 
-# ---------- 轮廓编辑窗口（唯一标识 + 复用） ----------
+# ---------- 当前窗口内的轮廓编辑面板（分割 area，唯一标识复用） ----------
 
-def _find_editor_window(wm):
-    ptr = wm.get(WIN_PTR_KEY)
-    if not ptr:
-        return None
+def _find_editor_area(context):
+    """返回 (window, area)；指针失效返回 (None, None)。"""
+    wm = context.window_manager
+    aptr = wm.get(AREA_PTR_KEY)
+    wptr = wm.get(WIN_PTR_KEY)
+    if not aptr or not wptr:
+        return None, None
     for w in wm.windows:
-        if str(w.as_pointer()) == ptr:
-            return w
-    return None
-
-
-def _view3d_of(window):
-    for area in window.screen.areas:
-        if area.type == 'VIEW_3D':
-            for region in area.regions:
-                if region.type == 'WINDOW':
-                    return area, region
+        if str(w.as_pointer()) != wptr:
+            continue
+        for a in w.screen.areas:
+            if a.type == 'VIEW_3D' and str(a.as_pointer()) == aptr:
+                return w, a
     return None, None
 
 
-def _win32_move_resize(hwnd, w, h):
-    """把窗口缩到小窗尺寸并放到工作区右上角。"""
-    user32 = ctypes.windll.user32
-    class RECT(ctypes.Structure):
-        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
-                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
-    rect = RECT()
-    # SPI_GETWORKAREA = 0x0030（任务栏以外的工作区）
-    user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
-    x = max(rect.right - w - 16, rect.left)
-    y = rect.top + 40
-    user32.SetWindowPos(hwnd, 0, x, y, w, h, 0x0004)  # SWP_NOZORDER
+def _view3d_region(area):
+    for r in area.regions:
+        if r.type == 'WINDOW':
+            return r
+    return None
 
 
-def _enum_process_hwnds():
-    user32 = ctypes.windll.user32
-    pid = ctypes.windll.kernel32.GetCurrentProcessId()
-    found = set()
-    CBPROTO = ctypes.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM)
-
-    def _cb(hwnd, lparam):
-        if user32.IsWindowVisible(hwnd):
-            wpid = _wt.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
-            if wpid.value == pid:
-                found.add(hwnd)
-        return True
-
-    cb = CBPROTO(_cb)
-    user32.EnumWindows(cb, 0)
-    return found
-
-
-def _setup_profile_window_content(context, win, prof):
-    """把窗口内容设置为：顶视正交 + 局部视图仅显示 prof + 编辑模式。"""
-    area, region = _view3d_of(win)
-    if area is None:
+def _setup_profile_area_content(context, win, area, prof):
+    """把分割出的 3D 面板设置为：顶视正交 + 局部视图仅显示 prof + 编辑模式。"""
+    region = _view3d_region(area)
+    if region is None:
         return
-    override = {"window": win, "screen": win.screen, "area": area,
-                "region": region, "scene": context.scene,
-                "view_layer": context.view_layer,
-                "object": prof, "active_object": prof,
-                "edit_object": prof.data,
-                "selected_objects": [prof], "selected_editable_objects": [prof]}
-    with context.temp_override(**override):
+    base = {"window": win, "screen": win.screen, "area": area,
+            "region": region, "scene": context.scene,
+            "view_layer": context.view_layer}
+    with context.temp_override(**base):
         space = area.spaces.active
         # 已在局部视图则先退出（换轮廓或重建隔离）
         try:
@@ -123,16 +86,15 @@ def _setup_profile_window_content(context, win, prof):
                 bpy.ops.view3d.localview()
         except RuntimeError:
             pass
-        bpy.ops.object.mode_set(mode='OBJECT')
+        try:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        except RuntimeError:
+            pass
         bpy.ops.object.select_all(action='DESELECT')
         prof.select_set(True)
         context.view_layer.objects.active = prof
         bpy.ops.view3d.localview()                    # 只显示这条轮廓
         bpy.ops.object.mode_set(mode='EDIT')
-        try:
-            bpy.ops.curve.select_all(action='SELECT')
-        except RuntimeError:
-            pass
         bpy.ops.view3d.view_axis(type='TOP')          # 正对轮廓 XY 平面
         bpy.ops.view3d.view_selected()                # 聚焦取景
         if space.type == 'VIEW_3D':
@@ -140,79 +102,100 @@ def _setup_profile_window_content(context, win, prof):
             space.overlay.show_floor = False
             space.overlay.show_axis_x = False
             space.overlay.show_axis_y = False
-            space.show_region_ui = False              # 收起侧栏/工具栏，画布最大化
+            space.show_region_ui = False              # 收起侧栏/工具栏
             space.show_region_toolbar = False
+        # 曲线全选需要 edit 上下文，单独 override（不能混入对象级操作）
+        try:
+            with context.temp_override(object=prof, active_object=prof,
+                                       edit_object=prof.data,
+                                       selected_objects=[prof],
+                                       selected_editable_objects=[prof]):
+                bpy.ops.curve.select_all(action='SELECT')
+        except RuntimeError:
+            pass
 
 
 class CH_OT_profile_edit_window(bpy.types.Operator):
     bl_idname = "curve_hair.profile_edit_window"
-    bl_label = "打开轮廓编辑窗口"
-    bl_description = ("打开小轮廓编辑窗口（顶视正交、只显示当前轮廓、原生编辑工具）；"
-                      "已打开时切换到当前选中的轮廓并重新聚焦")
+    bl_label = "打开轮廓编辑面板"
+    bl_description = ("在当前窗口分割出一个轮廓编辑面板（顶视正交、只显示当前轮廓、"
+                      "原生曲线编辑工具）；已打开时切换到当前选中的轮廓并重新聚焦")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return is_profile(_active_profile(context))
+        return is_profile(_active_profile(context)) and context.area is not None \
+            and context.area.type == 'VIEW_3D'
 
     def execute(self, context):
         prof = _active_profile(context)
         wm = context.window_manager
-        win = _find_editor_window(wm)
+        win, area = _find_editor_area(context)
 
-        if win is not None:
-            # 复用既有窗口：换内容 + 重新聚焦
-            _setup_profile_window_content(context, win, prof)
+        if win is not None and area is not None:
+            # 复用既有面板：换内容 + 重新聚焦
+            _setup_profile_area_content(context, win, area, prof)
             win.screen.tag_redraw()
-            self.report({'INFO'}, f"轮廓编辑窗口已切换到「{prof.name}」")
+            self.report({'INFO'}, f"轮廓编辑面板已切换到「{prof.name}」")
             return {'FINISHED'}
 
-        # 新建窗口
-        before_ptrs = {w.as_pointer() for w in wm.windows}
-        hwnds_before = _enum_process_hwnds() if WINDOWS else None
-        try:
-            bpy.ops.wm.window_new_main()
-        except RuntimeError:
-            self.report({'WARNING'}, "无法创建新窗口")
-            return {'CANCELLED'}
-        new_wins = [w for w in wm.windows if w.as_pointer() not in before_ptrs]
-        if not new_wins:
-            self.report({'WARNING'}, "未找到新建的窗口")
-            return {'CANCELLED'}
-        win = new_wins[0]
-        wm[WIN_PTR_KEY] = str(win.as_pointer())
-
-        # Windows：把窗口缩成小窗（Blender API 尺寸只读，只能借道 Win32）
-        if WINDOWS and hwnds_before is not None:
+        # 分割当前 3D 视图：右侧 32% 作为轮廓面板
+        cur_area = context.area
+        region = _view3d_region(cur_area)
+        before = {a.as_pointer() for a in context.screen.areas}
+        with context.temp_override(area=cur_area, region=region,
+                                   window=context.window, screen=context.screen):
             try:
-                new_hwnds = _enum_process_hwnds() - hwnds_before
-                if len(new_hwnds) == 1:
-                    _win32_move_resize(new_hwnds.pop(), PROFILE_WIN_W, PROFILE_WIN_H)
-            except Exception as e:
-                self.report({'INFO'}, f"窗口已打开（尺寸调整失败: {e}）")
+                bpy.ops.screen.area_split(direction='VERTICAL', factor=SPLIT_FACTOR)
+            except RuntimeError:
+                self.report({'WARNING'}, "无法分割视图区域")
+                return {'CANCELLED'}
+        new_areas = [a for a in context.screen.areas
+                     if a.type == 'VIEW_3D' and a.as_pointer() not in before]
+        if not new_areas:
+            self.report({'WARNING'}, "未找到分割出的新面板")
+            return {'CANCELLED'}
+        area = new_areas[0]
+        wm[AREA_PTR_KEY] = str(area.as_pointer())
+        wm[WIN_PTR_KEY] = str(context.window.as_pointer())
 
-        _setup_profile_window_content(context, win, prof)
-        self.report({'INFO'}, f"轮廓编辑窗口已打开：「{prof.name}」")
+        _setup_profile_area_content(context, context.window, area, prof)
+        context.screen.tag_redraw()
+        self.report({'INFO'}, f"轮廓编辑面板已打开：「{prof.name}」")
         return {'FINISHED'}
 
 
 class CH_OT_profile_close_window(bpy.types.Operator):
     bl_idname = "curve_hair.profile_close_window"
-    bl_label = "关闭轮廓编辑窗口"
-    bl_description = "关闭轮廓编辑小窗口"
+    bl_label = "关闭轮廓编辑面板"
+    bl_description = "关闭轮廓编辑面板（合并回相邻视图）"
 
     @classmethod
     def poll(cls, context):
-        return _find_editor_window(context.window_manager) is not None
+        return _find_editor_area(context)[1] is not None
 
     def execute(self, context):
-        wm = context.window_manager
-        win = _find_editor_window(wm)
-        if win is None:
+        win, area = _find_editor_area(context)
+        if area is None:
             return {'CANCELLED'}
-        with context.temp_override(window=win, screen=win.screen):
-            bpy.ops.wm.window_close()
+        # 光标放在面板内靠近共享边的一侧，让它并入左侧主视图
+        cursor = (area.x + 6, area.y + area.height // 2)
+        wm = context.window_manager
+        ok = False
+        for cx, cy in (cursor, (area.x + area.width // 2, area.y + area.height // 2)):
+            try:
+                with context.temp_override(window=win, screen=win.screen, area=area):
+                    bpy.ops.screen.area_join(cursor=(cx, cy))
+                ok = True
+                break
+            except RuntimeError:
+                continue
+        wm[AREA_PTR_KEY] = ""
         wm[WIN_PTR_KEY] = ""
+        win.screen.tag_redraw()
+        if not ok:
+            self.report({'WARNING'}, "自动合并失败，可手动拖拽合并面板")
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 
