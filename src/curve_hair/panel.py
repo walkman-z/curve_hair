@@ -27,18 +27,24 @@ class CH_PT_profile_panel(bpy.types.Panel):
         scene = context.scene
         prof = _active_profile(context)
 
-        # 轮廓列表（纯只读绘制：每条一行按钮，点击选中，当前项高亮）
+        # 轮廓列表（只读绘制：●=已勾选进入面板视图，点击行=设为编辑目标并切换勾选）
         col = layout.column(align=True)
         for name in _profile_names():
             obj = bpy.data.objects.get(name)
             if obj is None:
                 continue
             active = scene.hc_active_profile == obj
+            selected = bool(obj.get("hc_selected", False))
+            mark = "●" if selected else "○"
             row = col.row(align=True)
             op = row.operator("curve_hair.profile_select",
-                              text=f"{name}  ({usage_count(obj)} 引用)",
+                              text=f"{mark} {name}  ({usage_count(obj)} 引用)",
                               depress=active)
             op.name = name
+
+        row = col.row(align=True)
+        row.operator("curve_hair.profile_select_all", text="全选")
+        row.operator("curve_hair.profile_select_none", text="清空")
 
         row = col.row(align=True)
         row.operator("curve_hair.profile_new", text="新建", icon='ADD')

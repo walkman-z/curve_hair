@@ -4,6 +4,7 @@ import bpy
 
 # 轮廓曲线对象的自定义属性标记
 PROFILE_TAG = "hc_profile"
+SELECTED_TAG = "hc_selected"
 PROFILE_COLLECTION_NAME = "HC_轮廓曲线"
 CAMERA_NAME = "HC_轮廓相机"
 
@@ -47,6 +48,16 @@ def _active_profile(context):
 
 def _profile_names():
     return [o.name for o in bpy.data.objects if is_profile(o)]
+
+
+def _panel_keep_names(context):
+    """面板应显示的轮廓集合：勾选的轮廓 + 当前编辑目标（保底）。"""
+    keep = {o.name for o in bpy.data.objects
+            if is_profile(o) and o.get(SELECTED_TAG, False)}
+    prof = _active_profile(context)
+    if prof is not None:
+        keep.add(prof.name)
+    return keep
 
 
 # ---------- 当前窗口内的轮廓编辑面板（分割 area，唯一标识复用） ----------
@@ -106,30 +117,32 @@ def _ensure_profile_camera(context):
     return cam_obj
 
 
-def _aim_camera_at(cam_obj, prof):
+def _aim_camera_at(cam_obj, profs):
     """相机固定在世界原点正上方俯视（与主视图 numpad7 顶视同基准），
-    正交视野从原点出发包住轮廓。"""
-    pts = []
-    spline = prof.data.splines[0]
-    if spline.type == 'BEZIER':
-        pts = [(bp.co.x, bp.co.y) for bp in spline.bezier_points]
-    else:
-        pts = [(p.co.x, p.co.y) for p in spline.points]
+    正交视野从原点出发包住所有给定轮廓。"""
     radius = 0.5
-    for x, y in pts:
-        radius = max(radius, abs(x), abs(y))
+    for prof in profs:
+        spline = prof.data.splines[0] if prof.data.splines else None
+        if spline is None:
+            continue
+        if spline.type == 'BEZIER':
+            pts = [(bp.co.x, bp.co.y) for bp in spline.bezier_points]
+        else:
+            pts = [(p.co.x, p.co.y) for p in spline.points]
+        for x, y in pts:
+            radius = max(radius, abs(x), abs(y))
     cam_obj.location = (0.0, 0.0, 10.0)
     cam_obj.rotation_euler = (0.0, 0.0, 0.0)  # 从原点正上方往下看，+Y 屏幕向上
     cam_obj.data.ortho_scale = radius * 2.0 * 1.2
 
 
-def _sync_local_view_membership(space):
-    """把面板局部视图成员同步为「仅轮廓集合内的物体」。
+def _sync_local_view_membership(space, keep):
+    """把面板局部视图成员同步为 keep 集合内的轮廓。
     使用 5.2 的 Object.local_view_get/set(space, state)。"""
     if space is None or space.type != 'VIEW_3D' or space.local_view is None:
         return
     for obj in bpy.context.view_layer.objects:
-        want = is_profile(obj)
+        want = is_profile(obj) and obj.name in keep
         try:
             if bool(obj.local_view_get(space)) != want:
                 obj.local_view_set(space, want)
@@ -138,23 +151,27 @@ def _sync_local_view_membership(space):
 
 
 def _on_depsgraph_update(scene, depsgraph):
-    """事件驱动的局部视图成员同步（替代轮询定时器）。"""
+    """事件驱动的局部视图成员同步（物体增删/标记变化时自动刷新面板显示）。"""
     try:
         win, area = _find_editor_area(bpy.context)
         if area is None:
             return
         space = area.spaces.active
         if space is not None and space.type == 'VIEW_3D':
-            _sync_local_view_membership(space)
+            _sync_local_view_membership(space, _panel_keep_names(bpy.context))
     except Exception:
         pass
 
 
 def _setup_profile_area_content(context, win, area, prof):
-    """把分割出的 3D 面板设置为：轮廓相机视角（俯视正交、禁旋转）+ 编辑模式。"""
+    """把分割出的 3D 面板设置为：相机视角（俯视正交、禁旋转）+
+    只显示勾选/当前的轮廓 + 编辑当前轮廓。"""
     region = _view3d_region(area)
     if region is None:
         return
+    keep = _panel_keep_names(context)
+    keep_objs = [bpy.data.objects.get(n) for n in sorted(keep)]
+    keep_objs = [o for o in keep_objs if o is not None]
     base = {"window": win, "screen": win.screen, "area": area,
             "region": region, "scene": context.scene,
             "view_layer": context.view_layer}
@@ -165,15 +182,17 @@ def _setup_profile_area_content(context, win, area, prof):
         except RuntimeError:
             pass
         bpy.ops.object.select_all(action='DESELECT')
-        prof.select_set(True)
+        for o in keep_objs:
+            try:
+                o.select_set(True)
+            except RuntimeError:
+                pass
         context.view_layer.objects.active = prof
-        # 进入局部视图（若未激活）；切换轮廓时仅需保证其成员资格
+        # 进入局部视图（若未激活）；已激活时成员由同步函数维护
         if getattr(space, "local_view", None) is None:
             bpy.ops.view3d.localview()
-        else:
-            prof.local_view_set(space, True)
         bpy.ops.object.mode_set(mode='EDIT')
-        # 曲线全选需要 edit 上下文，单独 override
+        # 编辑目标：当前轮廓（曲线全选需要 edit 上下文，单独 override）
         try:
             with context.temp_override(object=prof, active_object=prof,
                                        edit_object=prof.data,
@@ -188,23 +207,23 @@ def _setup_profile_area_content(context, win, area, prof):
             space.overlay.show_floor = False
             space.overlay.show_axis_x = True           # 显示世界轴，方便与主视图对照原点
             space.overlay.show_axis_y = True
-            space.show_region_ui = False              # 收起侧栏/工具栏
+            space.show_region_ui = False               # 收起侧栏/工具栏
             space.show_region_toolbar = False
-            _sync_local_view_membership(space)
+            _sync_local_view_membership(space, keep)
             # 绑定固定相机：相机视角禁止旋转，平移/缩放驱动相机
             cam = _ensure_profile_camera(context)
-            _aim_camera_at(cam, prof)
+            _aim_camera_at(cam, keep_objs or [prof])
             space.camera = cam
             space.lock_camera = True
             space.region_3d.view_perspective = 'CAMERA'
-            space.region_3d.lock_rotation = True   # View Locks: 锁定旋转
+            space.region_3d.lock_rotation = True       # View Locks: 锁定旋转
 
 
 class CH_OT_profile_edit_window(bpy.types.Operator):
     bl_idname = "curve_hair.profile_edit_window"
     bl_label = "打开轮廓编辑面板"
-    bl_description = ("在当前窗口分割出一个轮廓编辑面板（固定相机俯视、只显示轮廓集合、"
-                      "可平移缩放不可旋转）；已打开时切换到当前选中的轮廓并重新取景")
+    bl_description = ("在当前窗口分割出一个轮廓编辑面板（固定相机俯视、只显示勾选的轮廓、"
+                      "可平移缩放不可旋转）；已打开时按当前勾选刷新并重新取景")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -221,10 +240,10 @@ class CH_OT_profile_edit_window(bpy.types.Operator):
         win, area = _find_editor_area(context)
 
         if win is not None and area is not None:
-            # 复用既有面板：换内容 + 重新取景
+            # 复用既有面板：按勾选刷新 + 重新取景
             _setup_profile_area_content(context, win, area, prof)
             area.tag_redraw()
-            self.report({'INFO'}, f"轮廓编辑面板已切换到「{prof.name}」")
+            self.report({'INFO'}, "轮廓编辑面板已按勾选刷新")
             return {'FINISHED'}
 
         # 分割当前 3D 视图：右侧 32% 作为轮廓面板
@@ -250,7 +269,7 @@ class CH_OT_profile_edit_window(bpy.types.Operator):
         _setup_profile_area_content(context, context.window, area, prof)
         cur_area.tag_redraw()
         area.tag_redraw()
-        self.report({'INFO'}, f"轮廓编辑面板已打开：「{prof.name}」")
+        self.report({'INFO'}, f"轮廓编辑面板已打开（编辑目标：{prof.name}）")
         return {'FINISHED'}
 
 
@@ -354,7 +373,7 @@ def _make_default_profile(name):
 class CH_OT_profile_select(bpy.types.Operator):
     bl_idname = "curve_hair.profile_select"
     bl_label = "选择轮廓曲线"
-    bl_description = "选中该轮廓曲线为当前操作对象"
+    bl_description = "点击：设为编辑目标；再次点击已勾选项：取消勾选（面板不再显示）"
 
     name: bpy.props.StringProperty()
 
@@ -362,7 +381,39 @@ class CH_OT_profile_select(bpy.types.Operator):
         obj = bpy.data.objects.get(self.name)
         if not is_profile(obj):
             return {'CANCELLED'}
+        if obj.get(SELECTED_TAG, False):
+            obj[SELECTED_TAG] = False
+        else:
+            obj[SELECTED_TAG] = True
         context.scene.hc_active_profile = obj
+        return {'FINISHED'}
+
+
+class CH_OT_profile_select_all(bpy.types.Operator):
+    bl_idname = "curve_hair.profile_select_all"
+    bl_label = "全选"
+    bl_description = "勾选全部轮廓曲线（面板全部显示）"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        for name in _profile_names():
+            obj = bpy.data.objects.get(name)
+            if obj is not None:
+                obj[SELECTED_TAG] = True
+        return {'FINISHED'}
+
+
+class CH_OT_profile_select_none(bpy.types.Operator):
+    bl_idname = "curve_hair.profile_select_none"
+    bl_label = "清空"
+    bl_description = "取消全部勾选（面板将只显示当前编辑目标的轮廓）"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        for name in _profile_names():
+            obj = bpy.data.objects.get(name)
+            if obj is not None:
+                obj[SELECTED_TAG] = False
         return {'FINISHED'}
 
 
@@ -376,6 +427,7 @@ class CH_OT_profile_new(bpy.types.Operator):
         curve = _make_default_profile("HC_轮廓")
         obj = bpy.data.objects.new(curve.name, curve)
         obj[PROFILE_TAG] = True
+        obj[SELECTED_TAG] = True
         obj.hide_render = True
         get_profile_collection(context).objects.link(obj)
         context.scene.hc_active_profile = obj
@@ -398,6 +450,7 @@ class CH_OT_profile_duplicate(bpy.types.Operator):
         new_curve = src.data.copy()
         obj = bpy.data.objects.new(new_curve.name, new_curve)
         obj[PROFILE_TAG] = True
+        obj[SELECTED_TAG] = True
         obj.hide_render = True
         get_profile_collection(context).objects.link(obj)
         context.scene.hc_active_profile = obj
@@ -507,6 +560,8 @@ class CH_OT_demo_setup(bpy.types.Operator):
 
 classes = (
     CH_OT_profile_select,
+    CH_OT_profile_select_all,
+    CH_OT_profile_select_none,
     CH_OT_profile_new,
     CH_OT_profile_duplicate,
     CH_OT_profile_delete,
