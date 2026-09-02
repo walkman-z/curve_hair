@@ -13,8 +13,8 @@ WIN_PTR_KEY = "hc_profile_area_win"
 VIEW_LOC_KEY = "hc_profile_view_loc"
 SPLIT_FACTOR = 0.68  # 主视图占 68%，轮廓面板占右侧 32%
 
-# 顶视正交的视口旋转量
-_TOP_ROT = Quaternion((1.0, 0.0, 0.0), 1.5707963267948966)
+# 顶视正交的视口旋转量：相机轴与世界轴对齐（X右、Y上、从 +Z 往下看）= 单位旋转
+_TOP_ROT = Quaternion((1.0, 0.0, 0.0, 0.0))
 
 _timer_running = {"v": False}
 
