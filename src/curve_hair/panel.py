@@ -87,7 +87,7 @@ class CH_PT_profile_panel(bpy.types.Panel):
         col = row.column(align=True)
         col.operator("curve_hair.profile_new", text="", icon='ADD')
         col.operator("curve_hair.profile_delete", text="", icon='REMOVE')
-        col.menu("CH_MT_profile_specials", text="", icon='DOWNARROW_THIN')
+        col.menu("CH_MT_profile_specials", text="", icon='DOWNARROW_HLT')
 
         if prof is not None:
             col = layout.column()
