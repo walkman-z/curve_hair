@@ -200,6 +200,7 @@ def _setup_profile_area_content(context, win, area, prof):
             space.camera = cam
             space.lock_camera = True
             space.region_3d.view_perspective = 'CAMERA'
+            space.region_3d.lock_rotation = True   # View Locks: 锁定旋转
 
 
 class CH_OT_profile_edit_window(bpy.types.Operator):
@@ -293,6 +294,7 @@ class CH_OT_profile_close_window(bpy.types.Operator):
                         bpy.ops.object.mode_set(mode='OBJECT')
                     if space.region_3d.view_perspective == 'CAMERA':
                         space.region_3d.view_perspective = 'PERSP'
+                    space.region_3d.lock_rotation = False
                     space.lock_camera = False
         except RuntimeError:
             pass
