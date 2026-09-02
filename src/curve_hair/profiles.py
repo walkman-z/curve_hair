@@ -44,11 +44,39 @@ def get_profile_collection(context):
 
 
 def _active_profile(context):
-    return getattr(context.scene, "hc_active_profile", None)
+    """当前编辑目标：由列表激活项解析。"""
+    scene = context.scene
+    idx = scene.hc_profile_index
+    if 0 <= idx < len(scene.hc_profiles):
+        return bpy.data.objects.get(scene.hc_profiles[idx].name)
+    return None
 
 
 def _profile_names():
     return [o.name for o in bpy.data.objects if is_profile(o)]
+
+
+def _sync_profile_mirror(scene):
+    """把轮廓对象名同步进 scene.hc_profiles 镜像（仅限操作符/handler 上下文调用，
+    禁止在 draw 中调用——draw 内写 ID 数据会抛异常）。"""
+    names = _profile_names()
+    sig = "|".join(names)
+    if scene.get("hc_profiles_sig") == sig and len(scene.hc_profiles) == len(names):
+        return
+    old = None
+    idx = scene.hc_profile_index
+    if 0 <= idx < len(scene.hc_profiles):
+        old = scene.hc_profiles[idx].name
+    scene["hc_profiles_sig"] = sig
+    scene.hc_profiles.clear()
+    for n in names:
+        scene.hc_profiles.add().name = n
+    scene.hc_profile_index = names.index(old) if old in names else (0 if names else -1)
+
+
+class HC_ProfileItem(bpy.types.PropertyGroup):
+    """轮廓列表镜像项（name = 轮廓对象名）。"""
+    pass
 
 
 def _panel_keep_names(context):
@@ -168,8 +196,9 @@ def _sync_local_view_membership(space, keep):
 
 
 def _on_depsgraph_update(scene, depsgraph):
-    """事件驱动的局部视图成员同步（物体增删/标记变化时自动刷新面板显示）。"""
+    """事件驱动的镜像同步 + 局部视图成员同步（替代轮询定时器）。"""
     try:
+        _sync_profile_mirror(bpy.context.scene)
         win, area = _find_editor_area(bpy.context)
         if area is None:
             return
@@ -398,8 +427,8 @@ def _make_default_profile(name):
 
 class CH_OT_profile_select(bpy.types.Operator):
     bl_idname = "curve_hair.profile_select"
-    bl_label = "选择轮廓曲线"
-    bl_description = "点击：设为编辑目标；再次点击已勾选项：取消勾选（面板不再显示）"
+    bl_label = "勾选轮廓曲线"
+    bl_description = "切换该轮廓是否显示在轮廓编辑面板中"
 
     name: bpy.props.StringProperty()
 
@@ -407,11 +436,7 @@ class CH_OT_profile_select(bpy.types.Operator):
         obj = bpy.data.objects.get(self.name)
         if not is_profile(obj):
             return {'CANCELLED'}
-        if obj.get(SELECTED_TAG, False):
-            obj[SELECTED_TAG] = False
-        else:
-            obj[SELECTED_TAG] = True
-        context.scene.hc_active_profile = obj
+        obj[SELECTED_TAG] = not obj.get(SELECTED_TAG, False)
         return {'FINISHED'}
 
 
@@ -456,7 +481,11 @@ class CH_OT_profile_new(bpy.types.Operator):
         obj[SELECTED_TAG] = True
         obj.hide_render = True
         get_profile_collection(context).objects.link(obj)
-        context.scene.hc_active_profile = obj
+        _sync_profile_mirror(context.scene)
+        for i, it in enumerate(context.scene.hc_profiles):
+            if it.name == obj.name:
+                context.scene.hc_profile_index = i
+                break
         bpy.ops.ed.undo_push(message="新建轮廓曲线")
         return {'FINISHED'}
 
@@ -479,7 +508,11 @@ class CH_OT_profile_duplicate(bpy.types.Operator):
         obj[SELECTED_TAG] = True
         obj.hide_render = True
         get_profile_collection(context).objects.link(obj)
-        context.scene.hc_active_profile = obj
+        _sync_profile_mirror(context.scene)
+        for i, it in enumerate(context.scene.hc_profiles):
+            if it.name == obj.name:
+                context.scene.hc_profile_index = i
+                break
         bpy.ops.ed.undo_push(message="复制轮廓曲线")
         return {'FINISHED'}
 
@@ -498,7 +531,6 @@ class CH_OT_profile_delete(bpy.types.Operator):
         obj = _active_profile(context)
         name = obj.name
         bpy.data.objects.remove(obj, do_unlink=True)
-        context.scene.hc_active_profile = None
         bpy.ops.ed.undo_push(message=f"删除轮廓曲线 {name}")
         return {'FINISHED'}
 
@@ -602,11 +634,9 @@ classes = (
 def register():
     for c in classes:
         bpy.utils.register_class(c)
-    bpy.types.Scene.hc_active_profile = bpy.props.PointerProperty(
-        type=bpy.types.Object,
-        poll=lambda self, obj: is_profile(obj),
-        name="活动轮廓",
-    )
+    bpy.utils.register_class(HC_ProfileItem)
+    bpy.types.Scene.hc_profile_index = bpy.props.IntProperty(default=-1)
+    bpy.types.Scene.hc_profiles = bpy.props.CollectionProperty(type=HC_ProfileItem)
     if _on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
 
@@ -614,6 +644,8 @@ def register():
 def unregister():
     if _on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_update)
-    del bpy.types.Scene.hc_active_profile
+    del bpy.types.Scene.hc_profiles
+    del bpy.types.Scene.hc_profile_index
+    bpy.utils.unregister_class(HC_ProfileItem)
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

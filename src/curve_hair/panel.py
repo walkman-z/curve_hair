@@ -1,18 +1,65 @@
-"""侧边栏 N 面板：轮廓曲线管理列表与入口。
+"""侧边栏 N 面板：轮廓曲线管理（形态键风格列表 + 右侧加减/下拉菜单）。
 
-注意：draw() 内严格只读——Blender 禁止在绘制上下文写 ID 数据
-（包括 id["key"] 与 CollectionProperty 写入），所有写入都放在操作符里。
+注意：draw() 内严格只读；镜像同步走 depsgraph 事件与一次性定时器。
 """
 
 import bpy
 
 from .profiles import (
-    is_profile,
     usage_count,
     _active_profile,
     _find_editor_area,
+    _sync_profile_mirror,
     _profile_names,
 )
+
+
+def _delayed_sync():
+    """draw 检测到镜像过期时调度：在 draw 之外完成同步并刷新界面。"""
+    try:
+        _sync_profile_mirror(bpy.context.scene)
+        for w in bpy.context.window_manager.windows:
+            for area in w.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
+    except Exception:
+        pass
+    return None
+
+
+class CH_UL_profiles(bpy.types.UIList):
+    bl_idname = "CH_UL_profiles"
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        if self.layout_type not in {'DEFAULT', 'COMPACT'}:
+            return
+        obj = bpy.data.objects.get(item.name)
+        row = layout.row(align=True)
+        if obj is None:
+            row.label(text=item.name, icon='ERROR')
+            return
+        # 勾选（是否进入面板视图）
+        selected = bool(obj.get("hc_selected", False))
+        icn = 'CHECKBOX_HLT' if selected else 'CHECKBOX_DEHLT'
+        op = row.operator("curve_hair.profile_select", text="", icon=icn, emboss=False)
+        op.name = item.name
+        row.label(text=f"{item.name}  ({usage_count(obj)})")
+
+
+class CH_MT_profile_specials(bpy.types.Menu):
+    bl_idname = "CH_MT_profile_specials"
+    bl_label = "轮廓特殊操作"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator("curve_hair.profile_duplicate", text="复制轮廓", icon='DUPLICATE')
+        layout.operator("curve_hair.profile_select_all", text="勾选全部", icon='CHECKBOX_HLT')
+        layout.operator("curve_hair.profile_select_none", text="清空勾选", icon='CHECKBOX_DEHLT')
+        layout.separator()
+        layout.operator("curve_hair.profile_toggle_cyclic", icon='MOD_SCREW')
+        layout.operator("curve_hair.profile_apply_bevel", icon='MOD_CURVE')
+        layout.separator()
+        layout.operator("curve_hair.demo_setup", icon='PLAY')
 
 
 class CH_PT_profile_panel(bpy.types.Panel):
@@ -27,35 +74,26 @@ class CH_PT_profile_panel(bpy.types.Panel):
         scene = context.scene
         prof = _active_profile(context)
 
-        # 轮廓列表（只读绘制：●=已勾选进入面板视图，点击行=设为编辑目标并切换勾选）
-        col = layout.column(align=True)
-        for name in _profile_names():
-            obj = bpy.data.objects.get(name)
-            if obj is None:
-                continue
-            active = scene.hc_active_profile == obj
-            selected = bool(obj.get("hc_selected", False))
-            mark = "●" if selected else "○"
-            row = col.row(align=True)
-            op = row.operator("curve_hair.profile_select",
-                              text=f"{mark} {name}  ({usage_count(obj)} 引用)",
-                              depress=active)
-            op.name = name
+        # 镜像过期时调度一次后台同步（draw 内禁止写数据）
+        names = _profile_names()
+        if scene.get("hc_profiles_sig") != "|".join(names):
+            if not bpy.app.timers.is_registered(_delayed_sync):
+                bpy.app.timers.register(_delayed_sync, first_interval=0.0)
 
-        row = col.row(align=True)
-        row.operator("curve_hair.profile_select_all", text="全选")
-        row.operator("curve_hair.profile_select_none", text="清空")
-
-        row = col.row(align=True)
-        row.operator("curve_hair.profile_new", text="新建", icon='ADD')
-        row.operator("curve_hair.profile_duplicate", text="复制", icon='DUPLICATE')
-        row.operator("curve_hair.profile_delete", text="删除", icon='X')
+        # 形态键风格：列表 + 右侧 ＋/－/下拉
+        row = layout.row()
+        row.template_list("CH_UL_profiles", "", scene, "hc_profiles",
+                          scene, "hc_profile_index", rows=5)
+        col = row.column(align=True)
+        col.operator("curve_hair.profile_new", text="", icon='ADD')
+        col.operator("curve_hair.profile_delete", text="", icon='REMOVE')
+        col.menu("CH_MT_profile_specials", text="", icon='DOWNARROW_THIN')
 
         if prof is not None:
             col = layout.column()
             col.prop(prof, "name", text="名称")
+            col.label(text=f"被引用：{usage_count(prof)} 条曲线")
             row = col.row(align=True)
-            row.operator("curve_hair.profile_toggle_cyclic", icon='MOD_SCREW')
             row.operator("curve_hair.profile_apply_bevel",
                          icon='MOD_CURVE', text="应用到选中曲线倒角")
         else:
@@ -77,6 +115,8 @@ class CH_PT_profile_panel(bpy.types.Panel):
 
 
 classes = (
+    CH_UL_profiles,
+    CH_MT_profile_specials,
     CH_PT_profile_panel,
 )
 
