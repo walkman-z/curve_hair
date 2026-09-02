@@ -2,7 +2,7 @@
 
 import bpy
 
-from .profiles import is_profile, usage_count, _active_profile
+from .profiles import is_profile, usage_count, _active_profile, _find_editor_window
 
 
 class CH_UL_profiles(bpy.types.UIList):
@@ -69,10 +69,15 @@ class CH_PT_profile_panel(bpy.types.Panel):
         col.operator("curve_hair.demo_setup", icon='PLAY')
         col.separator()
 
-        big = col.column()
-        big.scale_y = 1.5
-        big.enabled = prof is not None
-        big.operator("curve_hair.profile_edit_window", icon='WINDOW')
+        win_open = _find_editor_window(context.window_manager) is not None
+        row = col.row(align=True)
+        row.enabled = prof is not None
+        row.operator("curve_hair.profile_edit_window",
+                     text="聚焦轮廓窗口" if win_open else "打开轮廓窗口",
+                     icon='WINDOW')
+        sub = row.row(align=True)
+        sub.enabled = win_open
+        sub.operator("curve_hair.profile_close_window", text="", icon='X')
 
 
 classes = (

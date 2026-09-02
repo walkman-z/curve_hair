@@ -2,9 +2,19 @@
 
 import bpy
 
+# Windows 下用 ctypes 缩放轮廓编辑窗口（Blender API 的 Window 尺寸只读）
+WINDOWS = __import__("sys").platform == "win32"
+if WINDOWS:
+    import ctypes
+    import ctypes.wintypes as _wt
+
 # 轮廓曲线对象的自定义属性标记
 PROFILE_TAG = "hc_profile"
 PROFILE_COLLECTION_NAME = "HC_轮廓曲线"
+
+# 轮廓编辑窗口（在 WindowManager 上的 IDProperty 键，值为窗口指针字符串）
+WIN_PTR_KEY = "hc_profile_win_ptr"
+PROFILE_WIN_W, PROFILE_WIN_H = 440, 480
 
 
 def is_profile(obj):
@@ -26,7 +36,6 @@ def get_profile_collection(context):
         coll = bpy.data.collections.new(PROFILE_COLLECTION_NAME)
         context.scene.collection.children.link(coll)
     else:
-        # 确保已挂到当前场景
         def _linked(c, root):
             if c == root:
                 return True
@@ -40,6 +49,175 @@ def _active_profile(context):
     return getattr(context.scene, "hc_active_profile", None)
 
 
+# ---------- 轮廓编辑窗口（唯一标识 + 复用） ----------
+
+def _find_editor_window(wm):
+    ptr = wm.get(WIN_PTR_KEY)
+    if not ptr:
+        return None
+    for w in wm.windows:
+        if str(w.as_pointer()) == ptr:
+            return w
+    return None
+
+
+def _view3d_of(window):
+    for area in window.screen.areas:
+        if area.type == 'VIEW_3D':
+            for region in area.regions:
+                if region.type == 'WINDOW':
+                    return area, region
+    return None, None
+
+
+def _win32_move_resize(hwnd, w, h):
+    """把窗口缩到小窗尺寸并放到工作区右上角。"""
+    user32 = ctypes.windll.user32
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+    rect = RECT()
+    # SPI_GETWORKAREA = 0x0030（任务栏以外的工作区）
+    user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
+    x = max(rect.right - w - 16, rect.left)
+    y = rect.top + 40
+    user32.SetWindowPos(hwnd, 0, x, y, w, h, 0x0004)  # SWP_NOZORDER
+
+
+def _enum_process_hwnds():
+    user32 = ctypes.windll.user32
+    pid = ctypes.windll.kernel32.GetCurrentProcessId()
+    found = set()
+    CBPROTO = ctypes.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM)
+
+    def _cb(hwnd, lparam):
+        if user32.IsWindowVisible(hwnd):
+            wpid = _wt.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value == pid:
+                found.add(hwnd)
+        return True
+
+    cb = CBPROTO(_cb)
+    user32.EnumWindows(cb, 0)
+    return found
+
+
+def _setup_profile_window_content(context, win, prof):
+    """把窗口内容设置为：顶视正交 + 局部视图仅显示 prof + 编辑模式。"""
+    area, region = _view3d_of(win)
+    if area is None:
+        return
+    override = {"window": win, "screen": win.screen, "area": area,
+                "region": region, "scene": context.scene,
+                "view_layer": context.view_layer,
+                "object": prof, "active_object": prof,
+                "edit_object": prof.data,
+                "selected_objects": [prof], "selected_editable_objects": [prof]}
+    with context.temp_override(**override):
+        space = area.spaces.active
+        # 已在局部视图则先退出（换轮廓或重建隔离）
+        try:
+            if getattr(space, "local_view", None) is not None:
+                bpy.ops.object.mode_set(mode='OBJECT')
+                bpy.ops.view3d.localview()
+        except RuntimeError:
+            pass
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.object.select_all(action='DESELECT')
+        prof.select_set(True)
+        context.view_layer.objects.active = prof
+        bpy.ops.view3d.localview()                    # 只显示这条轮廓
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            bpy.ops.curve.select_all(action='SELECT')
+        except RuntimeError:
+            pass
+        bpy.ops.view3d.view_axis(type='TOP')          # 正对轮廓 XY 平面
+        bpy.ops.view3d.view_selected()                # 聚焦取景
+        if space.type == 'VIEW_3D':
+            space.shading.type = 'SOLID'
+            space.overlay.show_floor = False
+            space.overlay.show_axis_x = False
+            space.overlay.show_axis_y = False
+            space.show_region_ui = False              # 收起侧栏/工具栏，画布最大化
+            space.show_region_toolbar = False
+
+
+class CH_OT_profile_edit_window(bpy.types.Operator):
+    bl_idname = "curve_hair.profile_edit_window"
+    bl_label = "打开轮廓编辑窗口"
+    bl_description = ("打开小轮廓编辑窗口（顶视正交、只显示当前轮廓、原生编辑工具）；"
+                      "已打开时切换到当前选中的轮廓并重新聚焦")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return is_profile(_active_profile(context))
+
+    def execute(self, context):
+        prof = _active_profile(context)
+        wm = context.window_manager
+        win = _find_editor_window(wm)
+
+        if win is not None:
+            # 复用既有窗口：换内容 + 重新聚焦
+            _setup_profile_window_content(context, win, prof)
+            win.screen.tag_redraw()
+            self.report({'INFO'}, f"轮廓编辑窗口已切换到「{prof.name}」")
+            return {'FINISHED'}
+
+        # 新建窗口
+        before_ptrs = {w.as_pointer() for w in wm.windows}
+        hwnds_before = _enum_process_hwnds() if WINDOWS else None
+        try:
+            bpy.ops.wm.window_new_main()
+        except RuntimeError:
+            self.report({'WARNING'}, "无法创建新窗口")
+            return {'CANCELLED'}
+        new_wins = [w for w in wm.windows if w.as_pointer() not in before_ptrs]
+        if not new_wins:
+            self.report({'WARNING'}, "未找到新建的窗口")
+            return {'CANCELLED'}
+        win = new_wins[0]
+        wm[WIN_PTR_KEY] = str(win.as_pointer())
+
+        # Windows：把窗口缩成小窗（Blender API 尺寸只读，只能借道 Win32）
+        if WINDOWS and hwnds_before is not None:
+            try:
+                new_hwnds = _enum_process_hwnds() - hwnds_before
+                if len(new_hwnds) == 1:
+                    _win32_move_resize(new_hwnds.pop(), PROFILE_WIN_W, PROFILE_WIN_H)
+            except Exception as e:
+                self.report({'INFO'}, f"窗口已打开（尺寸调整失败: {e}）")
+
+        _setup_profile_window_content(context, win, prof)
+        self.report({'INFO'}, f"轮廓编辑窗口已打开：「{prof.name}」")
+        return {'FINISHED'}
+
+
+class CH_OT_profile_close_window(bpy.types.Operator):
+    bl_idname = "curve_hair.profile_close_window"
+    bl_label = "关闭轮廓编辑窗口"
+    bl_description = "关闭轮廓编辑小窗口"
+
+    @classmethod
+    def poll(cls, context):
+        return _find_editor_window(context.window_manager) is not None
+
+    def execute(self, context):
+        wm = context.window_manager
+        win = _find_editor_window(wm)
+        if win is None:
+            return {'CANCELLED'}
+        with context.temp_override(window=win, screen=win.screen):
+            bpy.ops.wm.window_close()
+        wm[WIN_PTR_KEY] = ""
+        return {'FINISHED'}
+
+
+# ---------- 轮廓曲线基础操作 ----------
+
 def _make_default_profile(name):
     """默认轮廓：扁平椭圆（动漫发片截面），贝塞尔 4 点闭合 2D 曲线。"""
     curve = bpy.data.curves.new(name, type='CURVE')
@@ -48,7 +226,6 @@ def _make_default_profile(name):
     curve.resolution_u = 12
     spline = curve.splines.new('BEZIER')
     spline.use_cyclic_u = True
-    # 扁椭圆：宽 1.0，厚 0.36
     rx, ry = 0.5, 0.18
     pts = [(rx, 0.0), (0.0, ry), (-rx, 0.0), (0.0, -ry)]
     spline.bezier_points.add(len(pts) - 1)
@@ -72,7 +249,6 @@ class CH_OT_profile_new(bpy.types.Operator):
         obj.hide_render = True
         get_profile_collection(context).objects.link(obj)
         context.scene.hc_active_profile = obj
-        # 让列表索引指向它（面板 draw 中会同步）
         try:
             context.scene.hc_profile_index = list(bpy.data.objects).index(obj)
         except ValueError:
@@ -172,7 +348,7 @@ class CH_OT_profile_apply_bevel(bpy.types.Operator):
 class CH_OT_demo_setup(bpy.types.Operator):
     bl_idname = "curve_hair.demo_setup"
     bl_label = "创建测试路径"
-    bl_description = "创建一条 S 形测试路径曲线，并应用当前轮廓为其倒角（用于验证编辑器的实时效果）"
+    bl_description = "创建一条 S 形测试路径曲线，并应用当前轮廓为其倒角（用于验证编辑效果）"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -203,51 +379,6 @@ class CH_OT_demo_setup(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class CH_OT_profile_edit_window(bpy.types.Operator):
-    bl_idname = "curve_hair.profile_edit_window"
-    bl_label = "打开轮廓编辑窗口"
-    bl_description = ("新建一个 Blender 窗口编辑轮廓：顶视图正交 + 局部视图隔离，"
-                      "直接进入曲线编辑模式（原生工具：拖点/手柄、V 键切换手柄类型等）")
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return is_profile(_active_profile(context))
-
-    def execute(self, context):
-        prof = _active_profile(context)
-
-        # 新窗口（独立于当前窗口的工作区布局）
-        try:
-            bpy.ops.wm.window_new_main()
-        except RuntimeError:
-            bpy.ops.wm.window_new()
-        win = context.window_manager.windows[-1]
-
-        area = next(a for a in win.screen.areas if a.type == 'VIEW_3D')
-        region = next(r for r in area.regions if r.type == 'WINDOW')
-        with context.temp_override(window=win, screen=win.screen,
-                                   area=area, region=region,
-                                   scene=context.scene, view_layer=context.view_layer):
-            bpy.ops.object.select_all(action='DESELECT')
-            prof.select_set(True)
-            context.view_layer.objects.active = prof
-            bpy.ops.view3d.localview()          # 局部视图：只显示这条轮廓
-            bpy.ops.object.mode_set(mode='EDIT')
-            bpy.ops.curve.select_all(action='SELECT')
-            bpy.ops.view3d.view_axis(type='TOP')  # 顶视正交：正对轮廓所在 XY 平面
-            bpy.ops.view3d.view_selected()        # 聚焦取景
-            space = area.spaces.active
-            if space.type == 'VIEW_3D':
-                space.shading.type = 'SOLID'
-                space.overlay.show_floor = False
-                space.overlay.show_axis_x = False
-                space.overlay.show_axis_y = False
-
-        self.report({'INFO'}, f"已在新窗口打开轮廓「{prof.name}」（原生曲线编辑）")
-        return {'FINISHED'}
-
-
 classes = (
     CH_OT_profile_new,
     CH_OT_profile_duplicate,
@@ -256,6 +387,7 @@ classes = (
     CH_OT_profile_apply_bevel,
     CH_OT_demo_setup,
     CH_OT_profile_edit_window,
+    CH_OT_profile_close_window,
 )
 
 
