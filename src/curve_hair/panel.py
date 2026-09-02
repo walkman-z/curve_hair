@@ -2,29 +2,31 @@
 
 import bpy
 
-from .profiles import is_profile, usage_count, _active_profile, _find_editor_area
+from .profiles import (
+    is_profile,
+    usage_count,
+    _active_profile,
+    _find_editor_area,
+    _sync_profile_mirror,
+)
 
 
 class CH_UL_profiles(bpy.types.UIList):
     bl_idname = "CH_UL_profiles"
 
-    def filter_items(self, context, data, property):
-        flt_flags = [0] * len(data)
-        for i, obj in enumerate(data):
-            if is_profile(obj):
-                flt_flags[i] = self.bitflag_filter
-        order = sorted(range(len(data)), key=lambda i: data[i].name.lower())
-        return flt_flags, order
-
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         if self.layout_type not in {'DEFAULT', 'COMPACT'}:
             return
+        obj = bpy.data.objects.get(item.name)
         row = layout.row(align=True)
-        row.prop(item, "name", text="", emboss=False, icon='CURVE_BEZCURVE')
-        row2 = row.row()
-        row2.alignment = 'RIGHT'
-        row2.enabled = False
-        row2.label(text=f"{usage_count(item)} 引用")
+        if obj is not None:
+            row.prop(item, "name", text="", emboss=False, icon='CURVE_BEZCURVE')
+            row2 = row.row()
+            row2.alignment = 'RIGHT'
+            row2.enabled = False
+            row2.label(text=f"{usage_count(obj)} 引用")
+        else:
+            row.label(text=item.name, icon='ERROR')
 
 
 class CH_PT_profile_panel(bpy.types.Panel):
@@ -38,16 +40,17 @@ class CH_PT_profile_panel(bpy.types.Panel):
         layout = self.layout
         scene = context.scene
 
-        col = layout.column()
-        col.template_list("CH_UL_profiles", "", bpy.data.objects, "", scene, "hc_profile_index")
+        _sync_profile_mirror(scene)
 
-        # 把列表索引同步到活动轮廓（供操作符使用）
-        objs = bpy.data.objects
+        col = layout.column()
+        col.template_list("CH_UL_profiles", "", scene, "hc_profiles", scene, "hc_profile_index")
+
+        # 列表选中项 → 活动轮廓
         idx = scene.hc_profile_index
-        if 0 <= idx < len(objs):
-            candidate = objs[idx]
-            if is_profile(candidate) and scene.hc_active_profile != candidate:
-                scene.hc_active_profile = candidate
+        if 0 <= idx < len(scene.hc_profiles):
+            obj = bpy.data.objects.get(scene.hc_profiles[idx].name)
+            if is_profile(obj) and scene.hc_active_profile != obj:
+                scene.hc_active_profile = obj
 
         prof = _active_profile(context)
 

@@ -9,6 +9,15 @@
 - C 类形状曲线：参考面绘制、自动管帧、分组管理
 - M/C 绑定核心链路（实例 + Curve 修改器 + GN 内长度适配）
 
+## [0.5.1] - 2026-09-02
+
+### 修复
+- 打开/聚焦/关闭轮廓面板时报 `Screen has no attribute tag_redraw`：
+  该方法只存在于 Area，三处全部改用 `area.tag_redraw()`（功能本身正常，仅结尾报错）
+- N 面板每次重绘刷 `Property not found: BlendDataObjects` 警告：
+  template_list 不能直接挂 `bpy.data.objects`，改为 CollectionProperty 名称镜像
+  （`scene.hc_profiles`，签名比对按需重建），UIList 由此简化
+
 ## [0.5.0] - 2026-09-02
 
 ### 变更（方案再转向，采纳用户反馈）

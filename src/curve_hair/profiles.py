@@ -44,6 +44,37 @@ def _active_profile(context):
     return getattr(context.scene, "hc_active_profile", None)
 
 
+# ---------- 面板列表镜像（template_list 需要属主+属性，不能直接用 bpy.data.objects） ----------
+
+class HC_ProfileItem(bpy.types.PropertyGroup):
+    pass
+
+
+def _profile_names():
+    return [o.name for o in bpy.data.objects if is_profile(o)]
+
+
+def _sync_profile_mirror(scene):
+    """把轮廓对象名同步进 scene.hc_profiles 镜像（签名变化时才重建）。"""
+    names = _profile_names()
+    sig = "|".join(names)
+    if scene.get("hc_profiles_sig") == sig and len(scene.hc_profiles) == len(names):
+        return
+    scene["hc_profiles_sig"] = sig
+    scene.hc_profiles.clear()
+    for n in names:
+        scene.hc_profiles.add().name = n
+
+
+def _set_active_index(scene, obj):
+    if obj is None:
+        return
+    for i, item in enumerate(scene.hc_profiles):
+        if item.name == obj.name:
+            scene.hc_profile_index = i
+            return
+
+
 # ---------- 当前窗口内的轮廓编辑面板（分割 area，唯一标识复用） ----------
 
 def _find_editor_area(context):
@@ -135,7 +166,7 @@ class CH_OT_profile_edit_window(bpy.types.Operator):
         if win is not None and area is not None:
             # 复用既有面板：换内容 + 重新聚焦
             _setup_profile_area_content(context, win, area, prof)
-            win.screen.tag_redraw()
+            area.tag_redraw()
             self.report({'INFO'}, f"轮廓编辑面板已切换到「{prof.name}」")
             return {'FINISHED'}
 
@@ -160,7 +191,8 @@ class CH_OT_profile_edit_window(bpy.types.Operator):
         wm[WIN_PTR_KEY] = str(context.window.as_pointer())
 
         _setup_profile_area_content(context, context.window, area, prof)
-        context.screen.tag_redraw()
+        cur_area.tag_redraw()
+        area.tag_redraw()
         self.report({'INFO'}, f"轮廓编辑面板已打开：「{prof.name}」")
         return {'FINISHED'}
 
@@ -192,7 +224,8 @@ class CH_OT_profile_close_window(bpy.types.Operator):
                 continue
         wm[AREA_PTR_KEY] = ""
         wm[WIN_PTR_KEY] = ""
-        win.screen.tag_redraw()
+        if context.area is not None:
+            context.area.tag_redraw()
         if not ok:
             self.report({'WARNING'}, "自动合并失败，可手动拖拽合并面板")
             return {'CANCELLED'}
@@ -232,10 +265,8 @@ class CH_OT_profile_new(bpy.types.Operator):
         obj.hide_render = True
         get_profile_collection(context).objects.link(obj)
         context.scene.hc_active_profile = obj
-        try:
-            context.scene.hc_profile_index = list(bpy.data.objects).index(obj)
-        except ValueError:
-            pass
+        _sync_profile_mirror(context.scene)
+        _set_active_index(context.scene, obj)
         bpy.ops.ed.undo_push(message="新建轮廓曲线")
         return {'FINISHED'}
 
@@ -377,16 +408,20 @@ classes = (
 def register():
     for c in classes:
         bpy.utils.register_class(c)
+    bpy.utils.register_class(HC_ProfileItem)
     bpy.types.Scene.hc_active_profile = bpy.props.PointerProperty(
         type=bpy.types.Object,
         poll=lambda self, obj: is_profile(obj),
         name="活动轮廓",
     )
     bpy.types.Scene.hc_profile_index = bpy.props.IntProperty(default=-1)
+    bpy.types.Scene.hc_profiles = bpy.props.CollectionProperty(type=HC_ProfileItem)
 
 
 def unregister():
+    del bpy.types.Scene.hc_profiles
     del bpy.types.Scene.hc_profile_index
     del bpy.types.Scene.hc_active_profile
+    bpy.utils.unregister_class(HC_ProfileItem)
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
