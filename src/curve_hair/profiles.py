@@ -1,6 +1,7 @@
 """轮廓曲线数据管理与相关操作符。"""
 
 import bpy
+from mathutils import Quaternion, Vector
 
 # 轮廓曲线对象的自定义属性标记
 PROFILE_TAG = "hc_profile"
@@ -9,7 +10,13 @@ PROFILE_COLLECTION_NAME = "HC_轮廓曲线"
 # 轮廓编辑面板在 WindowManager 上的 IDProperty 键（值为指针字符串）
 AREA_PTR_KEY = "hc_profile_area_ptr"
 WIN_PTR_KEY = "hc_profile_area_win"
+VIEW_LOC_KEY = "hc_profile_view_loc"
 SPLIT_FACTOR = 0.68  # 主视图占 68%，轮廓面板占右侧 32%
+
+# 顶视正交的视口旋转量
+_TOP_ROT = Quaternion((1.0, 0.0, 0.0), 1.5707963267948966)
+
+_timer_running = {"v": False}
 
 
 def is_profile(obj):
@@ -124,6 +131,11 @@ def _setup_profile_area_content(context, win, area, prof):
             space.overlay.show_axis_y = False
             space.show_region_ui = False              # 收起侧栏/工具栏
             space.show_region_toolbar = False
+            r3d = space.region_3d
+            r3d.view_perspective = 'ORTHO'
+            r3d.view_rotation = _TOP_ROT.copy()
+            # 记录锁定视点（定时器据此维持，只留缩放自由）
+            context.window_manager[VIEW_LOC_KEY] = list(r3d.view_location)
         # 曲线全选需要 edit 上下文，单独 override（不能混入对象级操作）
         try:
             with context.temp_override(object=prof, active_object=prof,
@@ -132,6 +144,71 @@ def _setup_profile_area_content(context, win, area, prof):
                                        selected_editable_objects=[prof]):
                 bpy.ops.curve.select_all(action='SELECT')
         except RuntimeError:
+            pass
+
+
+# ---------- 面板维持定时器：视角锁定（顶视正交、只留缩放）+ 局部视图自愈 ----------
+
+def _profile_guard_timer():
+    try:
+        context = bpy.context
+        win, area = _find_editor_area(context)
+        if area is None:
+            _timer_running["v"] = False
+            return None  # 面板已不存在，停止定时器
+        region = _view3d_region(area)
+        prof = getattr(context.scene, "hc_active_profile", None)
+        space = area.spaces.active
+
+        if space is not None and space.type == 'VIEW_3D':
+            r3d = space.region_3d
+            # 1) 视角锁定：顶视正交、视点固定，缩放距离不干预
+            if r3d.view_perspective != 'ORTHO':
+                r3d.view_perspective = 'ORTHO'
+            try:
+                if r3d.view_rotation.rotation_difference(_TOP_ROT).angle > 1e-3:
+                    r3d.view_rotation = _TOP_ROT.copy()
+            except Exception:
+                r3d.view_rotation = _TOP_ROT.copy()
+            loc = context.window_manager.get(VIEW_LOC_KEY)
+            if loc and (r3d.view_location - Vector(loc)).length > 1e-5:
+                r3d.view_location = Vector(loc)
+
+            # 2) 局部视图自愈：丢失时（撤销等）用当前轮廓重建隔离
+            if getattr(space, "local_view", None) is None \
+                    and prof is not None and is_profile(prof) \
+                    and _ensure_profile_in_scene(context, prof):
+                try:
+                    with context.temp_override(window=win, screen=win.screen,
+                                               area=area, region=region,
+                                               scene=context.scene,
+                                               view_layer=context.view_layer):
+                        bpy.ops.object.select_all(action='DESELECT')
+                        prof.select_set(True)
+                        context.view_layer.objects.active = prof
+                        bpy.ops.view3d.localview()
+                        bpy.ops.object.mode_set(mode='EDIT')
+                        area.tag_redraw()
+                except RuntimeError:
+                    pass
+    except Exception:
+        _timer_running["v"] = False
+        return None  # 异常即停，避免无限刷错
+    return 0.25
+
+
+def _ensure_guard_timer():
+    if not _timer_running["v"]:
+        _timer_running["v"] = True
+        bpy.app.timers.register(_profile_guard_timer, first_interval=0.25)
+
+
+def _stop_guard_timer():
+    _timer_running["v"] = False
+    if bpy.app.timers.is_registered(_profile_guard_timer):
+        try:
+            bpy.app.timers.unregister(_profile_guard_timer)
+        except Exception:
             pass
 
 
@@ -158,6 +235,7 @@ class CH_OT_profile_edit_window(bpy.types.Operator):
         if win is not None and area is not None:
             # 复用既有面板：换内容 + 重新聚焦
             _setup_profile_area_content(context, win, area, prof)
+            _ensure_guard_timer()
             area.tag_redraw()
             self.report({'INFO'}, f"轮廓编辑面板已切换到「{prof.name}」")
             return {'FINISHED'}
@@ -183,6 +261,7 @@ class CH_OT_profile_edit_window(bpy.types.Operator):
         wm[WIN_PTR_KEY] = str(context.window.as_pointer())
 
         _setup_profile_area_content(context, context.window, area, prof)
+        _ensure_guard_timer()
         cur_area.tag_redraw()
         area.tag_redraw()
         self.report({'INFO'}, f"轮廓编辑面板已打开：「{prof.name}」")
@@ -203,6 +282,7 @@ class CH_OT_profile_close_window(bpy.types.Operator):
         if area is None:
             return {'CANCELLED'}
         wm = context.window_manager
+        _stop_guard_timer()
 
         # 合并前先退出面板的局部视图/编辑模式，保证任意一侧存活时状态都正常
         region = _view3d_region(area)
@@ -450,6 +530,7 @@ def register():
 
 
 def unregister():
+    _stop_guard_timer()
     del bpy.types.Scene.hc_active_profile
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
