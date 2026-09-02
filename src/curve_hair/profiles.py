@@ -107,23 +107,20 @@ def _ensure_profile_camera(context):
 
 
 def _aim_camera_at(cam_obj, prof):
-    """把相机移到轮廓正上方（俯视、正交），视野包住轮廓。"""
+    """相机固定在世界原点正上方俯视（与主视图 numpad7 顶视同基准），
+    正交视野从原点出发包住轮廓。"""
     pts = []
     spline = prof.data.splines[0]
     if spline.type == 'BEZIER':
         pts = [(bp.co.x, bp.co.y) for bp in spline.bezier_points]
     else:
         pts = [(p.co.x, p.co.y) for p in spline.points]
-    if not pts:
-        pts = [(0.0, 0.0)]
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    cx = (min(xs) + max(xs)) / 2.0
-    cy = (min(ys) + max(ys)) / 2.0
-    span = max(max(xs) - min(xs), max(ys) - min(ys), 1e-4)
-    cam_obj.location = (cx, cy, 10.0)
-    cam_obj.rotation_euler = (0.0, 0.0, 0.0)  # 俯视：-Z 朝下，+Y 屏幕向上
-    cam_obj.data.ortho_scale = span * 1.4
+    radius = 0.5
+    for x, y in pts:
+        radius = max(radius, abs(x), abs(y))
+    cam_obj.location = (0.0, 0.0, 10.0)
+    cam_obj.rotation_euler = (0.0, 0.0, 0.0)  # 从原点正上方往下看，+Y 屏幕向上
+    cam_obj.data.ortho_scale = radius * 2.0 * 1.2
 
 
 def _sync_local_view_membership(space):
@@ -189,8 +186,8 @@ def _setup_profile_area_content(context, win, area, prof):
         if space.type == 'VIEW_3D':
             space.shading.type = 'SOLID'
             space.overlay.show_floor = False
-            space.overlay.show_axis_x = False
-            space.overlay.show_axis_y = False
+            space.overlay.show_axis_x = True           # 显示世界轴，方便与主视图对照原点
+            space.overlay.show_axis_y = True
             space.show_region_ui = False              # 收起侧栏/工具栏
             space.show_region_toolbar = False
             _sync_local_view_membership(space)
@@ -281,7 +278,7 @@ class CH_OT_profile_close_window(bpy.types.Operator):
                                        view_layer=context.view_layer):
                 space = area.spaces.active
                 if space.type == 'VIEW_3D':
-                    space.overlay.show_floor = True
+                    space.overlay.show_floor = False
                     space.overlay.show_axis_x = True
                     space.overlay.show_axis_y = True
                     space.show_region_ui = True
