@@ -1,6 +1,7 @@
 """轮廓曲线数据管理与相关操作符。"""
 
 import bpy
+from mathutils import Quaternion, Vector
 
 # 轮廓曲线对象的自定义属性标记
 PROFILE_TAG = "hc_profile"
@@ -85,6 +86,19 @@ def _view3d_region(area):
     return None
 
 
+# 临时调试（定位相机视角问题，随后移除）
+DEBUG_LOG_PATH = r"D:\DEEPSEEK\曲线头发插件\guard_debug.log"
+
+
+def _dbg(msg):
+    try:
+        import time as _t
+        with open(DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(_t.strftime("%H:%M:%S") + " " + msg + "\n")
+    except Exception:
+        pass
+
+
 def _ensure_profile_in_scene(context, prof):
     """撤销等操作可能把轮廓对象从视图层移除（对象数据块仍在）；
     必要时重新挂入轮廓集合，恢复成功返回 True。须在操作符上下文中调用。"""
@@ -111,6 +125,9 @@ def _ensure_profile_camera(context):
         cam_data.clip_start = 0.1
         cam_data.clip_end = 200.0
         cam_obj = bpy.data.objects.new(CAMERA_NAME, cam_data)
+        cam_obj.rotation_euler = (0.0, 0.0, 0.0)       # 出生即正上方俯视
+        cam_obj.lock_rotation = (True, True, True)     # 物体属性锁：禁旋转
+        # 注：lock_location 不锁——面板平移需驱动相机位移（位移始终为俯视平面内平移）
         cam_obj.hide_render = True
         cam_obj.hide_viewport = True
         get_profile_collection(context).objects.link(cam_obj)
@@ -210,13 +227,24 @@ def _setup_profile_area_content(context, win, area, prof):
             space.show_region_ui = False               # 收起侧栏/工具栏
             space.show_region_toolbar = False
             _sync_local_view_membership(space, keep)
-            # 绑定固定相机：相机视角禁止旋转，平移/缩放驱动相机
             cam = _ensure_profile_camera(context)
             _aim_camera_at(cam, keep_objs or [prof])
             space.camera = cam
-            space.lock_camera = True
+            space.lock_camera = True                    # 平移/缩放驱动相机
             space.region_3d.view_perspective = 'CAMERA'
-            space.region_3d.lock_rotation = True       # View Locks: 锁定旋转
+            space.region_3d.lock_rotation = True        # View Locks: 锁定旋转
+            _aim_camera_at(cam, keep_objs or [prof])    # 绑定后再次摆正位姿
+            # 把区域视图状态强制同步为相机状态：清除残留旧视角，
+            # 防止首帧「视图→相机」同步把歪视角写回相机
+            r3d = space.region_3d
+            r3d.view_rotation = cam.rotation_euler.to_quaternion()
+            r3d.view_location = Vector(cam.location)
+            _dbg(f"setup done: bound={space.camera.name} "
+                 f"cam_loc={tuple(round(v, 2) for v in space.camera.location)} "
+                 f"cam_rot={tuple(round(v, 3) for v in space.camera.rotation_euler)} "
+                 f"vp={space.region_3d.view_perspective} "
+                 f"r3d_rot={tuple(round(v, 3) for v in space.region_3d.view_rotation)} "
+                 f"scene_cam={context.scene.camera.name if context.scene.camera else None}")
 
 
 class CH_OT_profile_edit_window(bpy.types.Operator):
@@ -310,8 +338,6 @@ class CH_OT_profile_close_window(bpy.types.Operator):
                         bpy.ops.object.mode_set(mode='OBJECT')
                     if space.region_3d.view_perspective == 'CAMERA':
                         space.region_3d.view_perspective = 'PERSP'
-                    space.region_3d.lock_rotation = False
-                    space.lock_camera = False
         except RuntimeError:
             pass
 
