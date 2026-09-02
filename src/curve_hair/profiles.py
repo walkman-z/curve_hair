@@ -73,6 +73,22 @@ def _view3d_region(area):
     return None
 
 
+def _ensure_profile_in_scene(context, prof):
+    """撤销等操作可能把轮廓对象从视图层移除（对象数据块仍在）；
+    必要时重新挂入轮廓集合，恢复成功返回 True。须在操作符上下文中调用。"""
+    if prof is None or not is_profile(prof):
+        return False
+    if prof.name in context.view_layer.objects:
+        return True
+    try:
+        coll = get_profile_collection(context)
+        if prof.name not in coll.objects:
+            coll.objects.link(prof)
+    except RuntimeError:
+        pass
+    return prof.name in context.view_layer.objects
+
+
 def _setup_profile_area_content(context, win, area, prof):
     """把分割出的 3D 面板设置为：顶视正交 + 局部视图仅显示 prof + 编辑模式。"""
     region = _view3d_region(area)
@@ -133,6 +149,9 @@ class CH_OT_profile_edit_window(bpy.types.Operator):
 
     def execute(self, context):
         prof = _active_profile(context)
+        if not _ensure_profile_in_scene(context, prof):
+            self.report({'WARNING'}, "当前轮廓已失效（可能被撤销/删除），请重新选择轮廓")
+            return {'CANCELLED'}
         wm = context.window_manager
         win, area = _find_editor_area(context)
 
