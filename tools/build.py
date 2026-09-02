@@ -8,7 +8,7 @@ src = os.path.join(root, "src", "curve_hair")
 
 with open(os.path.join(src, "blender_manifest.toml"), encoding="utf-8") as f:
     manifest = f.read()
-version = re.search(r'version = "([^"]+)"', manifest).group(1)
+version = re.search(r'^version = "([^"]+)"', manifest, re.M).group(1)
 
 dist = os.path.join(root, "dist")
 os.makedirs(dist, exist_ok=True)
