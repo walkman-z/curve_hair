@@ -113,11 +113,6 @@ class CH_OT_profile_editor(bpy.types.Operator):
 
     # ---------- 样条线数据访问 ----------
 
-    def _get_spline(self):
-        if self._obj is None or self._obj.type != 'CURVE' or not self._obj.data.splines:
-            return None
-        return self._obj.data.splines[0]
-
     def _control_points(self):
         """控制点坐标列表 [(x, y), ...]。"""
         spline = self._spline
@@ -428,6 +423,7 @@ class CH_OT_profile_editor(bpy.types.Operator):
             self.report({'WARNING'}, "轮廓曲线没有样条线")
             return {'CANCELLED'}
         self._obj = obj
+        self._spline = obj.data.splines[0]
         self._area = context.area
         # 注意：从 N 面板调用时 context.region 是 UI 区域，绘制与鼠标换算必须用 WINDOW 区域
         self._region = next(r for r in context.area.regions if r.type == 'WINDOW')
