@@ -44,35 +44,8 @@ def _active_profile(context):
     return getattr(context.scene, "hc_active_profile", None)
 
 
-# ---------- 面板列表镜像（template_list 需要属主+属性，不能直接用 bpy.data.objects） ----------
-
-class HC_ProfileItem(bpy.types.PropertyGroup):
-    pass
-
-
 def _profile_names():
     return [o.name for o in bpy.data.objects if is_profile(o)]
-
-
-def _sync_profile_mirror(scene):
-    """把轮廓对象名同步进 scene.hc_profiles 镜像（签名变化时才重建）。"""
-    names = _profile_names()
-    sig = "|".join(names)
-    if scene.get("hc_profiles_sig") == sig and len(scene.hc_profiles) == len(names):
-        return
-    scene["hc_profiles_sig"] = sig
-    scene.hc_profiles.clear()
-    for n in names:
-        scene.hc_profiles.add().name = n
-
-
-def _set_active_index(scene, obj):
-    if obj is None:
-        return
-    for i, item in enumerate(scene.hc_profiles):
-        if item.name == obj.name:
-            scene.hc_profile_index = i
-            return
 
 
 # ---------- 当前窗口内的轮廓编辑面板（分割 area，唯一标识复用） ----------
@@ -280,6 +253,21 @@ def _make_default_profile(name):
     return curve
 
 
+class CH_OT_profile_select(bpy.types.Operator):
+    bl_idname = "curve_hair.profile_select"
+    bl_label = "选择轮廓曲线"
+    bl_description = "选中该轮廓曲线为当前操作对象"
+
+    name: bpy.props.StringProperty()
+
+    def execute(self, context):
+        obj = bpy.data.objects.get(self.name)
+        if not is_profile(obj):
+            return {'CANCELLED'}
+        context.scene.hc_active_profile = obj
+        return {'FINISHED'}
+
+
 class CH_OT_profile_new(bpy.types.Operator):
     bl_idname = "curve_hair.profile_new"
     bl_label = "新建轮廓曲线"
@@ -293,8 +281,6 @@ class CH_OT_profile_new(bpy.types.Operator):
         obj.hide_render = True
         get_profile_collection(context).objects.link(obj)
         context.scene.hc_active_profile = obj
-        _sync_profile_mirror(context.scene)
-        _set_active_index(context.scene, obj)
         bpy.ops.ed.undo_push(message="新建轮廓曲线")
         return {'FINISHED'}
 
@@ -422,6 +408,7 @@ class CH_OT_demo_setup(bpy.types.Operator):
 
 
 classes = (
+    CH_OT_profile_select,
     CH_OT_profile_new,
     CH_OT_profile_duplicate,
     CH_OT_profile_delete,
@@ -436,20 +423,14 @@ classes = (
 def register():
     for c in classes:
         bpy.utils.register_class(c)
-    bpy.utils.register_class(HC_ProfileItem)
     bpy.types.Scene.hc_active_profile = bpy.props.PointerProperty(
         type=bpy.types.Object,
         poll=lambda self, obj: is_profile(obj),
         name="活动轮廓",
     )
-    bpy.types.Scene.hc_profile_index = bpy.props.IntProperty(default=-1)
-    bpy.types.Scene.hc_profiles = bpy.props.CollectionProperty(type=HC_ProfileItem)
 
 
 def unregister():
-    del bpy.types.Scene.hc_profiles
-    del bpy.types.Scene.hc_profile_index
     del bpy.types.Scene.hc_active_profile
-    bpy.utils.unregister_class(HC_ProfileItem)
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

@@ -1,4 +1,8 @@
-"""侧边栏 N 面板：轮廓曲线管理列表与入口。"""
+"""侧边栏 N 面板：轮廓曲线管理列表与入口。
+
+注意：draw() 内严格只读——Blender 禁止在绘制上下文写 ID 数据
+（包括 id["key"] 与 CollectionProperty 写入），所有写入都放在操作符里。
+"""
 
 import bpy
 
@@ -7,26 +11,8 @@ from .profiles import (
     usage_count,
     _active_profile,
     _find_editor_area,
-    _sync_profile_mirror,
+    _profile_names,
 )
-
-
-class CH_UL_profiles(bpy.types.UIList):
-    bl_idname = "CH_UL_profiles"
-
-    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        if self.layout_type not in {'DEFAULT', 'COMPACT'}:
-            return
-        obj = bpy.data.objects.get(item.name)
-        row = layout.row(align=True)
-        if obj is not None:
-            row.prop(item, "name", text="", emboss=False, icon='CURVE_BEZCURVE')
-            row2 = row.row()
-            row2.alignment = 'RIGHT'
-            row2.enabled = False
-            row2.label(text=f"{usage_count(obj)} 引用")
-        else:
-            row.label(text=item.name, icon='ERROR')
 
 
 class CH_PT_profile_panel(bpy.types.Panel):
@@ -39,20 +25,20 @@ class CH_PT_profile_panel(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-
-        _sync_profile_mirror(scene)
-
-        col = layout.column()
-        col.template_list("CH_UL_profiles", "", scene, "hc_profiles", scene, "hc_profile_index")
-
-        # 列表选中项 → 活动轮廓
-        idx = scene.hc_profile_index
-        if 0 <= idx < len(scene.hc_profiles):
-            obj = bpy.data.objects.get(scene.hc_profiles[idx].name)
-            if is_profile(obj) and scene.hc_active_profile != obj:
-                scene.hc_active_profile = obj
-
         prof = _active_profile(context)
+
+        # 轮廓列表（纯只读绘制：每条一行按钮，点击选中，当前项高亮）
+        col = layout.column(align=True)
+        for name in _profile_names():
+            obj = bpy.data.objects.get(name)
+            if obj is None:
+                continue
+            active = scene.hc_active_profile == obj
+            row = col.row(align=True)
+            op = row.operator("curve_hair.profile_select",
+                              text=f"{name}  ({usage_count(obj)} 引用)",
+                              depress=active)
+            op.name = name
 
         row = col.row(align=True)
         row.operator("curve_hair.profile_new", text="新建", icon='ADD')
@@ -60,18 +46,19 @@ class CH_PT_profile_panel(bpy.types.Panel):
         row.operator("curve_hair.profile_delete", text="删除", icon='X')
 
         if prof is not None:
+            col = layout.column()
             col.prop(prof, "name", text="名称")
-            col.label(text=f"被引用：{usage_count(prof)} 条曲线")
             row = col.row(align=True)
             row.operator("curve_hair.profile_toggle_cyclic", icon='MOD_SCREW')
-            row.operator("curve_hair.profile_apply_bevel", icon='MOD_CURVE', text="应用到选中曲线倒角")
+            row.operator("curve_hair.profile_apply_bevel",
+                         icon='MOD_CURVE', text="应用到选中曲线倒角")
         else:
-            col.label(text="未选择轮廓曲线", icon='INFO')
+            layout.label(text="未选择轮廓曲线", icon='INFO')
 
-        col.separator()
+        col = layout.column()
         col.operator("curve_hair.demo_setup", icon='PLAY')
-        col.separator()
 
+        col.separator()
         win_open = _find_editor_area(context)[1] is not None
         row = col.row(align=True)
         row.enabled = prof is not None
@@ -84,7 +71,6 @@ class CH_PT_profile_panel(bpy.types.Panel):
 
 
 classes = (
-    CH_UL_profiles,
     CH_PT_profile_panel,
 )
 
