@@ -72,7 +72,7 @@ class CH_PT_profile_panel(bpy.types.Panel):
         big = col.column()
         big.scale_y = 1.5
         big.enabled = prof is not None
-        big.operator("curve_hair.profile_editor", icon='GREASEPENCIL')
+        big.operator("curve_hair.profile_edit_window", icon='WINDOW')
 
 
 classes = (

@@ -203,6 +203,51 @@ class CH_OT_demo_setup(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class CH_OT_profile_edit_window(bpy.types.Operator):
+    bl_idname = "curve_hair.profile_edit_window"
+    bl_label = "打开轮廓编辑窗口"
+    bl_description = ("新建一个 Blender 窗口编辑轮廓：顶视图正交 + 局部视图隔离，"
+                      "直接进入曲线编辑模式（原生工具：拖点/手柄、V 键切换手柄类型等）")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return is_profile(_active_profile(context))
+
+    def execute(self, context):
+        prof = _active_profile(context)
+
+        # 新窗口（独立于当前窗口的工作区布局）
+        try:
+            bpy.ops.wm.window_new_main()
+        except RuntimeError:
+            bpy.ops.wm.window_new()
+        win = context.window_manager.windows[-1]
+
+        area = next(a for a in win.screen.areas if a.type == 'VIEW_3D')
+        region = next(r for r in area.regions if r.type == 'WINDOW')
+        with context.temp_override(window=win, screen=win.screen,
+                                   area=area, region=region,
+                                   scene=context.scene, view_layer=context.view_layer):
+            bpy.ops.object.select_all(action='DESELECT')
+            prof.select_set(True)
+            context.view_layer.objects.active = prof
+            bpy.ops.view3d.localview()          # 局部视图：只显示这条轮廓
+            bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.curve.select_all(action='SELECT')
+            bpy.ops.view3d.view_axis(type='TOP')  # 顶视正交：正对轮廓所在 XY 平面
+            bpy.ops.view3d.view_selected()        # 聚焦取景
+            space = area.spaces.active
+            if space.type == 'VIEW_3D':
+                space.shading.type = 'SOLID'
+                space.overlay.show_floor = False
+                space.overlay.show_axis_x = False
+                space.overlay.show_axis_y = False
+
+        self.report({'INFO'}, f"已在新窗口打开轮廓「{prof.name}」（原生曲线编辑）")
+        return {'FINISHED'}
+
+
 classes = (
     CH_OT_profile_new,
     CH_OT_profile_duplicate,
@@ -210,6 +255,7 @@ classes = (
     CH_OT_profile_toggle_cyclic,
     CH_OT_profile_apply_bevel,
     CH_OT_demo_setup,
+    CH_OT_profile_edit_window,
 )
 
 
