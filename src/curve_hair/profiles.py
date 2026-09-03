@@ -354,11 +354,12 @@ class CH_OT_profile_close_window(bpy.types.Operator):
                                        view_layer=context.view_layer):
                 space = area.spaces.active
                 if space.type == 'VIEW_3D':
-                    space.overlay.show_floor = False
+                    space.overlay.show_floor = True         # 还原主视图默认叠加层
                     space.overlay.show_axis_x = True
                     space.overlay.show_axis_y = True
                     space.show_region_ui = True
                     space.show_region_toolbar = True
+                    space.region_3d.lock_rotation = False   # 解除视角旋转锁
                     if space.local_view is not None:
                         bpy.ops.object.mode_set(mode='OBJECT')
                         bpy.ops.object.select_all(action='DESELECT')
