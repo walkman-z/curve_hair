@@ -10,6 +10,7 @@ PROFILE_COLLECTION_NAME = "HC_轮廓曲线"
 CAMERA_NAME = "HC_轮廓相机"
 
 # 轮廓编辑面板在 WindowManager 上的 IDProperty 键（值为指针字符串）
+GROUP_TAG = "hc_group"
 AREA_PTR_KEY = "hc_profile_area_ptr"
 WIN_PTR_KEY = "hc_profile_area_win"
 SPLIT_FACTOR = 0.68  # 主视图占 68%，轮廓面板占右侧 32%
@@ -77,6 +78,16 @@ def _sync_profile_mirror(scene):
 class HC_ProfileItem(bpy.types.PropertyGroup):
     """轮廓列表镜像项（name = 轮廓对象名）。"""
     pass
+
+
+def _group_items(self, context):
+    """分组过滤下拉项：全部 / 未分组 / 各分组（动态收集）。"""
+    items = [("ALL", "全部", "显示所有轮廓"),
+             ("NONE", "未分组", "只显示未分组的轮廓")]
+    groups = sorted({o.get(GROUP_TAG, "") for o in bpy.data.objects
+                     if is_profile(o) and o.get(GROUP_TAG, "")})
+    items.extend((g, g, f"只显示分组「{g}」的轮廓") for g in groups)
+    return items
 
 
 def _panel_keep_names(context):
@@ -409,20 +420,17 @@ class CH_OT_profile_close_window(bpy.types.Operator):
 # ---------- 轮廓曲线基础操作 ----------
 
 def _make_default_profile(name):
-    """默认轮廓：扁平椭圆（动漫发片截面），贝塞尔 4 点闭合 2D 曲线。"""
+    """默认轮廓：扁平四边形（动漫发片截面），POLY 4 点闭合 2D 曲线。"""
     curve = bpy.data.curves.new(name, type='CURVE')
     curve.dimensions = '2D'
     curve.fill_mode = 'NONE'
-    curve.resolution_u = 12
-    spline = curve.splines.new('BEZIER')
+    spline = curve.splines.new('POLY')
     spline.use_cyclic_u = True
     rx, ry = 0.5, 0.18
     pts = [(rx, 0.0), (0.0, ry), (-rx, 0.0), (0.0, -ry)]
-    spline.bezier_points.add(len(pts) - 1)
-    for bp, (x, y) in zip(spline.bezier_points, pts):
-        bp.co = (x, y, 0.0)
-        bp.handle_left_type = 'AUTO'
-        bp.handle_right_type = 'AUTO'
+    spline.points.add(len(pts) - 1)
+    for p, (x, y) in zip(spline.points, pts):
+        p.co = (x, y, 0.0, 1.0)
     return curve
 
 
@@ -674,6 +682,8 @@ def register():
     bpy.utils.register_class(HC_ProfileItem)
     bpy.types.Scene.hc_profile_index = bpy.props.IntProperty(default=-1)
     bpy.types.Scene.hc_profiles = bpy.props.CollectionProperty(type=HC_ProfileItem)
+    bpy.types.Scene.hc_group_filter = bpy.props.EnumProperty(
+        items=_group_items, name="分组过滤", default="ALL")
     if _on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
 
@@ -683,6 +693,7 @@ def unregister():
         bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_update)
     del bpy.types.Scene.hc_profiles
     del bpy.types.Scene.hc_profile_index
+    del bpy.types.Scene.hc_group_filter
     bpy.utils.unregister_class(HC_ProfileItem)
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

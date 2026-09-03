@@ -41,7 +41,7 @@ if not prof.get("hc_profile"):
 if prof.data.dimensions != '2D':
     fail("轮廓不是 2D 曲线")
 sp = prof.data.splines[0]
-if sp.type != 'BEZIER' or len(sp.bezier_points) != 4 or not sp.use_cyclic_u:
+if sp.type != 'POLY' or len(sp.points) != 4 or not sp.use_cyclic_u:
     fail("默认轮廓样条线不正确")
 print("[OK] 新建轮廓:", prof.name, prof.users_collection[0].name)
 

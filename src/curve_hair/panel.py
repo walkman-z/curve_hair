@@ -6,6 +6,7 @@
 import bpy
 
 from .profiles import (
+    GROUP_TAG,
     usage_count,
     _active_profile,
     _find_editor_area,
@@ -29,6 +30,20 @@ def _delayed_sync():
 
 class CH_UL_profiles(bpy.types.UIList):
     bl_idname = "CH_UL_profiles"
+
+    def filter_items(self, context, data):
+        """按分组过滤列表显示。"""
+        flt = [0] * len(data)
+        mode = context.scene.hc_group_filter
+        for i, item in enumerate(data):
+            obj = bpy.data.objects.get(item.name)
+            if obj is None:
+                continue
+            g = obj.get(GROUP_TAG, "")
+            if mode == 'ALL' or (mode == 'NONE' and not g) or g == mode:
+                flt[i] = self.bitflag_filter_item
+        order = sorted(range(len(data)), key=lambda i: data[i].name.lower())
+        return flt, order
 
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         if self.layout_type not in {'DEFAULT', 'COMPACT'}:
@@ -81,7 +96,9 @@ class CH_PT_profile_panel(bpy.types.Panel):
                 bpy.app.timers.register(_delayed_sync, first_interval=0.0)
 
         # 形态键风格：列表 + 右侧 ＋/－/下拉
-        row = layout.row()
+        col = layout.column()
+        col.prop(scene, "hc_group_filter", text="分组")
+        row = col.row()
         row.template_list("CH_UL_profiles", "", scene, "hc_profiles",
                           scene, "hc_profile_index", rows=5)
         col = row.column(align=True)
@@ -92,6 +109,7 @@ class CH_PT_profile_panel(bpy.types.Panel):
         if prof is not None:
             col = layout.column()
             col.prop(prof, "name", text="名称")
+            col.prop(prof, '["hc_group"]', text="分组")
             col.label(text=f"被引用：{usage_count(prof)} 条曲线")
             row = col.row(align=True)
             row.operator("curve_hair.profile_apply_bevel",
