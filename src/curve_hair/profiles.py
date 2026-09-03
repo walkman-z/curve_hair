@@ -428,11 +428,47 @@ def _make_default_profile(name):
 class CH_OT_profile_select(bpy.types.Operator):
     bl_idname = "curve_hair.profile_select"
     bl_label = "勾选轮廓曲线"
-    bl_description = "切换该轮廓是否显示在轮廓编辑面板中"
+    bl_description = ("切换该轮廓是否显示在轮廓编辑面板中。"
+                      "Shift+点击=从上次点击处范围勾选；Ctrl+点击=切换单条")
 
     name: bpy.props.StringProperty()
 
     def execute(self, context):
+        return self._toggle_one(context)
+
+    def invoke(self, context, event):
+        scene = context.scene
+        names = [scene.hc_profiles[i].name for i in range(len(scene.hc_profiles))]
+        if self.name not in names:
+            return {'CANCELLED'}
+        idx = names.index(self.name)
+
+        if event.shift:
+            # 范围勾选：从上次点击处到当前处全部置为已勾选
+            last = scene.get("hc_last_row", -1)
+            if isinstance(last, int) and 0 <= last < len(names):
+                a, b = sorted((last, idx))
+                for i in range(a, b + 1):
+                    o = bpy.data.objects.get(names[i])
+                    if is_profile(o):
+                        o[SELECTED_TAG] = True
+            else:
+                self._toggle_one(context)
+        else:
+            # 普通点击 / Ctrl+点击：切换单条
+            self._toggle_one(context)
+        scene["hc_last_row"] = idx
+
+        # 面板若已打开，立即同步局部视图成员
+        win, area = _find_editor_area(context)
+        if area is not None:
+            space = area.spaces.active
+            if space is not None and space.type == 'VIEW_3D':
+                _sync_local_view_membership(space, _panel_keep_names(context))
+            area.tag_redraw()
+        return {'FINISHED'}
+
+    def _toggle_one(self, context):
         obj = bpy.data.objects.get(self.name)
         if not is_profile(obj):
             return {'CANCELLED'}
