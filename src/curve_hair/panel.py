@@ -1,7 +1,6 @@
-"""侧边栏 N 面板：轮廓库操作入口。
+"""侧边栏 N 面板：轮廓曲线管理（形态键风格列表 + 右侧加减/下拉菜单）。
 
-树形管理（分组/重命名/多选/拖拽归类）全部复用原生大纲；
-当前轮廓 = 轮廓库场景中选中的轮廓（在大纲或相机视图中点选）。
+注意：draw() 内严格只读；镜像同步走 depsgraph 事件与一次性定时器。
 """
 
 import bpy
@@ -10,7 +9,41 @@ from .profiles import (
     usage_count,
     _active_profile,
     _find_editor_area,
+    _sync_profile_mirror,
+    _profile_names,
 )
+
+
+def _delayed_sync():
+    """draw 检测到镜像过期时调度：在 draw 之外完成同步并刷新界面。"""
+    try:
+        _sync_profile_mirror(bpy.context.scene)
+        for w in bpy.context.window_manager.windows:
+            for area in w.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
+    except Exception:
+        pass
+    return None
+
+
+class CH_UL_profiles(bpy.types.UIList):
+    bl_idname = "CH_UL_profiles"
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        if self.layout_type not in {'DEFAULT', 'COMPACT'}:
+            return
+        obj = bpy.data.objects.get(item.name)
+        row = layout.row(align=True)
+        if obj is None:
+            row.label(text=item.name, icon='ERROR')
+            return
+        # 勾选（是否进入面板视图）
+        selected = bool(obj.get("hc_selected", False))
+        icn = 'CHECKBOX_HLT' if selected else 'CHECKBOX_DEHLT'
+        op = row.operator("curve_hair.profile_select", text="", icon=icn, emboss=False)
+        op.name = item.name
+        row.label(text=f"{item.name}  ({usage_count(obj)})")
 
 
 class CH_MT_profile_specials(bpy.types.Menu):
@@ -19,7 +52,10 @@ class CH_MT_profile_specials(bpy.types.Menu):
 
     def draw(self, context):
         layout = self.layout
-        layout.operator("curve_hair.profile_duplicate", text="复制当前轮廓", icon='DUPLICATE')
+        layout.operator("curve_hair.profile_duplicate", text="复制轮廓", icon='DUPLICATE')
+        layout.operator("curve_hair.profile_select_all", text="勾选全部", icon='CHECKBOX_HLT')
+        layout.operator("curve_hair.profile_select_none", text="清空勾选", icon='CHECKBOX_DEHLT')
+        layout.separator()
         layout.operator("curve_hair.profile_toggle_cyclic", icon='MOD_SCREW')
         layout.operator("curve_hair.profile_apply_bevel", icon='MOD_CURVE')
         layout.separator()
@@ -35,13 +71,23 @@ class CH_PT_profile_panel(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
+        scene = context.scene
         prof = _active_profile(context)
 
-        row = layout.row(align=True)
-        row.operator("curve_hair.profile_new", text="", icon='ADD')
-        row.operator("curve_hair.group_new", text="", icon='COLLECTION_NEW')
-        row.operator("curve_hair.profile_delete", text="", icon='REMOVE')
-        row.menu("CH_MT_profile_specials", text="", icon='DOWNARROW_HLT')
+        # 镜像过期时调度一次后台同步（draw 内禁止写数据）
+        names = _profile_names()
+        if scene.get("hc_profiles_sig") != "|".join(names):
+            if not bpy.app.timers.is_registered(_delayed_sync):
+                bpy.app.timers.register(_delayed_sync, first_interval=0.0)
+
+        # 形态键风格：列表 + 右侧 ＋/－/下拉
+        row = layout.row()
+        row.template_list("CH_UL_profiles", "", scene, "hc_profiles",
+                          scene, "hc_profile_index", rows=5)
+        col = row.column(align=True)
+        col.operator("curve_hair.profile_new", text="", icon='ADD')
+        col.operator("curve_hair.profile_delete", text="", icon='REMOVE')
+        col.menu("CH_MT_profile_specials", text="", icon='DOWNARROW_HLT')
 
         if prof is not None:
             col = layout.column()
@@ -51,7 +97,7 @@ class CH_PT_profile_panel(bpy.types.Panel):
             row.operator("curve_hair.profile_apply_bevel",
                          icon='MOD_CURVE', text="应用到选中曲线倒角")
         else:
-            layout.label(text="在轮廓面板的大纲中点选轮廓", icon='INFO')
+            layout.label(text="未选择轮廓曲线", icon='INFO')
 
         col = layout.column()
         col.operator("curve_hair.demo_setup", icon='PLAY')
@@ -69,6 +115,7 @@ class CH_PT_profile_panel(bpy.types.Panel):
 
 
 classes = (
+    CH_UL_profiles,
     CH_MT_profile_specials,
     CH_PT_profile_panel,
 )

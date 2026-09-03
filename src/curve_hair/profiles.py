@@ -1,24 +1,18 @@
-"""轮廓曲线数据管理与相关操作符。
-
-轮廓库 = 独立场景 HC_轮廓库（集合 HC_轮廓曲线 + 分组子集合 + 固定相机）；
-主场景通过跨场景引用使用轮廓（倒角等，已实测可用）。
-轮廓编辑面板 = 分割右栏：上「相机视图」+ 下「原生大纲」（复用大纲窗口）。
-"""
+"""轮廓曲线数据管理与相关操作符。"""
 
 import bpy
+from mathutils import Quaternion, Vector
 
 # 轮廓曲线对象的自定义属性标记
 PROFILE_TAG = "hc_profile"
+SELECTED_TAG = "hc_selected"
 PROFILE_COLLECTION_NAME = "HC_轮廓曲线"
-PROFILE_SCENE_NAME = "HC_轮廓库"
 CAMERA_NAME = "HC_轮廓相机"
 
-# 面板区域指针（WindowManager IDProperty 键，值为指针字符串）
+# 轮廓编辑面板在 WindowManager 上的 IDProperty 键（值为指针字符串）
 AREA_PTR_KEY = "hc_profile_area_ptr"
-OUTLINER_PTR_KEY = "hc_outliner_area_ptr"
 WIN_PTR_KEY = "hc_profile_area_win"
-SPLIT_FACTOR = 0.68        # 主视图占 68%，右栏占 32%
-COLUMN_SPLIT = 0.55        # 右栏：上 55% 相机视图 / 下 45% 大纲
+SPLIT_FACTOR = 0.68  # 主视图占 68%，轮廓面板占右侧 32%
 
 
 def is_profile(obj):
@@ -34,70 +28,83 @@ def usage_count(obj):
     return n
 
 
-def _profile_scene():
-    """轮廓库场景（不存在则创建）。"""
-    sc = bpy.data.scenes.get(PROFILE_SCENE_NAME)
-    if sc is None:
-        sc = bpy.data.scenes.new(PROFILE_SCENE_NAME)
-    return sc
-
-
-def get_profile_collection(context=None):
-    """轮廓根集合 HC_轮廓曲线（保证挂在轮廓库场景下；
-    若发现挂在其他场景（旧版本数据）则自动迁移）。"""
+def get_profile_collection(context):
     coll = bpy.data.collections.get(PROFILE_COLLECTION_NAME)
     if coll is None:
         coll = bpy.data.collections.new(PROFILE_COLLECTION_NAME)
-    ps = _profile_scene()
-    if coll.name not in [c.name for c in ps.collection.children]:
-        ps.collection.children.link(coll)
-    if context is not None and context.scene is not None \
-            and context.scene.name != PROFILE_SCENE_NAME:
-        cs = context.scene.collection
-        if coll.name in [c.name for c in cs.children]:
-            cs.children.unlink(coll)  # 旧数据迁移：从主场景移除挂载
+        context.scene.collection.children.link(coll)
+    else:
+        def _linked(c, root):
+            if c == root:
+                return True
+            return any(_linked(ch, root) for ch in c.children)
+        if not any(_linked(coll, ch) for ch in context.scene.collection.children):
+            context.scene.collection.children.link(coll)
     return coll
 
 
-def _lib_view_layer():
-    """轮廓库场景的视图层（选中/激活状态所在）。"""
-    return _profile_scene().view_layers[0]
-
-
-def _active_profile(context=None):
-    """当前轮廓 = 轮廓库场景视图层中选中的轮廓。
-    在大纲/相机视图中点选即切换，与主场景的选择互不干扰。"""
-    vl = _lib_view_layer()
-    act = vl.objects.active
-    if act is not None and is_profile(act):
-        return act
-    for o in vl.objects.selected:
-        if is_profile(o):
-            return o
+def _active_profile(context):
+    """当前编辑目标：由列表激活项解析。"""
+    scene = context.scene
+    idx = scene.hc_profile_index
+    if 0 <= idx < len(scene.hc_profiles):
+        return bpy.data.objects.get(scene.hc_profiles[idx].name)
     return None
 
 
-# ---------- 轮廓编辑面板（右栏：相机视图 + 原生大纲；唯一标识复用） ----------
+def _profile_names():
+    return [o.name for o in bpy.data.objects if is_profile(o)]
+
+
+def _sync_profile_mirror(scene):
+    """把轮廓对象名同步进 scene.hc_profiles 镜像（仅限操作符/handler 上下文调用，
+    禁止在 draw 中调用——draw 内写 ID 数据会抛异常）。"""
+    names = _profile_names()
+    sig = "|".join(names)
+    if scene.get("hc_profiles_sig") == sig and len(scene.hc_profiles) == len(names):
+        return
+    old = None
+    idx = scene.hc_profile_index
+    if 0 <= idx < len(scene.hc_profiles):
+        old = scene.hc_profiles[idx].name
+    scene["hc_profiles_sig"] = sig
+    scene.hc_profiles.clear()
+    for n in names:
+        scene.hc_profiles.add().name = n
+    scene.hc_profile_index = names.index(old) if old in names else (0 if names else -1)
+
+
+class HC_ProfileItem(bpy.types.PropertyGroup):
+    """轮廓列表镜像项（name = 轮廓对象名）。"""
+    pass
+
+
+def _panel_keep_names(context):
+    """面板应显示的轮廓集合：勾选的轮廓 + 当前编辑目标（保底）。"""
+    keep = {o.name for o in bpy.data.objects
+            if is_profile(o) and o.get(SELECTED_TAG, False)}
+    prof = _active_profile(context)
+    if prof is not None:
+        keep.add(prof.name)
+    return keep
+
+
+# ---------- 当前窗口内的轮廓编辑面板（分割 area，唯一标识复用） ----------
 
 def _find_editor_area(context):
-    """返回 (window, view_area, outliner_area)；失效项为 None。"""
+    """返回 (window, area)；指针失效返回 (None, None)。"""
     wm = context.window_manager
     aptr = wm.get(AREA_PTR_KEY)
-    optr = wm.get(OUTLINER_PTR_KEY)
     wptr = wm.get(WIN_PTR_KEY)
     if not aptr or not wptr:
-        return None, None, None
+        return None, None
     for w in wm.windows:
         if str(w.as_pointer()) != wptr:
             continue
-        view = outliner = None
         for a in w.screen.areas:
-            if str(a.as_pointer()) == aptr:
-                view = a
-            elif optr and str(a.as_pointer()) == optr:
-                outliner = a
-        return w, view, outliner
-    return None, None, None
+            if a.type == 'VIEW_3D' and str(a.as_pointer()) == aptr:
+                return w, a
+    return None, None
 
 
 def _view3d_region(area):
@@ -107,59 +114,36 @@ def _view3d_region(area):
     return None
 
 
-def _sync_outliner(space):
-    """大纲指向轮廓库场景并按类型过滤（只显示曲线）。"""
-    space.scene = _profile_scene()
-    space.display_mode = 'VIEW_LAYER'
-    space.use_filter_object = True
-    space.use_filter_object_mesh = False
-    space.use_filter_object_armature = False
-    space.use_filter_object_light = False
-    space.use_filter_object_camera = False
-    space.use_filter_object_empty = False
-    space.use_filter_object_grease_pencil = False
-    space.use_filter_object_others = False
+# 临时调试（定位相机视角问题，随后移除）
+DEBUG_LOG_PATH = r"D:\DEEPSEEK\曲线头发插件\guard_debug.log"
 
 
-def _setup_profile_column(context, win, view_area, outliner_area, prof):
-    """配置右栏：相机视图（俯视正交相机透视）+ 大纲（轮廓库场景）。"""
-    lib = _profile_scene()
-    prof_coll = get_profile_collection(context)
+def _dbg(msg):
+    try:
+        import time as _t
+        with open(DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(_t.strftime("%H:%M:%S") + " " + msg + "\n")
+    except Exception:
+        pass
 
-    # 上：相机视图
-    region = _view3d_region(view_area)
-    if region is not None:
-        base = {"window": win, "screen": win.screen, "area": view_area,
-                "region": region, "scene": lib, "view_layer": lib.view_layers[0]}
-        with context.temp_override(**base):
-            space = view_area.spaces.active
-            if space.type == 'VIEW_3D':
-                space.scene = lib
-                space.shading.type = 'SOLID'
-                space.overlay.show_floor = False
-                space.overlay.show_axis_x = True
-                space.overlay.show_axis_y = True
-                space.show_region_ui = False
-                space.show_region_toolbar = False
-                cam = _ensure_profile_camera(context)
-                _aim_camera_at(cam, [prof])
-                space.camera = cam
-                space.region_3d.view_perspective = 'CAMERA'
 
-    # 下：原生大纲（复用大纲窗口管理分组/轮廓树）
-    if outliner_area is not None:
-        oregion = None
-        for r in outliner_area.regions:
-            if r.type == 'WINDOW':
-                oregion = r
-                break
-        with context.temp_override(window=win, screen=win.screen,
-                                   area=outliner_area, region=oregion,
-                                   scene=lib, view_layer=lib.view_layers[0]):
-            space = outliner_area.spaces.active
-            if space.type == 'OUTLINER':
-                _sync_outliner(space)
+def _ensure_profile_in_scene(context, prof):
+    """撤销等操作可能把轮廓对象从视图层移除（对象数据块仍在）；
+    必要时重新挂入轮廓集合，恢复成功返回 True。须在操作符上下文中调用。"""
+    if prof is None or not is_profile(prof):
+        return False
+    if prof.name in context.view_layer.objects:
+        return True
+    try:
+        coll = get_profile_collection(context)
+        if prof.name not in coll.objects:
+            coll.objects.link(prof)
+    except RuntimeError:
+        pass
+    return prof.name in context.view_layer.objects
 
+
+# ---------- 轮廓面板固定相机（相机视角天然禁止旋转，平移/缩放自由） ----------
 
 def _ensure_profile_camera(context):
     cam_obj = bpy.data.objects.get(CAMERA_NAME)
@@ -171,7 +155,9 @@ def _ensure_profile_camera(context):
         cam_obj = bpy.data.objects.new(CAMERA_NAME, cam_data)
         cam_obj.rotation_euler = (0.0, 0.0, 0.0)       # 出生即正上方俯视
         cam_obj.lock_rotation = (True, True, True)     # 物体属性锁：禁旋转
+        # 注：lock_location 不锁——面板平移需驱动相机位移（位移始终为俯视平面内平移）
         cam_obj.hide_render = True
+        cam_obj.hide_viewport = True
         get_profile_collection(context).objects.link(cam_obj)
     return cam_obj
 
@@ -191,16 +177,110 @@ def _aim_camera_at(cam_obj, profs):
         for x, y in pts:
             radius = max(radius, abs(x), abs(y))
     cam_obj.location = (0.0, 0.0, 10.0)
-    cam_obj.rotation_euler = (0.0, 0.0, 0.0)
+    cam_obj.rotation_euler = (0.0, 0.0, 0.0)  # 从原点正上方往下看，+Y 屏幕向上
     cam_obj.data.ortho_scale = radius * 2.0 * 1.2
+
+
+def _sync_local_view_membership(space, keep):
+    """把面板局部视图成员同步为 keep 集合内的轮廓。
+    使用 5.2 的 Object.local_view_get/set(space, state)。"""
+    if space is None or space.type != 'VIEW_3D' or space.local_view is None:
+        return
+    for obj in bpy.context.view_layer.objects:
+        want = is_profile(obj) and obj.name in keep
+        try:
+            if bool(obj.local_view_get(space)) != want:
+                obj.local_view_set(space, want)
+        except RuntimeError:
+            pass
+
+
+def _on_depsgraph_update(scene, depsgraph):
+    """事件驱动的镜像同步 + 局部视图成员同步（替代轮询定时器）。"""
+    try:
+        _sync_profile_mirror(bpy.context.scene)
+        win, area = _find_editor_area(bpy.context)
+        if area is None:
+            return
+        space = area.spaces.active
+        if space is not None and space.type == 'VIEW_3D':
+            _sync_local_view_membership(space, _panel_keep_names(bpy.context))
+    except Exception:
+        pass
+
+
+def _setup_profile_area_content(context, win, area, prof):
+    """把分割出的 3D 面板设置为：相机视角（俯视正交、禁旋转）+
+    只显示勾选/当前的轮廓 + 编辑当前轮廓。"""
+    region = _view3d_region(area)
+    if region is None:
+        return
+    keep = _panel_keep_names(context)
+    keep_objs = [bpy.data.objects.get(n) for n in sorted(keep)]
+    keep_objs = [o for o in keep_objs if o is not None]
+    base = {"window": win, "screen": win.screen, "area": area,
+            "region": region, "scene": context.scene,
+            "view_layer": context.view_layer}
+    with context.temp_override(**base):
+        space = area.spaces.active
+        try:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        except RuntimeError:
+            pass
+        bpy.ops.object.select_all(action='DESELECT')
+        for o in keep_objs:
+            try:
+                o.select_set(True)
+            except RuntimeError:
+                pass
+        context.view_layer.objects.active = prof
+        # 进入局部视图（若未激活）；已激活时成员由同步函数维护
+        if getattr(space, "local_view", None) is None:
+            bpy.ops.view3d.localview()
+        bpy.ops.object.mode_set(mode='EDIT')
+        # 编辑目标：当前轮廓（曲线全选需要 edit 上下文，单独 override）
+        try:
+            with context.temp_override(object=prof, active_object=prof,
+                                       edit_object=prof.data,
+                                       selected_objects=[prof],
+                                       selected_editable_objects=[prof]):
+                bpy.ops.curve.select_all(action='SELECT')
+        except RuntimeError:
+            pass
+
+        if space.type == 'VIEW_3D':
+            space.shading.type = 'SOLID'
+            space.overlay.show_floor = False
+            space.overlay.show_axis_x = True           # 显示世界轴，方便与主视图对照原点
+            space.overlay.show_axis_y = True
+            space.show_region_ui = False               # 收起侧栏/工具栏
+            space.show_region_toolbar = False
+            _sync_local_view_membership(space, keep)
+            cam = _ensure_profile_camera(context)
+            _aim_camera_at(cam, keep_objs or [prof])
+            space.camera = cam
+            space.lock_camera = True                    # 平移/缩放驱动相机
+            space.region_3d.view_perspective = 'CAMERA'
+            space.region_3d.lock_rotation = True        # View Locks: 锁定旋转
+            _aim_camera_at(cam, keep_objs or [prof])    # 绑定后再次摆正位姿
+            # 把区域视图状态强制同步为相机状态：清除残留旧视角，
+            # 防止首帧「视图→相机」同步把歪视角写回相机
+            r3d = space.region_3d
+            r3d.view_rotation = cam.rotation_euler.to_quaternion()
+            r3d.view_location = Vector(cam.location)
+            _dbg(f"setup done: bound={space.camera.name} "
+                 f"cam_loc={tuple(round(v, 2) for v in space.camera.location)} "
+                 f"cam_rot={tuple(round(v, 3) for v in space.camera.rotation_euler)} "
+                 f"vp={space.region_3d.view_perspective} "
+                 f"r3d_rot={tuple(round(v, 3) for v in space.region_3d.view_rotation)} "
+                 f"scene_cam={context.scene.camera.name if context.scene.camera else None}")
 
 
 class CH_OT_profile_edit_window(bpy.types.Operator):
     bl_idname = "curve_hair.profile_edit_window"
     bl_label = "打开轮廓编辑面板"
-    bl_description = ("在当前窗口分割出轮廓编辑面板：上=相机俯视图，下=原生大纲"
-                      "（仅轮廓库内容，支持拖拽分组/重命名/多选）；"
-                      "已打开时按当前轮廓刷新并重新取景")
+    bl_description = ("在当前窗口分割出一个轮廓编辑面板（固定相机俯视、只显示勾选的轮廓、"
+                      "可平移缩放不可旋转）；已打开时按当前勾选刷新并重新取景")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -210,18 +290,20 @@ class CH_OT_profile_edit_window(bpy.types.Operator):
 
     def execute(self, context):
         prof = _active_profile(context)
+        if not _ensure_profile_in_scene(context, prof):
+            self.report({'WARNING'}, "当前轮廓已失效（可能被撤销/删除），请重新选择轮廓")
+            return {'CANCELLED'}
         wm = context.window_manager
-        win, view_area, outliner_area = _find_editor_area(context)
+        win, area = _find_editor_area(context)
 
-        if win is not None and view_area is not None:
-            _setup_profile_column(context, win, view_area, outliner_area, prof)
-            view_area.tag_redraw()
-            if outliner_area is not None:
-                outliner_area.tag_redraw()
-            self.report({'INFO'}, f"轮廓编辑面板已切换到「{prof.name}」")
+        if win is not None and area is not None:
+            # 复用既有面板：按勾选刷新 + 重新取景
+            _setup_profile_area_content(context, win, area, prof)
+            area.tag_redraw()
+            self.report({'INFO'}, "轮廓编辑面板已按勾选刷新")
             return {'FINISHED'}
 
-        # 分割主视图：右侧 32% 为轮廓栏
+        # 分割当前 3D 视图：右侧 32% 作为轮廓面板
         cur_area = context.area
         region = _view3d_region(cur_area)
         before = {a.as_pointer() for a in context.screen.areas}
@@ -232,36 +314,18 @@ class CH_OT_profile_edit_window(bpy.types.Operator):
             except RuntimeError:
                 self.report({'WARNING'}, "无法分割视图区域")
                 return {'CANCELLED'}
-        col_area = next((a for a in context.screen.areas
-                         if a.type == 'VIEW_3D' and a.as_pointer() not in before), None)
-        if col_area is None:
+        new_areas = [a for a in context.screen.areas
+                     if a.type == 'VIEW_3D' and a.as_pointer() not in before]
+        if not new_areas:
             self.report({'WARNING'}, "未找到分割出的新面板")
             return {'CANCELLED'}
-
-        # 轮廓栏再横向分割：上 55% 相机视图 / 下 45% 大纲
-        col_region = _view3d_region(col_area)
-        before_col = {a.as_pointer() for a in context.screen.areas}
-        with context.temp_override(area=col_area, region=col_region,
-                                   window=context.window, screen=context.screen):
-            try:
-                bpy.ops.screen.area_split(direction='HORIZONTAL', factor=COLUMN_SPLIT)
-            except RuntimeError:
-                self.report({'WARNING'}, "无法分割轮廓栏")
-                return {'CANCELLED'}
-        new_areas = [a for a in context.screen.areas if a.as_pointer() not in before_col]
-        outliner_area = next((a for a in new_areas if a.type == 'VIEW_3D'), None)
-        if outliner_area is None:
-            self.report({'WARNING'}, "未找到大纲区域")
-            return {'CANCELLED'}
-        outliner_area.type = 'OUTLINER'                # 区域类型切换为大纲
-
-        wm[AREA_PTR_KEY] = str(col_area.as_pointer())
-        wm[OUTLINER_PTR_KEY] = str(outliner_area.as_pointer())
+        area = new_areas[0]
+        wm[AREA_PTR_KEY] = str(area.as_pointer())
         wm[WIN_PTR_KEY] = str(context.window.as_pointer())
 
-        _setup_profile_column(context, context.window, col_area, outliner_area, prof)
+        _setup_profile_area_content(context, context.window, area, prof)
         cur_area.tag_redraw()
-        col_area.tag_redraw()
+        area.tag_redraw()
         self.report({'INFO'}, f"轮廓编辑面板已打开（编辑目标：{prof.name}）")
         return {'FINISHED'}
 
@@ -269,162 +333,204 @@ class CH_OT_profile_edit_window(bpy.types.Operator):
 class CH_OT_profile_close_window(bpy.types.Operator):
     bl_idname = "curve_hair.profile_close_window"
     bl_label = "关闭轮廓编辑面板"
-    bl_description = "关闭轮廓编辑面板（大纲并入相机视图，再合并回主视图）"
+    bl_description = "关闭轮廓编辑面板（合并回相邻视图）"
 
     @classmethod
     def poll(cls, context):
         return _find_editor_area(context)[1] is not None
 
     def execute(self, context):
-        wm = context.window_manager
-        win, view_area, outliner_area = _find_editor_area(context)
-        if view_area is None:
+        win, area = _find_editor_area(context)
+        if area is None:
             return {'CANCELLED'}
-        main_area = None
-        for other in win.screen.areas:
-            if other in (view_area, outliner_area):
-                continue
-            if other.type == 'VIEW_3D':
-                main_area = other
-                break
+        wm = context.window_manager
+        region = _view3d_region(area)
 
-        # 恢复相机视图区的显示设置
-        region = _view3d_region(view_area)
+        # 合并前恢复现场：退出编辑模式、清选择、退出局部视图、还原显示设置，
+        # 使任意一侧存活时显示状态都正常
         try:
-            lib = _profile_scene()
-            with context.temp_override(window=win, screen=win.screen, area=view_area,
-                                       region=region, scene=lib,
-                                       view_layer=lib.view_layers[0]):
-                space = view_area.spaces.active
+            with context.temp_override(window=win, screen=win.screen, area=area,
+                                       region=region, scene=context.scene,
+                                       view_layer=context.view_layer):
+                space = area.spaces.active
                 if space.type == 'VIEW_3D':
-                    space.overlay.show_floor = True
+                    space.overlay.show_floor = True         # 还原主视图默认叠加层
                     space.overlay.show_axis_x = True
                     space.overlay.show_axis_y = True
                     space.show_region_ui = True
                     space.show_region_toolbar = True
+                    space.region_3d.lock_rotation = False   # 解除视角旋转锁
+                    if space.local_view is not None:
+                        bpy.ops.object.mode_set(mode='OBJECT')
+                        bpy.ops.object.select_all(action='DESELECT')
+                        bpy.ops.view3d.localview()          # 退出局部视图（空选）
+                    else:
+                        bpy.ops.object.mode_set(mode='OBJECT')
                     if space.region_3d.view_perspective == 'CAMERA':
                         space.region_3d.view_perspective = 'PERSP'
         except RuntimeError:
             pass
 
-        # 第一步：大纲并入相机视图
-        if outliner_area is not None:
-            sx = (int(outliner_area.x + outliner_area.width / 2),
-                  int(outliner_area.y + outliner_area.height / 2))
-            tx = (int(view_area.x + view_area.width / 2),
-                  int(view_area.y + view_area.height / 2))
-            try:
-                with context.temp_override(window=win, screen=win.screen):
-                    bpy.ops.screen.area_join(source_xy=sx, target_xy=tx)
-            except RuntimeError:
-                self.report({'WARNING'}, "自动合并失败，可手动拖拽合并面板")
-                return {'CANCELLED'}
+        # 找与轮廓面板共享左边缘的相邻面板作为存活方
+        target = None
+        for other in win.screen.areas:
+            if other == area:
+                continue
+            if (abs((other.x + other.width) - area.x) <= 2
+                    and other.y < area.y + area.height
+                    and other.y + other.height > area.y):
+                target = other
+                break
+        source_xy = (int(area.x + area.width / 2), int(area.y + area.height / 2))
+        if target is not None:
+            target_xy = (int(target.x + target.width / 2),
+                         int(target.y + target.height / 2))
+        else:
+            target_xy = (max(area.x - 8, 0), int(area.y + area.height / 2))
 
-        # 相机视图切回主场景
+        ok = False
         try:
-            region = _view3d_region(view_area)
-            main_scene = context.scene
-            with context.temp_override(window=win, screen=win.screen, area=view_area,
-                                       region=region, scene=main_scene,
-                                       view_layer=context.view_layer):
-                space = view_area.spaces.active
-                if space.type == 'VIEW_3D':
-                    space.scene = main_scene
+            with context.temp_override(window=win, screen=win.screen):
+                # 5.2：area_join 已无 cursor，改为 source_xy（被吞）+ target_xy（存活）
+                bpy.ops.screen.area_join(source_xy=source_xy, target_xy=target_xy)
+            ok = True
         except RuntimeError:
             pass
-
-        # 第二步：右栏并入主视图
-        if main_area is not None:
-            sx = (int(view_area.x + view_area.width / 2),
-                  int(view_area.y + view_area.height / 2))
-            tx = (int(main_area.x + main_area.width / 2),
-                  int(main_area.y + main_area.height / 2))
-            try:
-                with context.temp_override(window=win, screen=win.screen):
-                    bpy.ops.screen.area_join(source_xy=sx, target_xy=tx)
-            except RuntimeError:
-                self.report({'WARNING'}, "自动合并失败，可手动拖拽合并面板")
-                return {'CANCELLED'}
-
         wm[AREA_PTR_KEY] = ""
-        wm[OUTLINER_PTR_KEY] = ""
         wm[WIN_PTR_KEY] = ""
         if context.area is not None:
             context.area.tag_redraw()
+        if not ok:
+            self.report({'WARNING'}, "自动合并失败，可手动拖拽合并面板")
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 
 # ---------- 轮廓曲线基础操作 ----------
 
 def _make_default_profile(name):
-    """默认轮廓：扁平四边形（动漫发片截面），POLY 4 点闭合 2D 曲线。"""
+    """默认轮廓：扁平椭圆（动漫发片截面），贝塞尔 4 点闭合 2D 曲线。"""
     curve = bpy.data.curves.new(name, type='CURVE')
     curve.dimensions = '2D'
     curve.fill_mode = 'NONE'
-    spline = curve.splines.new('POLY')
+    curve.resolution_u = 12
+    spline = curve.splines.new('BEZIER')
     spline.use_cyclic_u = True
     rx, ry = 0.5, 0.18
     pts = [(rx, 0.0), (0.0, ry), (-rx, 0.0), (0.0, -ry)]
-    spline.points.add(len(pts) - 1)
-    for p, (x, y) in zip(spline.points, pts):
-        p.co = (x, y, 0.0, 1.0)
+    spline.bezier_points.add(len(pts) - 1)
+    for bp, (x, y) in zip(spline.bezier_points, pts):
+        bp.co = (x, y, 0.0)
+        bp.handle_left_type = 'AUTO'
+        bp.handle_right_type = 'AUTO'
     return curve
 
 
-class CH_OT_group_new(bpy.types.Operator):
-    bl_idname = "curve_hair.group_new"
-    bl_label = "新建分组"
-    bl_description = "在 HC_轮廓曲线 集合下新建一个分组（子集合）"
-    bl_options = {'REGISTER', 'UNDO'}
+class CH_OT_profile_select(bpy.types.Operator):
+    bl_idname = "curve_hair.profile_select"
+    bl_label = "勾选轮廓曲线"
+    bl_description = ("切换该轮廓是否显示在轮廓编辑面板中。"
+                      "Shift+点击=从上次点击处范围勾选；Ctrl+点击=切换单条")
 
-    name: bpy.props.StringProperty(name="分组名", default="新分组")
+    name: bpy.props.StringProperty()
 
     def execute(self, context):
-        name = self.name.strip()
-        if not name:
-            self.report({'WARNING'}, "分组名不能为空")
+        return self._toggle_one(context)
+
+    def invoke(self, context, event):
+        scene = context.scene
+        names = [scene.hc_profiles[i].name for i in range(len(scene.hc_profiles))]
+        if self.name not in names:
             return {'CANCELLED'}
-        if bpy.data.collections.get(name):
-            self.report({'WARNING'}, f"集合「{name}」已存在")
+        idx = names.index(self.name)
+
+        if event.shift:
+            # 范围勾选：从上次点击处到当前处全部置为已勾选
+            last = scene.get("hc_last_row", -1)
+            if isinstance(last, int) and 0 <= last < len(names):
+                a, b = sorted((last, idx))
+                for i in range(a, b + 1):
+                    o = bpy.data.objects.get(names[i])
+                    if is_profile(o):
+                        o[SELECTED_TAG] = True
+            else:
+                self._toggle_one(context)
+        else:
+            # 普通点击 / Ctrl+点击：切换单条
+            self._toggle_one(context)
+        scene["hc_last_row"] = idx
+
+        # 面板若已打开，立即同步局部视图成员
+        win, area = _find_editor_area(context)
+        if area is not None:
+            space = area.spaces.active
+            if space is not None and space.type == 'VIEW_3D':
+                _sync_local_view_membership(space, _panel_keep_names(context))
+            area.tag_redraw()
+        return {'FINISHED'}
+
+    def _toggle_one(self, context):
+        obj = bpy.data.objects.get(self.name)
+        if not is_profile(obj):
             return {'CANCELLED'}
-        coll = bpy.data.collections.new(name)
-        get_profile_collection(context).children.link(coll)
-        bpy.ops.ed.undo_push(message=f"新建分组 {name}")
+        obj[SELECTED_TAG] = not obj.get(SELECTED_TAG, False)
         return {'FINISHED'}
 
 
-def _open_profile_panel(context):
-    """创建轮廓后自动打开/刷新轮廓面板（仅限 3D 视图上下文；后台模式跳过）。"""
-    if context.area is None or context.area.type != 'VIEW_3D':
-        return
-    try:
-        bpy.ops.curve_hair.profile_edit_window()
-    except Exception:
-        pass
+class CH_OT_profile_select_all(bpy.types.Operator):
+    bl_idname = "curve_hair.profile_select_all"
+    bl_label = "全选"
+    bl_description = "勾选全部轮廓曲线（面板全部显示）"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        for name in _profile_names():
+            obj = bpy.data.objects.get(name)
+            if obj is not None:
+                obj[SELECTED_TAG] = True
+        return {'FINISHED'}
+
+
+class CH_OT_profile_select_none(bpy.types.Operator):
+    bl_idname = "curve_hair.profile_select_none"
+    bl_label = "清空"
+    bl_description = "取消全部勾选（面板将只显示当前编辑目标的轮廓）"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        for name in _profile_names():
+            obj = bpy.data.objects.get(name)
+            if obj is not None:
+                obj[SELECTED_TAG] = False
+        return {'FINISHED'}
 
 
 class CH_OT_profile_new(bpy.types.Operator):
     bl_idname = "curve_hair.profile_new"
     bl_label = "新建轮廓曲线"
-    bl_description = "新建一条默认扁平四边形轮廓曲线（2D，POLY 4 点闭合），存入轮廓库场景"
+    bl_description = "新建一条默认扁平椭圆轮廓曲线（2D，XY 平面）"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         curve = _make_default_profile("HC_轮廓")
         obj = bpy.data.objects.new(curve.name, curve)
         obj[PROFILE_TAG] = True
+        obj[SELECTED_TAG] = True
         obj.hide_render = True
         get_profile_collection(context).objects.link(obj)
-        _lib_view_layer().objects.active = obj
+        _sync_profile_mirror(context.scene)
+        for i, it in enumerate(context.scene.hc_profiles):
+            if it.name == obj.name:
+                context.scene.hc_profile_index = i
+                break
         bpy.ops.ed.undo_push(message="新建轮廓曲线")
-        _open_profile_panel(context)
         return {'FINISHED'}
 
 
 class CH_OT_profile_duplicate(bpy.types.Operator):
     bl_idname = "curve_hair.profile_duplicate"
     bl_label = "复制轮廓曲线"
-    bl_description = "复制当前轮廓曲线（网格数据独立副本），放入同一分组"
+    bl_description = "复制当前轮廓曲线（网格数据独立副本）"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -436,12 +542,15 @@ class CH_OT_profile_duplicate(bpy.types.Operator):
         new_curve = src.data.copy()
         obj = bpy.data.objects.new(new_curve.name, new_curve)
         obj[PROFILE_TAG] = True
+        obj[SELECTED_TAG] = True
         obj.hide_render = True
-        for c in src.users_collection:
-            c.objects.link(obj)
-        _lib_view_layer().objects.active = obj
+        get_profile_collection(context).objects.link(obj)
+        _sync_profile_mirror(context.scene)
+        for i, it in enumerate(context.scene.hc_profiles):
+            if it.name == obj.name:
+                context.scene.hc_profile_index = i
+                break
         bpy.ops.ed.undo_push(message="复制轮廓曲线")
-        _open_profile_panel(context)
         return {'FINISHED'}
 
 
@@ -484,7 +593,7 @@ class CH_OT_profile_toggle_cyclic(bpy.types.Operator):
 class CH_OT_profile_apply_bevel(bpy.types.Operator):
     bl_idname = "curve_hair.profile_apply_bevel"
     bl_label = "应用到选中曲线的倒角"
-    bl_description = "把当前轮廓设为所有选中曲线对象的倒角轮廓（跨场景引用，Object Bevel）"
+    bl_description = "把当前轮廓设为所有选中曲线对象的倒角轮廓（Object Bevel）"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -513,7 +622,7 @@ class CH_OT_profile_apply_bevel(bpy.types.Operator):
 class CH_OT_demo_setup(bpy.types.Operator):
     bl_idname = "curve_hair.demo_setup"
     bl_label = "创建测试路径"
-    bl_description = "在当前场景创建一条 S 形测试路径曲线，并应用当前轮廓为其倒角"
+    bl_description = "创建一条 S 形测试路径曲线，并应用当前轮廓为其倒角（用于验证编辑效果）"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -545,7 +654,9 @@ class CH_OT_demo_setup(bpy.types.Operator):
 
 
 classes = (
-    CH_OT_group_new,
+    CH_OT_profile_select,
+    CH_OT_profile_select_all,
+    CH_OT_profile_select_none,
     CH_OT_profile_new,
     CH_OT_profile_duplicate,
     CH_OT_profile_delete,
@@ -560,8 +671,18 @@ classes = (
 def register():
     for c in classes:
         bpy.utils.register_class(c)
+    bpy.utils.register_class(HC_ProfileItem)
+    bpy.types.Scene.hc_profile_index = bpy.props.IntProperty(default=-1)
+    bpy.types.Scene.hc_profiles = bpy.props.CollectionProperty(type=HC_ProfileItem)
+    if _on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
 
 
 def unregister():
+    if _on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_update)
+    del bpy.types.Scene.hc_profiles
+    del bpy.types.Scene.hc_profile_index
+    bpy.utils.unregister_class(HC_ProfileItem)
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
