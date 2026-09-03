@@ -1,64 +1,80 @@
-"""侧边栏 N 面板：轮廓曲线管理（形态键风格列表 + 右侧加减/下拉菜单）。
+"""侧边栏 N 面板：轮廓曲线管理（HC_轮廓曲线 集合树形结构 + 分组管理）。
 
-注意：draw() 内严格只读；镜像同步走 depsgraph 事件与一次性定时器。
+注意：draw() 内严格只读；所有写入都在操作符中完成。
 """
 
 import bpy
 
 from .profiles import (
-    GROUP_TAG,
+    is_profile,
     usage_count,
     _active_profile,
+    _collapsed_set,
     _find_editor_area,
-    _sync_profile_mirror,
-    _profile_names,
+    _group_target,
 )
 
 
-def _delayed_sync():
-    """draw 检测到镜像过期时调度：在 draw 之外完成同步并刷新界面。"""
-    try:
-        _sync_profile_mirror(bpy.context.scene)
-        for w in bpy.context.window_manager.windows:
-            for area in w.screen.areas:
-                if area.type == 'VIEW_3D':
-                    area.tag_redraw()
-    except Exception:
-        pass
-    return None
+def _profiles_of(coll):
+    return sorted((o for o in coll.objects if is_profile(o)), key=lambda o: o.name)
 
 
-class CH_UL_profiles(bpy.types.UIList):
-    bl_idname = "CH_UL_profiles"
+def _child_groups(coll):
+    return sorted(coll.children, key=lambda c: c.name)
 
-    def filter_items(self, context, data, property):
-        """按分组过滤列表显示。"""
-        flt = [0] * len(data)
-        mode = context.scene.hc_group_filter
-        for i, item in enumerate(data):
-            obj = bpy.data.objects.get(item.name)
-            if obj is None:
-                continue
-            g = obj.get(GROUP_TAG, "")
-            if mode == 'ALL' or (mode == 'NONE' and not g) or g == mode:
-                flt[i] = self.bitflag_filter_item
-        order = sorted(range(len(data)), key=lambda i: data[i].name.lower())
-        return flt, order
 
-    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        if self.layout_type not in {'DEFAULT', 'COMPACT'}:
-            return
-        obj = bpy.data.objects.get(item.name)
+class CH_UL_profile_tree:
+    """集合树绘制辅助（在面板 draw 中调用）。"""
+
+    def __init__(self, context):
+        self.context = context
+        self.active = _active_profile(context)
+        self.target = _group_target(context)
+        self.collapsed = _collapsed_set(context)
+
+    def draw(self, layout, coll, depth):
+        # 当前层级直属轮廓
+        for obj in _profiles_of(coll):
+            self._draw_profile(layout, obj, depth)
+        # 分组（子集合）
+        for child in _child_groups(coll):
+            self._draw_group(layout, child, depth)
+            if child.name not in self.collapsed:
+                self.draw(layout, child, depth + 1)
+
+    def _pad(self, row, depth):
+        if depth:
+            row.label(text="      " * depth)
+
+    def _draw_profile(self, layout, obj, depth):
         row = layout.row(align=True)
-        if obj is None:
-            row.label(text=item.name, icon='ERROR')
-            return
-        # 勾选（是否进入面板视图）
+        self._pad(row, depth + 1)
         selected = bool(obj.get("hc_selected", False))
         icn = 'CHECKBOX_HLT' if selected else 'CHECKBOX_DEHLT'
         op = row.operator("curve_hair.profile_select", text="", icon=icn, emboss=False)
-        op.name = item.name
-        row.label(text=f"{item.name}  ({usage_count(obj)})")
+        op.name = obj.name
+        active = self.active == obj
+        act = row.operator("curve_hair.profile_activate",
+                           text=f"{obj.name}  ({usage_count(obj)})",
+                           depress=active, emboss=False)
+        act.name = obj.name
+
+    def _draw_group(self, layout, coll, depth):
+        collapsed = coll.name in self.collapsed
+        empty = not (coll.objects or coll.children)
+        row = layout.row(align=True)
+        self._pad(row, depth)
+        op = row.operator("curve_hair.group_toggle_collapse", text="",
+                          icon=('DISCLOSURE_TRI_RIGHT' if collapsed
+                                else 'DISCLOSURE_TRI_DOWN'), emboss=False)
+        op.name = coll.name
+        tgt = row.operator("curve_hair.group_set_target", text=coll.name,
+                           depress=(self.target == coll.name), emboss=False)
+        tgt.name = coll.name
+        if empty:
+            dop = row.operator("curve_hair.group_delete", text="",
+                               icon='X', emboss=False)
+            dop.name = coll.name
 
 
 class CH_MT_profile_specials(bpy.types.Menu):
@@ -67,7 +83,7 @@ class CH_MT_profile_specials(bpy.types.Menu):
 
     def draw(self, context):
         layout = self.layout
-        layout.operator("curve_hair.profile_duplicate", text="复制轮廓", icon='DUPLICATE')
+        layout.operator("curve_hair.profile_duplicate", text="复制当前轮廓", icon='DUPLICATE')
         layout.operator("curve_hair.profile_select_all", text="勾选全部", icon='CHECKBOX_HLT')
         layout.operator("curve_hair.profile_select_none", text="清空勾选", icon='CHECKBOX_DEHLT')
         layout.separator()
@@ -86,30 +102,27 @@ class CH_PT_profile_panel(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        scene = context.scene
         prof = _active_profile(context)
 
-        # 镜像过期时调度一次后台同步（draw 内禁止写数据）
-        names = _profile_names()
-        if scene.get("hc_profiles_sig") != "|".join(names):
-            if not bpy.app.timers.is_registered(_delayed_sync):
-                bpy.app.timers.register(_delayed_sync, first_interval=0.0)
+        # 顶部按钮行：＋轮廓 ＋分组 －删除当前 ▼特殊
+        row = layout.row(align=True)
+        row.operator("curve_hair.profile_new", text="", icon='ADD')
+        row.operator("curve_hair.group_new", text="", icon='COLLECTION_NEW')
+        row.operator("curve_hair.profile_delete", text="", icon='REMOVE')
+        row.menu("CH_MT_profile_specials", text="", icon='DOWNARROW_HLT')
 
-        # 形态键风格：列表 + 右侧 ＋/－/下拉
-        col = layout.column()
-        col.prop(scene, "hc_group_filter", text="分组")
-        row = col.row()
-        row.template_list("CH_UL_profiles", "", scene, "hc_profiles",
-                          scene, "hc_profile_index", rows=5)
-        col = row.column(align=True)
-        col.operator("curve_hair.profile_new", text="", icon='ADD')
-        col.operator("curve_hair.profile_delete", text="", icon='REMOVE')
-        col.menu("CH_MT_profile_specials", text="", icon='DOWNARROW_HLT')
+        # 集合树（HC_轮廓曲线 及其分组/轮廓）
+        box = layout.box()
+        tree = CH_UL_profile_tree(context)
+        root = bpy.data.collections.get("HC_轮廓曲线")
+        if root is not None:
+            tree.draw(box, root, 0)
+        else:
+            box.label(text="尚未创建轮廓（点 ＋ 新建）", icon='INFO')
 
         if prof is not None:
             col = layout.column()
             col.prop(prof, "name", text="名称")
-            col.prop(prof, '["hc_group"]', text="分组")
             col.label(text=f"被引用：{usage_count(prof)} 条曲线")
             row = col.row(align=True)
             row.operator("curve_hair.profile_apply_bevel",
@@ -133,7 +146,6 @@ class CH_PT_profile_panel(bpy.types.Panel):
 
 
 classes = (
-    CH_UL_profiles,
     CH_MT_profile_specials,
     CH_PT_profile_panel,
 )
