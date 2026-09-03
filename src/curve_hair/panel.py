@@ -33,7 +33,7 @@ class CH_UL_profile_tree:
         self.collapsed = _collapsed_set(context)
 
     def draw(self, layout, coll, depth):
-        # 当前层级直属轮廓
+        # 当前层级直属轮廓（根层级顶格，分组内轮廓缩进一级）
         for obj in _profiles_of(coll):
             self._draw_profile(layout, obj, depth)
         # 分组（子集合）
@@ -44,11 +44,11 @@ class CH_UL_profile_tree:
 
     def _pad(self, row, depth):
         if depth:
-            row.label(text="      " * depth)
+            row.label(text="    " * depth)
 
     def _draw_profile(self, layout, obj, depth):
         row = layout.row(align=True)
-        self._pad(row, depth + 1)
+        self._pad(row, depth)
         selected = bool(obj.get("hc_selected", False))
         icn = 'CHECKBOX_HLT' if selected else 'CHECKBOX_DEHLT'
         op = row.operator("curve_hair.profile_select", text="", icon=icn, emboss=False)
