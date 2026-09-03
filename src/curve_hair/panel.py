@@ -31,7 +31,7 @@ def _delayed_sync():
 class CH_UL_profiles(bpy.types.UIList):
     bl_idname = "CH_UL_profiles"
 
-    def filter_items(self, context, data):
+    def filter_items(self, context, data, property):
         """按分组过滤列表显示。"""
         flt = [0] * len(data)
         mode = context.scene.hc_group_filter

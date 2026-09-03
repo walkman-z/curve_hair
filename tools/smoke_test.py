@@ -100,8 +100,10 @@ if prof2_name in bpy.data.objects:
 print("[OK] 删除轮廓")
 
 # 8. 模拟编辑器数据写入（不经 modal，直接改点，倒角目标应自动刷新）
-bp = prof.data.splines[0].bezier_points[0]
-bp.co = (0.8, 0.0, 0.0)
+if prof.data.splines[0].type == 'POLY':
+    prof.data.splines[0].points[0].co = (0.8, 0.0, 0.0, 1.0)
+else:
+    prof.data.splines[0].bezier_points[0].co = (0.8, 0.0, 0.0)
 print("[OK] 数据写入刷新（视口效果留待人工确认）")
 
 print("SMOKE OK")

@@ -683,7 +683,7 @@ def register():
     bpy.types.Scene.hc_profile_index = bpy.props.IntProperty(default=-1)
     bpy.types.Scene.hc_profiles = bpy.props.CollectionProperty(type=HC_ProfileItem)
     bpy.types.Scene.hc_group_filter = bpy.props.EnumProperty(
-        items=_group_items, name="分组过滤", default="ALL")
+        items=_group_items, name="分组过滤")
     if _on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
 
