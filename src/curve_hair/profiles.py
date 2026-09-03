@@ -393,6 +393,16 @@ class CH_OT_group_new(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _open_profile_panel(context):
+    """创建轮廓后自动打开/刷新轮廓面板（仅限 3D 视图上下文；后台模式跳过）。"""
+    if context.area is None or context.area.type != 'VIEW_3D':
+        return
+    try:
+        bpy.ops.curve_hair.profile_edit_window()
+    except Exception:
+        pass
+
+
 class CH_OT_profile_new(bpy.types.Operator):
     bl_idname = "curve_hair.profile_new"
     bl_label = "新建轮廓曲线"
@@ -407,6 +417,7 @@ class CH_OT_profile_new(bpy.types.Operator):
         get_profile_collection(context).objects.link(obj)
         _lib_view_layer().objects.active = obj
         bpy.ops.ed.undo_push(message="新建轮廓曲线")
+        _open_profile_panel(context)
         return {'FINISHED'}
 
 
@@ -430,6 +441,7 @@ class CH_OT_profile_duplicate(bpy.types.Operator):
             c.objects.link(obj)
         _lib_view_layer().objects.active = obj
         bpy.ops.ed.undo_push(message="复制轮廓曲线")
+        _open_profile_panel(context)
         return {'FINISHED'}
 
 
