@@ -5,7 +5,6 @@ from mathutils import Quaternion, Vector
 
 # 轮廓曲线对象的自定义属性标记
 PROFILE_TAG = "hc_profile"
-SELECTED_TAG = "hc_selected"
 PROFILE_COLLECTION_NAME = "HC_轮廓曲线"
 CAMERA_NAME = "HC_轮廓相机"
 
@@ -128,10 +127,14 @@ class HC_ProfileItem(bpy.types.PropertyGroup):
     pass
 
 
+def _selected_profiles():
+    """当前选择集：场景中处于选中状态的轮廓（列表高亮/面板显示/批量操作共用）。"""
+    return [o for o in bpy.data.objects if is_profile(o) and o.select_get()]
+
+
 def _panel_keep_names(context):
-    """面板应显示的轮廓集合：勾选的轮廓 + 当前编辑目标（保底）。"""
-    keep = {o.name for o in bpy.data.objects
-            if is_profile(o) and o.get(SELECTED_TAG, False)}
+    """面板应显示的轮廓集合：场景选中的轮廓 + 当前编辑目标（保底）。"""
+    keep = {o.name for o in _selected_profiles()}
     prof = _active_profile(context)
     if prof is not None:
         keep.add(prof.name)
@@ -247,13 +250,19 @@ def _sync_local_view_membership(space, keep):
 def _on_depsgraph_update(scene, depsgraph):
     """事件驱动的镜像同步 + 局部视图成员同步（替代轮询定时器）。"""
     try:
-        _sync_profile_mirror(bpy.context.scene)
-        win, area = _find_editor_area(bpy.context)
+        ctx = bpy.context
+        _sync_profile_mirror(ctx.scene)
+        act = ctx.view_layer.objects.active if ctx.view_layer else None
+        if act is not None and is_profile(act):
+            names = [it.name for it in ctx.scene.hc_profiles]
+            if act.name in names:
+                ctx.scene.hc_profile_index = names.index(act.name)
+        win, area = _find_editor_area(ctx)
         if area is None:
             return
         space = area.spaces.active
         if space is not None and space.type == 'VIEW_3D':
-            _sync_local_view_membership(space, _panel_keep_names(bpy.context))
+            _sync_local_view_membership(space, _panel_keep_names(ctx))
     except Exception:
         pass
 
@@ -507,28 +516,28 @@ class CH_OT_profile_select(bpy.types.Operator):
             return
         idx = rows.index(self.name)
 
-        if mode == 'TOGGLE':
-            obj[SELECTED_TAG] = not obj.get(SELECTED_TAG, False)
-        elif mode == 'RANGE':
-            last = scene.get("hc_sel_anchor", -1)
-            if not isinstance(last, int) or not (0 <= last < len(rows)):
-                last = idx
-            a, b = sorted((last, idx))
-            for n in rows[a:b + 1]:
-                o = bpy.data.objects.get(n)
-                if o is not None:
-                    o[SELECTED_TAG] = True
-        else:  # SINGLE：唯一选中 + 编辑目标 + 场景活动物体
-            for n in _profile_names():
-                o = bpy.data.objects.get(n)
-                if o is not None:
-                    o[SELECTED_TAG] = (n == self.name)
-            try:
-                vl = context.view_layer
+        try:
+            vl = context.view_layer
+            if mode == 'TOGGLE':
+                obj.select_set(not obj.select_get())
+            elif mode == 'RANGE':
+                last = scene.get("hc_sel_anchor", -1)
+                if not isinstance(last, int) or not (0 <= last < len(rows)):
+                    last = idx
+                a, b = sorted((last, idx))
+                for n in rows[a:b + 1]:
+                    o = bpy.data.objects.get(n)
+                    if o is not None:
+                        o.select_set(True)
+            else:  # SINGLE：仅选中该轮廓（其他轮廓取消选中）+ 活动物体
+                for n in _profile_names():
+                    o = bpy.data.objects.get(n)
+                    if o is not None:
+                        o.select_set(n == self.name)
                 obj.select_set(True)
                 vl.objects.active = obj
-            except RuntimeError:
-                pass
+        except RuntimeError:
+            pass
         scene["hc_sel_anchor"] = idx
 
         # 同步编辑目标（镜像列表索引）
@@ -556,7 +565,7 @@ class CH_OT_profile_select_all(bpy.types.Operator):
         for name in _profile_names():
             obj = bpy.data.objects.get(name)
             if obj is not None:
-                obj[SELECTED_TAG] = True
+                obj.select_set(True)
         return {'FINISHED'}
 
 
@@ -570,7 +579,7 @@ class CH_OT_profile_select_none(bpy.types.Operator):
         for name in _profile_names():
             obj = bpy.data.objects.get(name)
             if obj is not None:
-                obj[SELECTED_TAG] = False
+                obj.select_set(False)
         return {'FINISHED'}
 
 
@@ -584,7 +593,6 @@ class CH_OT_profile_new(bpy.types.Operator):
         curve = _make_default_profile("HC_轮廓")
         obj = bpy.data.objects.new(curve.name, curve)
         obj[PROFILE_TAG] = True
-        obj[SELECTED_TAG] = True
         obj.hide_render = True
         g = _active_group(context)
         if g not in ('ALL', 'NONE') and g in _root_children_names():
@@ -597,6 +605,12 @@ class CH_OT_profile_new(bpy.types.Operator):
             if it.name == obj.name:
                 context.scene.hc_profile_index = i
                 break
+        try:
+            if not bpy.app.background:
+                obj.select_set(True)
+                context.view_layer.objects.active = obj
+        except RuntimeError:
+            pass
         bpy.ops.ed.undo_push(message="新建轮廓曲线")
         return {'FINISHED'}
 
@@ -616,7 +630,6 @@ class CH_OT_profile_duplicate(bpy.types.Operator):
         new_curve = src.data.copy()
         obj = bpy.data.objects.new(new_curve.name, new_curve)
         obj[PROFILE_TAG] = True
-        obj[SELECTED_TAG] = True
         obj.hide_render = True
         for c in src.users_collection:
             c.objects.link(obj)
@@ -789,22 +802,25 @@ class CH_OT_group_delete(bpy.types.Operator):
 class CH_OT_profile_assign_group(bpy.types.Operator):
     bl_idname = "curve_hair.profile_assign_group"
     bl_label = "指定分组"
-    bl_description = "从弹出的分组列表中选择目标分组，把当前轮廓移动过去"
+    bl_description = "从弹出的分组列表中选择目标分组，把选中的全部轮廓移动过去"
     bl_options = {'REGISTER', 'UNDO'}
 
     name: bpy.props.StringProperty()
 
     @classmethod
     def poll(cls, context):
-        return _active_profile(context) is not None
+        return bool(_selected_profiles())
 
     def execute(self, context):
-        prof = _active_profile(context)
         target = bpy.data.collections.get(self.name)
         if target is None or self.name not in _root_children_names():
             self.report({'WARNING'}, f"分组「{self.name}」不存在")
             return {'CANCELLED'}
-        _move_profile_to(prof, target)
+        moved = 0
+        for prof in _selected_profiles():
+            _move_profile_to(prof, target)
+            moved += 1
+        self.report({'INFO'}, f"已把 {moved} 条轮廓移入「{self.name}」")
         bpy.ops.ed.undo_push(message=f"指定分组 {self.name}")
         return {'FINISHED'}
 
@@ -812,17 +828,21 @@ class CH_OT_profile_assign_group(bpy.types.Operator):
 class CH_OT_profile_remove_group(bpy.types.Operator):
     bl_idname = "curve_hair.profile_remove_group"
     bl_label = "从分组移除"
-    bl_description = "把当前轮廓移回根集合（脱离其分组，不删除任何对象）"
+    bl_description = "把选中的全部轮廓移回根集合（脱离其分组，不删除任何对象）"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        prof = _active_profile(context)
-        return prof is not None and bool(_profile_group_name(prof))
+        return any(_profile_group_name(o) for o in _selected_profiles())
 
     def execute(self, context):
-        prof = _active_profile(context)
-        _move_profile_to(prof, get_profile_collection(context))
+        root = get_profile_collection(context)
+        moved = 0
+        for prof in _selected_profiles():
+            if _profile_group_name(prof):
+                _move_profile_to(prof, root)
+                moved += 1
+        self.report({'INFO'}, f"已把 {moved} 条轮廓移回根集合")
         bpy.ops.ed.undo_push(message="从分组移除")
         return {'FINISHED'}
 
