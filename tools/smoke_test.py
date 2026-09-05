@@ -89,21 +89,6 @@ if tc.bevel_object != prof:
     fail("demo_setup 后倒角轮廓丢失")
 print("[OK] 测试路径")
 
-# 7. 删除复制出的轮廓（把列表索引切到它）
-for i, item in enumerate(scene.hc_profiles):
-    if item.name == prof2_name:
-        scene.hc_profile_index = i
-        break
-bpy.ops.curve_hair.profile_delete()
-if prof2_name in bpy.data.objects:
-    fail("删除失败")
-print("[OK] 删除轮廓")
-
-# 8. 模拟编辑器数据写入（不经 modal，直接改点，倒角目标应自动刷新）
-bp = prof.data.splines[0].bezier_points[0]
-bp.co = (0.8, 0.0, 0.0)
-print("[OK] 数据写入刷新（视口效果留待人工确认）")
-
 # 11. 分组（集合版）：新增分组 / 指定分组 / 移除 / 选中物体 / 空组清理
 bpy.ops.curve_hair.group_new(name="测试组")
 coll = bpy.data.collections.get("测试组")
@@ -119,7 +104,7 @@ if prof.name in root.objects:
     fail("指定分组失败（仍在根集合）")
 
 bpy.ops.curve_hair.profile_remove_group()
-if prof.name not in root.objects or prof.name in coll.objects:
+if prof.name not in root.objects or "测试组" in bpy.data.collections:
     fail("从分组移除失败")
 if "测试组" in bpy.data.collections:
     fail("空分组未自动清理")
@@ -134,5 +119,20 @@ if prof not in sel_profiles:
     fail("选中分组物体失败")
 scene["hc_group_active"] = "ALL"
 print("[OK] 分组：新增/指定/移除/选中物体/空组清理")
+
+# 7. 删除复制出的轮廓（把列表索引切到它）
+for i, item in enumerate(scene.hc_profiles):
+    if item.name == prof2_name:
+        scene.hc_profile_index = i
+        break
+bpy.ops.curve_hair.profile_delete()
+if prof2_name in bpy.data.objects:
+    fail("删除失败")
+print("[OK] 删除轮廓")
+
+# 8. 模拟编辑器数据写入（不经 modal，直接改点，倒角目标应自动刷新）
+bp = prof.data.splines[0].bezier_points[0]
+bp.co = (0.8, 0.0, 0.0)
+print("[OK] 数据写入刷新（视口效果留待人工确认）")
 
 print("SMOKE OK")
