@@ -6,6 +6,7 @@ from mathutils import Quaternion, Vector
 # 轮廓曲线对象的自定义属性标记
 PROFILE_TAG = "hc_profile"
 SELECTED_TAG = "hc_selected"
+GROUP_TAG = "hc_group"
 PROFILE_COLLECTION_NAME = "HC_轮廓曲线"
 CAMERA_NAME = "HC_轮廓相机"
 
@@ -54,6 +55,21 @@ def _active_profile(context):
 
 def _profile_names():
     return [o.name for o in bpy.data.objects if is_profile(o)]
+
+
+def _group_items(self, context):
+    """分组下拉项：全部 / 未分组 / 各分组（从轮廓的 hc_group 自动收集）。"""
+    items = [("ALL", "全部", "显示所有轮廓"),
+             ("NONE", "未分组", "只显示未分组的轮廓")]
+    groups = sorted({o.get(GROUP_TAG, "") for o in bpy.data.objects
+                     if is_profile(o) and o.get(GROUP_TAG, "")})
+    items.extend((g, g, f"只显示分组「{g}」的轮廓") for g in groups)
+    return items
+
+
+def _active_group(context):
+    """当前下拉选中的分组（'ALL' / 'NONE' / 分组名）。"""
+    return getattr(context.scene, "hc_group_active", "ALL")
 
 
 def _sync_profile_mirror(scene):
@@ -619,6 +635,74 @@ class CH_OT_profile_apply_bevel(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class CH_OT_profile_assign_group(bpy.types.Operator):
+    bl_idname = "curve_hair.profile_assign_group"
+    bl_label = "指定分组"
+    bl_description = "把当前轮廓归入下拉中选中的分组（选「未分组」则清除分组归属）"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _active_profile(context) is not None
+
+    def execute(self, context):
+        prof = _active_profile(context)
+        g = _active_group(context)
+        if g == 'ALL':
+            self.report({'WARNING'}, "请先在下拉中选择具体分组")
+            return {'CANCELLED'}
+        prof[GROUP_TAG] = "" if g == 'NONE' else g
+        bpy.ops.ed.undo_push(message=f"指定分组 {g}")
+        return {'FINISHED'}
+
+
+class CH_OT_profile_remove_group(bpy.types.Operator):
+    bl_idname = "curve_hair.profile_remove_group"
+    bl_label = "从分组中移除"
+    bl_description = "把当前轮廓从其所属分组中移除（变为未分组）"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        prof = _active_profile(context)
+        return prof is not None and bool(prof.get(GROUP_TAG, ""))
+
+    def execute(self, context):
+        prof = _active_profile(context)
+        prof[GROUP_TAG] = ""
+        bpy.ops.ed.undo_push(message="从分组移除")
+        return {'FINISHED'}
+
+
+class CH_OT_group_select_objects(bpy.types.Operator):
+    bl_idname = "curve_hair.group_select_objects"
+    bl_label = "选中分组物体"
+    bl_description = "在场景中选中当前分组的全部轮廓曲线"
+
+    def execute(self, context):
+        g = _active_group(context)
+        vl = context.view_layer
+        for o in vl.objects:
+            o.select_set(False)
+        count = 0
+        first = None
+        for name in _profile_names():
+            obj = bpy.data.objects.get(name)
+            if obj is None:
+                continue
+            og = obj.get(GROUP_TAG, "")
+            match = (g == 'ALL') or (g == 'NONE' and not og) or (og == g)
+            if match:
+                obj.select_set(True)
+                count += 1
+                if first is None:
+                    first = obj
+        if first is not None:
+            vl.objects.active = first
+        self.report({'INFO'}, f"已选中 {count} 条轮廓")
+        return {'FINISHED'}
+
+
 class CH_OT_demo_setup(bpy.types.Operator):
     bl_idname = "curve_hair.demo_setup"
     bl_label = "创建测试路径"
@@ -654,6 +738,9 @@ class CH_OT_demo_setup(bpy.types.Operator):
 
 
 classes = (
+    CH_OT_profile_assign_group,
+    CH_OT_profile_remove_group,
+    CH_OT_group_select_objects,
     CH_OT_profile_select,
     CH_OT_profile_select_all,
     CH_OT_profile_select_none,
@@ -674,6 +761,8 @@ def register():
     bpy.utils.register_class(HC_ProfileItem)
     bpy.types.Scene.hc_profile_index = bpy.props.IntProperty(default=-1)
     bpy.types.Scene.hc_profiles = bpy.props.CollectionProperty(type=HC_ProfileItem)
+    bpy.types.Scene.hc_group_active = bpy.props.EnumProperty(
+        items=_group_items, name="分组")
     if _on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
 
@@ -683,6 +772,7 @@ def unregister():
         bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_update)
     del bpy.types.Scene.hc_profiles
     del bpy.types.Scene.hc_profile_index
+    del bpy.types.Scene.hc_group_active
     bpy.utils.unregister_class(HC_ProfileItem)
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

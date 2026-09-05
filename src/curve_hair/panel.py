@@ -6,8 +6,10 @@
 import bpy
 
 from .profiles import (
+    GROUP_TAG,
     usage_count,
     _active_profile,
+    _active_group,
     _find_editor_area,
     _sync_profile_mirror,
     _profile_names,
@@ -30,6 +32,22 @@ def _delayed_sync():
 class CH_UL_profiles(bpy.types.UIList):
     bl_idname = "CH_UL_profiles"
 
+    def filter_items(self, context, data, property):
+        """按分组下拉过滤列表。5.2 传入的 data 是宿主 ID（Scene），
+        集合需通过属性名取出。"""
+        col = getattr(data, property)
+        flt = [0] * len(col)
+        g = _active_group(context)
+        for i, item in enumerate(col):
+            obj = bpy.data.objects.get(item.name)
+            if obj is None:
+                continue
+            og = obj.get(GROUP_TAG, "")
+            if g == 'ALL' or (g == 'NONE' and not og) or og == g:
+                flt[i] = self.bitflag_filter_item
+        order = sorted(range(len(col)), key=lambda i: col[i].name.lower())
+        return flt, order
+
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         if self.layout_type not in {'DEFAULT', 'COMPACT'}:
             return
@@ -43,7 +61,9 @@ class CH_UL_profiles(bpy.types.UIList):
         icn = 'CHECKBOX_HLT' if selected else 'CHECKBOX_DEHLT'
         op = row.operator("curve_hair.profile_select", text="", icon=icn, emboss=False)
         op.name = item.name
-        row.label(text=f"{item.name}  ({usage_count(obj)})")
+        g = obj.get(GROUP_TAG, "")
+        gtext = f"  「{g}」" if g else ""
+        row.label(text=f"{item.name}{gtext}  ({usage_count(obj)})")
 
 
 class CH_MT_profile_specials(bpy.types.Menu):
@@ -79,6 +99,14 @@ class CH_PT_profile_panel(bpy.types.Panel):
         if scene.get("hc_profiles_sig") != "|".join(names):
             if not bpy.app.timers.is_registered(_delayed_sync):
                 bpy.app.timers.register(_delayed_sync, first_interval=0.0)
+
+        # 分组切换与操作（UVPackMaster 风格）
+        col = layout.column()
+        col.prop(scene, "hc_group_active", text="分组")
+        row = col.row(align=True)
+        row.operator("curve_hair.profile_assign_group", text="指定分组")
+        row.operator("curve_hair.profile_remove_group", text="移除")
+        row.operator("curve_hair.group_select_objects", text="选中物体")
 
         # 形态键风格：列表 + 右侧 ＋/－/下拉
         row = layout.row()
