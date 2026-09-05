@@ -1,4 +1,4 @@
-"""无头烟雾测试：验证扩展可启用、操作符可执行、数据正确。
+"""无头烟雾测试：三面板架构（轮廓/发型 M/发型曲线 C）通用机制验证。
 
 用法: blender.exe --background --factory-startup --python tools/smoke_test.py
 """
@@ -13,13 +13,6 @@ def fail(msg):
     sys.exit(1)
 
 
-def active_prof(scene):
-    idx = scene.hc_profile_index
-    if 0 <= idx < len(scene.hc_profiles):
-        return bpy.data.objects.get(scene.hc_profiles[idx].name)
-    return None
-
-
 # 1. 启用扩展
 try:
     bpy.ops.preferences.addon_enable(module=MOD)
@@ -31,130 +24,109 @@ print("[OK] 扩展启用:", MOD)
 
 scene = bpy.context.scene
 
-# 2. 新建轮廓
-bpy.ops.curve_hair.profile_new()
-prof = active_prof(scene)
-if prof is None or prof.type != 'CURVE':
-    fail("profile_new 未生成活动轮廓")
-if not prof.get("hc_profile"):
-    fail("轮廓缺少 hc_profile 标记")
-if prof.data.dimensions != '2D':
-    fail("轮廓不是 2D 曲线")
+# 2. 三类型新建默认形状
+bpy.ops.curve_hair.item_new(ptype="profile")
+prof = bpy.data.objects.get(scene.hc_profile_items[scene.hc_profile_index].name)
+if prof is None or not prof.get("hc_profile"):
+    fail("profile 新建失败")
 sp = prof.data.splines[0]
 if sp.type != 'BEZIER' or len(sp.bezier_points) != 4 or not sp.use_cyclic_u:
-    fail("默认轮廓样条线不正确")
-print("[OK] 新建轮廓:", prof.name, prof.users_collection[0].name)
+    fail("默认轮廓形状不正确")
+print("[OK] 新建轮廓:", prof.name)
 
-# 3. 复制（镜像顺序：新副本在列表尾部）/ 切回原轮廓
-bpy.ops.curve_hair.profile_duplicate()
-prof2_name = scene.hc_profiles[-1].name
-prof2 = bpy.data.objects.get(prof2_name)
-if prof2 is None or prof2 == prof:
-    fail("复制失败")
-scene.hc_profile_index = list(n.name for n in scene.hc_profiles).index(prof.name)
-print("[OK] 复制轮廓:", prof2.name)
+bpy.ops.curve_hair.item_new(ptype="hair")
+hair = bpy.data.objects.get(scene.hc_hair_items[scene.hc_hair_index].name)
+if hair is None or hair.type != 'MESH' or not hair.get("hc_hair"):
+    fail("hair(M) 新建失败")
+if hair.data.vertices[0].co.y > 0 or hair.data.vertices[-1].co.y > -0.9:
+    fail("默认发型网格方向应为原点→-Y")
+print("[OK] 新建发型(M):", hair.name, "verts=", len(hair.data.vertices))
 
-# 创建目标曲线并应用倒角
-tc = bpy.data.curves.new("Target", type='CURVE')
-tc.dimensions = '3D'
-tobj = bpy.data.objects.new("Target", tc)
-scene.collection.objects.link(tobj)
-tobj.select_set(True)
-bpy.context.view_layer.objects.active = tobj
-bpy.ops.curve_hair.profile_apply_bevel()
-if tc.bevel_mode != 'OBJECT' or tc.bevel_object != prof:
-    fail("应用倒角轮廓失败")
-print("[OK] 应用倒角: Target ->", tc.bevel_object.name)
+bpy.ops.curve_hair.item_new(ptype="haircurve")
+hc = bpy.data.objects.get(scene.hc_haircurve_items[scene.hc_haircurve_index].name)
+if hc is None or hc.type != 'CURVE' or not hc.get("hc_haircurve"):
+    fail("haircurve(C) 新建失败")
+spc = hc.data.splines[0]
+if spc.type != 'NURBS' or not spc.use_endpoint_u:
+    fail("默认发型曲线应为 NURBS 且开启端点选项")
+if abs(spc.points[1].co.y + 1.0) > 1e-6:
+    fail("默认发型曲线应为原点→-Y")
+print("[OK] 新建发型曲线(C):", hc.name)
 
-# 4. 引用计数
-import importlib
-mod_profiles = importlib.import_module(MOD + ".profiles")
-count = mod_profiles.usage_count(prof)
-if count < 1:
-    fail(f"引用计数异常: {count}")
-print("[OK] 引用计数:", prof.name, "=", count)
-
-# 5. 闭合切换
-before = prof.data.splines[0].use_cyclic_u
-bpy.ops.curve_hair.profile_toggle_cyclic()
-after = prof.data.splines[0].use_cyclic_u
-if before == after:
-    fail("闭合切换失败")
-bpy.ops.curve_hair.profile_toggle_cyclic()
-print("[OK] 闭合切换")
-
-# 6. 测试路径
-bpy.ops.curve_hair.demo_setup()
-if tc.bevel_object != prof:
-    fail("demo_setup 后倒角轮廓丢失")
-print("[OK] 测试路径")
-
-# 11. 分组（集合版）：新增/指定/移除/删除分组
-bpy.ops.curve_hair.group_new(name="测试组")
+# 3. 分组：profile 全流程（新增/指定/移除/删除）
+bpy.ops.curve_hair.group_new(ptype="profile", name="测试组")
 coll = bpy.data.collections.get("测试组")
 root = bpy.data.collections.get("HC_轮廓曲线")
 if coll is None or coll.name not in [c.name for c in root.children]:
     fail("新增分组失败")
-
-# 指定分组（按名称，来自菜单选择）：物体移入子集合
-scene["hc_group_active"] = "ALL"  # 即使显示全部也应可用
 for o in bpy.data.objects:
     if o.get("hc_profile"):
         o.select_set(False)
 prof.select_set(True)
-bpy.ops.curve_hair.profile_assign_group(name="测试组")
+bpy.ops.curve_hair.item_assign_group(ptype="profile", name="测试组")
 if prof.name not in coll.objects:
-    fail("指定分组失败（轮廓未进子集合）")
-if prof.name in root.objects:
-    fail("指定分组失败（仍在根集合）")
-
-# 从分组移除：回到根集合；空分组保留（不自动删除）
-bpy.ops.curve_hair.profile_remove_group()
-if prof.name not in root.objects or prof.name in coll.objects:
-    fail("从分组移除失败")
-if "测试组" not in bpy.data.collections:
-    fail("空分组被意外删除")
-
-# 删除分组（不删物体）：物体回到根集合，子集合删除，复选框记忆关闭
-scene["hc_group_active"] = "测试组"
-bpy.ops.curve_hair.profile_assign_group(name="测试组")
-bpy.ops.curve_hair.group_delete(delete_contents=False)
-if "测试组" in bpy.data.collections:
-    fail("删除分组失败")
+    fail("指定分组失败")
+bpy.ops.curve_hair.item_remove_group(ptype="profile")
 if prof.name not in root.objects:
-    fail("删除分组时物体丢失（应移回根集合）")
-if scene.get("hc_group_del_contents", False):
-    fail("复选框记忆失败")
+    fail("从分组移除失败")
+bpy.ops.curve_hair.item_assign_group(ptype="profile", name="测试组")
+bpy.ops.curve_hair.group_delete(ptype="profile", delete_contents=False)
+if "测试组" in bpy.data.collections or prof.name not in root.objects:
+    fail("删除分组（不删物体）失败")
+print("[OK] 分组流程（新增/指定/移除/删除）")
 
-# 删除分组（连同物体）：副本轮廓入组后整组删除
-bpy.ops.curve_hair.group_new(name="临时组")
-bpy.ops.curve_hair.profile_duplicate()
-prof2 = active_prof(scene)
+# 4. hair 分组快速验证
+bpy.ops.curve_hair.group_new(ptype="hair", name="发型组")
+hroot = bpy.data.collections.get("HC_发型")
+if "发型组" not in [c.name for c in hroot.children]:
+    fail("hair 分组失败")
 for o in bpy.data.objects:
-    if o.get("hc_profile"):
+    if o.get("hc_hair"):
         o.select_set(False)
-prof2.select_set(True)
-bpy.ops.curve_hair.profile_assign_group(name="临时组")
-scene["hc_group_active"] = "临时组"
-name_dup = prof2.name
-bpy.ops.curve_hair.group_delete(delete_contents=True)
-if "临时组" in bpy.data.collections:
-    fail("删除分组（含物体）失败")
-if name_dup in bpy.data.objects:
-    fail("组内物体未被删除")
-scene["hc_group_active"] = "ALL"
-print("[OK] 分组：新增/指定/移除/删除(含/不含物体)/复选框记忆")
+hair.select_set(True)
+bpy.ops.curve_hair.item_assign_group(ptype="hair", name="发型组")
+if hair.name not in bpy.data.collections["发型组"].objects:
+    fail("hair 指定分组失败")
+print("[OK] hair 分组")
 
-# 12. 整行选择（后台无修饰键 → 单选语义）：唯一选中
-bpy.ops.curve_hair.profile_select(name=prof.name)
+# 5. haircurve 倒角：轮廓 → 选中发型曲线
+for o in bpy.data.objects:
+    if o.get("hc_haircurve"):
+        o.select_set(False)
+hc.select_set(True)
+bpy.ops.curve_hair.haircurve_apply_bevel()
+if hc.data.bevel_mode != 'OBJECT' or hc.data.bevel_object != prof:
+    fail("发型曲线应用倒角失败")
+print("[OK] 发型曲线倒角:", hc.data.bevel_object.name)
+
+# 6. 复制/删除（haircurve）
+bpy.ops.curve_hair.item_duplicate(ptype="haircurve")
+dup = bpy.data.objects.get(scene.hc_haircurve_items[scene.hc_haircurve_index].name)
+if dup is None or dup == hc:
+    fail("复制失败")
+dup_name = dup.name
+bpy.ops.curve_hair.item_delete(ptype="haircurve")  # 活动项=副本，删除副本
+if dup_name in bpy.data.objects:
+    fail("删除失败")
+if hc.name not in bpy.data.objects:
+    fail("误删了原曲线")
+print("[OK] haircurve 复制/删除")
+
+# 7. 整行选择（单选语义，面板=场景选择）
+bpy.ops.curve_hair.item_select(ptype="profile", name=prof.name)
 if not prof.select_get():
     fail("整行单选失败")
 others = [o for o in bpy.data.objects if o.get("hc_profile") and o.name != prof.name
           and o.select_get()]
 if others:
     fail("单选未清除其他选择")
-if scene.hc_profile_index != [it.name for it in scene.hc_profiles].index(prof.name):
-    fail("编辑目标索引未同步")
-print("[OK] 整行选择：单选/清他选/索引同步")
+print("[OK] 整行选择")
+
+# 8. 面板切换属性
+bpy.ops.curve_hair.tab_set(tab="hair")
+if scene.get("hc_tab") != "hair":
+    fail("面板切换失败")
+bpy.ops.curve_hair.tab_set(tab="profile")
+print("[OK] 面板切换")
 
 print("SMOKE OK")

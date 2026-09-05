@@ -1,45 +1,37 @@
-"""侧边栏 N 面板：轮廓曲线管理（形态键风格列表 + 右侧加减/下拉菜单）。
+"""主面板：顶部类型切换（轮廓曲线/发型/发型曲线）+ 各类型管理区。
 
-注意：draw() 内严格只读；镜像同步走 depsgraph 事件与一次性定时器。
+三类对象共用通用机制（items.py）；profile 类型额外保留轮廓专属功能
+（闭合切换/应用倒角/测试路径/聚焦轮廓面板）。
 """
 
 import bpy
 
+from .items import (
+    TYPE_SPECS,
+    item_group_name,
+    root_children_names,
+    active_group,
+    display_rows,
+    active_item,
+    mirror_prop,
+    index_prop,
+)
 from .profiles import (
     usage_count,
-    _active_profile,
-    _active_group,
     _find_editor_area,
-    _sync_profile_mirror,
-    _profile_names,
-    _profile_group_name,
-    _root_children_names,
-    profile_display_rows,
-    _is_picked,
 )
 
-
-def _delayed_sync():
-    """draw 检测到镜像过期时调度：在 draw 之外完成同步并刷新界面。"""
-    try:
-        _sync_profile_mirror(bpy.context.scene)
-        for w in bpy.context.window_manager.windows:
-            for area in w.screen.areas:
-                if area.type == 'VIEW_3D':
-                    area.tag_redraw()
-    except Exception:
-        pass
-    return None
+_TABS = ("profile", "hair", "haircurve")
 
 
-class CH_UL_profiles(bpy.types.UIList):
-    bl_idname = "CH_UL_profiles"
+# ---------- 动态生成每类型的 UIList / 菜单 ----------
+
+class _ItemListMixin:
+    ptype = "profile"
 
     def filter_items(self, context, data, property):
-        """按分组过滤并排序（与 profile_display_rows 一致）。
-        5.2 传入的 data 是宿主 ID（Scene），集合需按属性名取出。"""
         col = getattr(data, property)
-        disp = profile_display_rows(context)
+        disp = display_rows(context, self.ptype)
         name_to_i = {col[i].name: i for i in range(len(col))}
         order = [name_to_i[n] for n in disp if n in name_to_i]
         rest = [i for i in range(len(col)) if i not in set(order)]
@@ -48,67 +40,115 @@ class CH_UL_profiles(bpy.types.UIList):
             flt[i] = self.bitflag_filter_item
         return flt, order + rest
 
-    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        if self.layout_type not in {'DEFAULT', 'COMPACT'}:
-            return
+    def draw_item(self, context, layout, data, item, icon, active_data,
+                  active_propname, index):
         obj = bpy.data.objects.get(item.name)
         if obj is None:
             layout.label(text=item.name, icon='ERROR')
             return
-        selected = _is_picked(obj)
-        g = _profile_group_name(obj)
+        selected = obj.select_get()
+        g = item_group_name(obj, self.ptype)
         gtext = f"  「{g}」" if g else ""
-        op = layout.operator("curve_hair.profile_select",
-                             text=f"{item.name}{gtext}  ({usage_count(obj)})",
+        extra = ""
+        if self.ptype in ("profile", "haircurve"):
+            extra = f"  ({usage_count(obj)})"
+        op = layout.operator("curve_hair.item_select",
+                             text=f"{item.name}{gtext}{extra}",
                              depress=selected)
+        op.ptype = self.ptype
         op.name = item.name
 
 
-class CH_MT_group_menu(bpy.types.Menu):
-    bl_idname = "CH_MT_group_menu"
-    bl_label = "分组"
+class _GroupMenuMixin:
+    ptype = "profile"
 
     def draw(self, context):
         layout = self.layout
-        g = _active_group(context)
+        g = active_group(context, self.ptype)
 
         def item(name, label):
             icn = 'CHECKMARK' if g == name else 'BLANK1'
             op = layout.operator("curve_hair.group_set", text=label, icon=icn)
+            op.ptype = self.ptype
             op.name = name
 
         item('ALL', "全部")
         item('NONE', "未分组")
         layout.separator()
-        for name in _root_children_names():
+        for name in root_children_names(self.ptype):
             item(name, name)
 
 
-class CH_MT_assign_group(bpy.types.Menu):
-    bl_idname = "CH_MT_assign_group"
-    bl_label = "指定分组"
+class _AssignMenuMixin:
+    ptype = "profile"
 
     def draw(self, context):
         layout = self.layout
-        names = _root_children_names()
+        names = root_children_names(self.ptype)
         if not names:
             layout.label(text="（暂无分组，先点 ＋ 新增）", icon='INFO')
             return
         for name in names:
-            op = layout.operator("curve_hair.profile_assign_group", text=name,
+            op = layout.operator("curve_hair.item_assign_group", text=name,
                                  icon='FILE_FOLDER')
+            op.ptype = self.ptype
             op.name = name
 
 
-class CH_MT_profile_specials(bpy.types.Menu):
-    bl_idname = "CH_MT_profile_specials"
+def _make_ui_classes():
+    """按类型生成 UIList / 分组菜单 / 指定分组菜单类。"""
+    out = {}
+    for ptype in TYPE_SPECS:
+        cap = ptype.capitalize()
+        out["ul_" + ptype] = type(
+            "CH_UL_%s" % cap, (_ItemListMixin, bpy.types.UIList),
+            {"bl_idname": "CH_UL_%s" % cap, "ptype": ptype})
+        out["gm_" + ptype] = type(
+            "CH_MT_group_%s" % cap, (_GroupMenuMixin, bpy.types.Menu),
+            {"bl_idname": "CH_MT_group_%s" % cap, "bl_label": "分组",
+             "ptype": ptype})
+        out["am_" + ptype] = type(
+            "CH_MT_assign_%s" % cap, (_AssignMenuMixin, bpy.types.Menu),
+            {"bl_idname": "CH_MT_assign_%s" % cap, "bl_label": "指定分组",
+             "ptype": ptype})
+    return out
+
+
+_dyn = _make_ui_classes()
+
+
+# ---------- 主面板 ----------
+
+class CH_OT_tab_set(bpy.types.Operator):
+    bl_idname = "curve_hair.tab_set"
+    bl_label = "切换面板"
+
+    tab: bpy.props.StringProperty()
+
+    def execute(self, context):
+        context.scene["hc_tab"] = self.tab
+        return {'FINISHED'}
+
+
+def _select_menu_items(layout, ptype):
+    op = layout.operator("curve_hair.item_select_all", text="全选",
+                         icon='CHECKBOX_HLT')
+    op.ptype = ptype
+    op = layout.operator("curve_hair.item_select_none", text="清空选择",
+                         icon='CHECKBOX_DEHLT')
+    op.ptype = ptype
+
+
+class CH_MT_specials_profile(bpy.types.Menu):
+    bl_idname = "CH_MT_specials_Profile"
     bl_label = "轮廓特殊操作"
 
     def draw(self, context):
         layout = self.layout
-        layout.operator("curve_hair.profile_duplicate", text="复制轮廓", icon='DUPLICATE')
-        layout.operator("curve_hair.profile_select_all", text="勾选全部", icon='CHECKBOX_HLT')
-        layout.operator("curve_hair.profile_select_none", text="清空勾选", icon='CHECKBOX_DEHLT')
+        op = layout.operator("curve_hair.item_duplicate", text="复制当前轮廓",
+                             icon='DUPLICATE')
+        op.ptype = "profile"
+        _select_menu_items(layout, "profile")
         layout.separator()
         layout.operator("curve_hair.profile_toggle_cyclic", icon='MOD_SCREW')
         layout.operator("curve_hair.profile_apply_bevel", icon='MOD_CURVE')
@@ -116,9 +156,35 @@ class CH_MT_profile_specials(bpy.types.Menu):
         layout.operator("curve_hair.demo_setup", icon='PLAY')
 
 
-class CH_PT_profile_panel(bpy.types.Panel):
-    bl_idname = "CH_PT_profile_panel"
-    bl_label = "轮廓曲线"
+class CH_MT_specials_hair(bpy.types.Menu):
+    bl_idname = "CH_MT_specials_Hair"
+    bl_label = "发型特殊操作"
+
+    def draw(self, context):
+        layout = self.layout
+        op = layout.operator("curve_hair.item_duplicate", text="复制当前发型",
+                             icon='DUPLICATE')
+        op.ptype = "hair"
+        _select_menu_items(layout, "hair")
+
+
+class CH_MT_specials_haircurve(bpy.types.Menu):
+    bl_idname = "CH_MT_specials_Haircurve"
+    bl_label = "发型曲线特殊操作"
+
+    def draw(self, context):
+        layout = self.layout
+        op = layout.operator("curve_hair.item_duplicate", text="复制当前曲线",
+                             icon='DUPLICATE')
+        op.ptype = "haircurve"
+        _select_menu_items(layout, "haircurve")
+        layout.separator()
+        layout.operator("curve_hair.haircurve_apply_bevel", icon='MOD_CURVE')
+
+
+class CH_PT_main(bpy.types.Panel):
+    bl_idname = "CH_PT_main"
+    bl_label = "曲线头发"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "曲线头发"
@@ -126,52 +192,70 @@ class CH_PT_profile_panel(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        prof = _active_profile(context)
+        tab = scene.get("hc_tab", "profile")
 
-        # 镜像过期时调度一次后台同步（draw 内禁止写数据）
-        names = _profile_names()
-        if scene.get("hc_profiles_sig") != "|".join(names):
-            if not bpy.app.timers.is_registered(_delayed_sync):
-                bpy.app.timers.register(_delayed_sync, first_interval=0.0)
+        # 顶部类型切换（UVPackMaster 风格）
+        row = layout.row(align=True)
+        for t in _TABS:
+            op = row.operator("curve_hair.tab_set", text=TYPE_SPECS[t]["label"],
+                              depress=(tab == t))
+            op.tab = t
 
-        # 分组切换与操作
-        col = layout.column()
-        g = _active_group(context)
+        getattr(self, "_draw_" + tab)(context, layout)
+
+    # ---- 通用区（分组 + 列表） ----
+
+    def _draw_common(self, context, layout, ptype):
+        scene = context.scene
+
+        g = active_group(context, ptype)
         glabel = {"ALL": "全部", "NONE": "未分组"}.get(g, g)
-        row = col.row(align=True)
-        row.menu("CH_MT_group_menu", text=f"分组: {glabel}", icon='DOWNARROW_HLT')
-        row.operator("curve_hair.group_new", text="", icon='ADD')
-        row = col.row(align=True)
-        row.menu("CH_MT_assign_group", text="指定分组")
-        row.operator("curve_hair.profile_remove_group", text="从分组移除")
-        row.operator("curve_hair.group_delete", text="删除分组")
+        row = layout.row(align=True)
+        row.menu("CH_MT_group_%s" % ptype.capitalize(),
+                 text=f"分组: {glabel}", icon='DOWNARROW_HLT')
+        op = row.operator("curve_hair.group_new", text="", icon='ADD')
+        op.ptype = ptype
+        row = layout.row(align=True)
+        row.menu("CH_MT_assign_%s" % ptype.capitalize(), text="指定分组")
+        op = row.operator("curve_hair.item_remove_group", text="从分组移除")
+        op.ptype = ptype
+        op = row.operator("curve_hair.group_delete", text="删除分组")
+        op.ptype = ptype
 
-        # 形态键风格：列表 + 右侧 ＋/－/下拉
         row = layout.row()
-        row.template_list("CH_UL_profiles", "", scene, "hc_profiles",
-                          scene, "hc_profile_index", rows=5)
+        row.template_list("CH_UL_%s" % ptype.capitalize(), "",
+                          scene, mirror_prop(ptype),
+                          scene, index_prop(ptype), rows=5)
         col = row.column(align=True)
-        col.operator("curve_hair.profile_new", text="", icon='ADD')
-        col.operator("curve_hair.profile_delete", text="", icon='REMOVE')
-        col.menu("CH_MT_profile_specials", text="", icon='DOWNARROW_HLT')
+        op = col.operator("curve_hair.item_new", text="", icon='ADD')
+        op.ptype = ptype
+        op = col.operator("curve_hair.item_delete", text="", icon='REMOVE')
+        op.ptype = ptype
+        col.menu("CH_MT_specials_%s" % ptype.capitalize(), text="",
+                 icon='DOWNARROW_HLT')
 
-        if prof is not None:
+        obj = active_item(context, ptype)
+        if obj is not None:
             col = layout.column()
-            col.prop(prof, "name", text="名称")
-            col.label(text=f"被引用：{usage_count(prof)} 条曲线")
-            row = col.row(align=True)
+            col.prop(obj, "name", text="名称")
+            if ptype in ("profile", "haircurve"):
+                col.label(text=f"被引用：{usage_count(obj)} 条曲线")
+
+    # ---- 各类型专属区 ----
+
+    def _draw_profile(self, context, layout):
+        self._draw_common(context, layout, "profile")
+        obj = active_item(context, "profile")
+        if obj is not None:
+            row = layout.row(align=True)
             row.operator("curve_hair.profile_apply_bevel",
                          icon='MOD_CURVE', text="应用到选中曲线倒角")
-        else:
-            layout.label(text="未选择轮廓曲线", icon='INFO')
-
         col = layout.column()
         col.operator("curve_hair.demo_setup", icon='PLAY')
-
         col.separator()
         win_open = _find_editor_area(context)[1] is not None
         row = col.row(align=True)
-        row.enabled = prof is not None
+        row.enabled = obj is not None
         row.operator("curve_hair.profile_edit_window",
                      text="聚焦轮廓面板" if win_open else "打开轮廓面板",
                      icon='VIEW_ORTHO')
@@ -179,14 +263,25 @@ class CH_PT_profile_panel(bpy.types.Panel):
         sub.enabled = win_open
         sub.operator("curve_hair.profile_close_window", text="", icon='X')
 
+    def _draw_hair(self, context, layout):
+        self._draw_common(context, layout, "hair")
+
+    def _draw_haircurve(self, context, layout):
+        self._draw_common(context, layout, "haircurve")
+        obj = active_item(context, "haircurve")
+        if obj is not None:
+            row = layout.row(align=True)
+            row.operator("curve_hair.haircurve_apply_bevel",
+                         icon='MOD_CURVE', text="应用轮廓倒角（当前轮廓）")
+
 
 classes = (
-    CH_UL_profiles,
-    CH_MT_group_menu,
-    CH_MT_assign_group,
-    CH_MT_profile_specials,
-    CH_PT_profile_panel,
-)
+    CH_OT_tab_set,
+    CH_PT_main,
+    CH_MT_specials_profile,
+    CH_MT_specials_hair,
+    CH_MT_specials_haircurve,
+) + tuple(_dyn.values())
 
 
 def register():

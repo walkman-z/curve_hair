@@ -1,13 +1,13 @@
 """Curve Hair Tools 曲线头发工具
 
 动漫头发混合建模插件（Blender 5.2 LTS）。
-v0.5.0：轮廓曲线管理 + 当前窗口内分割轮廓编辑面板（顶视正交/局部视图）。
+v0.22.0：三面板架构（轮廓曲线/发型 M/发型曲线 C），通用列表+选择+分组机制。
 """
 
 bl_info = {
     "name": "Curve Hair Tools 曲线头发工具",
     "author": "Curve Hair Dev",
-    "version": (0, 21, 0),
+    "version": (0, 22, 0),
     "blender": (5, 2, 0),
     "location": "3D视图侧边栏 (N) > 曲线头发",
     "description": "动漫头发混合建模工具集：直线网格模板(M) + 形状曲线(C)",
@@ -17,10 +17,11 @@ bl_info = {
 
 import importlib
 
+from . import items
 from . import profiles
 from . import panel
 
-_modules = (profiles, panel)
+_modules = (items, profiles, panel)
 
 # 支持开发期热重载
 for _m in _modules:
