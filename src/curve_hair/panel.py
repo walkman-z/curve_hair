@@ -14,6 +14,7 @@ from .profiles import (
     _profile_names,
     _profile_group_name,
     _root_children_names,
+    profile_display_rows,
 )
 
 
@@ -34,37 +35,32 @@ class CH_UL_profiles(bpy.types.UIList):
     bl_idname = "CH_UL_profiles"
 
     def filter_items(self, context, data, property):
-        """按分组过滤列表（分组=子集合，成员=集合归属）。
+        """按分组过滤并排序（与 profile_display_rows 一致）。
         5.2 传入的 data 是宿主 ID（Scene），集合需按属性名取出。"""
         col = getattr(data, property)
+        disp = profile_display_rows(context)
+        name_to_i = {col[i].name: i for i in range(len(col))}
+        order = [name_to_i[n] for n in disp if n in name_to_i]
+        rest = [i for i in range(len(col)) if i not in set(order)]
         flt = [0] * len(col)
-        g = _active_group(context)
-        for i, item in enumerate(col):
-            obj = bpy.data.objects.get(item.name)
-            if obj is None:
-                continue
-            og = _profile_group_name(obj)
-            if g == 'ALL' or (g == 'NONE' and not og) or og == g:
-                flt[i] = self.bitflag_filter_item
-        order = sorted(range(len(col)), key=lambda i: col[i].name.lower())
-        return flt, order
+        for i in order:
+            flt[i] = self.bitflag_filter_item
+        return flt, order + rest
 
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         if self.layout_type not in {'DEFAULT', 'COMPACT'}:
             return
         obj = bpy.data.objects.get(item.name)
-        row = layout.row(align=True)
         if obj is None:
-            row.label(text=item.name, icon='ERROR')
+            layout.label(text=item.name, icon='ERROR')
             return
-        # 勾选（是否进入面板视图）
         selected = bool(obj.get("hc_selected", False))
-        icn = 'CHECKBOX_HLT' if selected else 'CHECKBOX_DEHLT'
-        op = row.operator("curve_hair.profile_select", text="", icon=icn, emboss=False)
-        op.name = item.name
         g = _profile_group_name(obj)
         gtext = f"  「{g}」" if g else ""
-        row.label(text=f"{item.name}{gtext}  ({usage_count(obj)})")
+        op = layout.operator("curve_hair.profile_select",
+                             text=f"{item.name}{gtext}  ({usage_count(obj)})",
+                             depress=selected)
+        op.name = item.name
 
 
 class CH_MT_group_menu(bpy.types.Menu):

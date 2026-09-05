@@ -137,4 +137,16 @@ if name_dup in bpy.data.objects:
 scene["hc_group_active"] = "ALL"
 print("[OK] 分组：新增/指定/移除/删除(含/不含物体)/复选框记忆")
 
+# 12. 整行选择（后台无修饰键 → 单选语义）：唯一选中 + 活动物体切换
+bpy.ops.curve_hair.profile_select(name=prof.name)
+if not prof.get("hc_selected", False):
+    fail("整行单选失败")
+others = [o for o in bpy.data.objects if o.get("hc_profile") and o.name != prof.name
+          and o.get("hc_selected", False)]
+if others:
+    fail("单选未清除其他选择")
+if scene.hc_profile_index != [it.name for it in scene.hc_profiles].index(prof.name):
+    fail("编辑目标索引未同步")
+print("[OK] 整行选择：单选/清他选/索引同步")
+
 print("SMOKE OK")

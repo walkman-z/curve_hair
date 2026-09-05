@@ -74,6 +74,21 @@ def _profile_group_name(obj):
     return ""
 
 
+def profile_display_rows(context):
+    """列表当前实际显示的轮廓名（分组过滤 + 名称排序）。
+    UIList 的 filter_items 与整行选择操作符共用，保证 Shift 范围与所见一致。"""
+    g = _active_group(context)
+    names = []
+    for name in _profile_names():
+        obj = bpy.data.objects.get(name)
+        if obj is None:
+            continue
+        og = _profile_group_name(obj)
+        if g == 'ALL' or (g == 'NONE' and not og) or og == g:
+            names.append(name)
+    return sorted(names, key=str.lower)
+
+
 def _active_group(context):
     """当前选中的分组（'ALL' / 'NONE' / 分组名）。"""
     return context.scene.get("hc_group_active", "ALL")
@@ -462,37 +477,65 @@ def _make_default_profile(name):
 
 class CH_OT_profile_select(bpy.types.Operator):
     bl_idname = "curve_hair.profile_select"
-    bl_label = "勾选轮廓曲线"
-    bl_description = ("切换该轮廓是否显示在轮廓编辑面板中。"
-                      "Shift+点击=从上次点击处范围勾选；Ctrl+点击=切换单条")
+    bl_label = "选择轮廓"
+    bl_description = ("点击=单选并设为场景活动物体；Ctrl+点击=从选择集中增/删；"
+                      "Shift+点击=从上次点击处范围选择")
 
     name: bpy.props.StringProperty()
 
     def execute(self, context):
-        return self._toggle_one(context)
+        # 无事件上下文（脚本/后台调用）时退化为单选
+        self._apply(context, mode='SINGLE')
+        return {'FINISHED'}
 
     def invoke(self, context, event):
-        scene = context.scene
-        names = [scene.hc_profiles[i].name for i in range(len(scene.hc_profiles))]
-        if self.name not in names:
-            return {'CANCELLED'}
-        idx = names.index(self.name)
-
-        if event.shift:
-            # 范围勾选：从上次点击处到当前处全部置为已勾选
-            last = scene.get("hc_last_row", -1)
-            if isinstance(last, int) and 0 <= last < len(names):
-                a, b = sorted((last, idx))
-                for i in range(a, b + 1):
-                    o = bpy.data.objects.get(names[i])
-                    if is_profile(o):
-                        o[SELECTED_TAG] = True
-            else:
-                self._toggle_one(context)
+        if event.ctrl:
+            self._apply(context, mode='TOGGLE')
+        elif event.shift:
+            self._apply(context, mode='RANGE')
         else:
-            # 普通点击 / Ctrl+点击：切换单条
-            self._toggle_one(context)
-        scene["hc_last_row"] = idx
+            self._apply(context, mode='SINGLE')
+        return {'FINISHED'}
+
+    def _apply(self, context, mode):
+        scene = context.scene
+        obj = bpy.data.objects.get(self.name)
+        if not is_profile(obj):
+            return
+        rows = profile_display_rows(context)
+        if self.name not in rows:
+            return
+        idx = rows.index(self.name)
+
+        if mode == 'TOGGLE':
+            obj[SELECTED_TAG] = not obj.get(SELECTED_TAG, False)
+        elif mode == 'RANGE':
+            last = scene.get("hc_sel_anchor", -1)
+            if not isinstance(last, int) or not (0 <= last < len(rows)):
+                last = idx
+            a, b = sorted((last, idx))
+            for n in rows[a:b + 1]:
+                o = bpy.data.objects.get(n)
+                if o is not None:
+                    o[SELECTED_TAG] = True
+        else:  # SINGLE：唯一选中 + 编辑目标 + 场景活动物体
+            for n in _profile_names():
+                o = bpy.data.objects.get(n)
+                if o is not None:
+                    o[SELECTED_TAG] = (n == self.name)
+            try:
+                vl = context.view_layer
+                obj.select_set(True)
+                vl.objects.active = obj
+            except RuntimeError:
+                pass
+        scene["hc_sel_anchor"] = idx
+
+        # 同步编辑目标（镜像列表索引）
+        for i, it in enumerate(scene.hc_profiles):
+            if it.name == self.name:
+                scene.hc_profile_index = i
+                break
 
         # 面板若已打开，立即同步局部视图成员
         win, area = _find_editor_area(context)
@@ -501,14 +544,6 @@ class CH_OT_profile_select(bpy.types.Operator):
             if space is not None and space.type == 'VIEW_3D':
                 _sync_local_view_membership(space, _panel_keep_names(context))
             area.tag_redraw()
-        return {'FINISHED'}
-
-    def _toggle_one(self, context):
-        obj = bpy.data.objects.get(self.name)
-        if not is_profile(obj):
-            return {'CANCELLED'}
-        obj[SELECTED_TAG] = not obj.get(SELECTED_TAG, False)
-        return {'FINISHED'}
 
 
 class CH_OT_profile_select_all(bpy.types.Operator):
