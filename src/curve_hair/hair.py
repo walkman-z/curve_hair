@@ -88,9 +88,8 @@ def _link_hair(context, obj):
     sync_mirror(context.scene, "hair")
     _set_active_index(context.scene, "hair", obj.name)
     try:
-        if not bpy.app.background:
-            obj.select_set(True)
-            context.view_layer.objects.active = obj
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
     except RuntimeError:
         pass
 

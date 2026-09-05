@@ -212,9 +212,8 @@ class CH_OT_item_new(bpy.types.Operator):
         sync_mirror(context.scene, ptype)
         _set_active_index(context.scene, ptype, obj.name)
         try:
-            if not bpy.app.background:
-                obj.select_set(True)
-                context.view_layer.objects.active = obj
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
         except RuntimeError:
             pass
         bpy.ops.ed.undo_push(message="新建 %s" % sp["label"])
@@ -244,6 +243,11 @@ class CH_OT_item_duplicate(bpy.types.Operator):
             c.objects.link(obj)
         sync_mirror(context.scene, ptype)
         _set_active_index(context.scene, ptype, obj.name)
+        try:
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+        except RuntimeError:
+            pass
         bpy.ops.ed.undo_push(message="复制 %s" % sp["label"])
         return {'FINISHED'}
 
