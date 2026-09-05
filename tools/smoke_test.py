@@ -104,20 +104,35 @@ bp = prof.data.splines[0].bezier_points[0]
 bp.co = (0.8, 0.0, 0.0)
 print("[OK] 数据写入刷新（视口效果留待人工确认）")
 
-# 11. 分组：指定 / 移除 / 选中分组物体
-bpy.ops.curve_hair.profile_assign_group(name="测试组")
-if prof.get("hc_group") != "测试组":
-    fail("指定分组失败")
-bpy.ops.curve_hair.profile_remove_group()
-if prof.get("hc_group", "") != "":
-    fail("从分组移除失败")
-prof["hc_group"] = "测试组"
+# 11. 分组（集合版）：新增分组 / 指定分组 / 移除 / 选中物体 / 空组清理
+bpy.ops.curve_hair.group_new(name="测试组")
+coll = bpy.data.collections.get("测试组")
+root = bpy.data.collections.get("HC_轮廓曲线")
+if coll is None or coll.name not in [c.name for c in root.children]:
+    fail("新增分组失败")
+
 scene["hc_group_active"] = "测试组"
+bpy.ops.curve_hair.profile_assign_group()
+if prof.name not in coll.objects:
+    fail("指定分组失败（轮廓未进子集合）")
+if prof.name in root.objects:
+    fail("指定分组失败（仍在根集合）")
+
+bpy.ops.curve_hair.profile_remove_group()
+if prof.name not in root.objects or prof.name in coll.objects:
+    fail("从分组移除失败")
+if "测试组" in bpy.data.collections:
+    fail("空分组未自动清理")
+
+# 再建组、指定、按组选中物体
+bpy.ops.curve_hair.group_new(name="刘海")
+scene["hc_group_active"] = "刘海"
+bpy.ops.curve_hair.profile_assign_group()
 bpy.ops.curve_hair.group_select_objects()
 sel_profiles = [o for o in bpy.context.view_layer.objects.selected if o.get("hc_profile")]
 if prof not in sel_profiles:
     fail("选中分组物体失败")
 scene["hc_group_active"] = "ALL"
-print("[OK] 分组：指定/移除/选中分组物体")
+print("[OK] 分组：新增/指定/移除/选中物体/空组清理")
 
 print("SMOKE OK")

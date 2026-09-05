@@ -6,13 +6,14 @@
 import bpy
 
 from .profiles import (
-    GROUP_TAG,
     usage_count,
     _active_profile,
     _active_group,
     _find_editor_area,
     _sync_profile_mirror,
     _profile_names,
+    _profile_group_name,
+    _root_children_names,
 )
 
 
@@ -33,8 +34,8 @@ class CH_UL_profiles(bpy.types.UIList):
     bl_idname = "CH_UL_profiles"
 
     def filter_items(self, context, data, property):
-        """按分组下拉过滤列表。5.2 传入的 data 是宿主 ID（Scene），
-        集合需通过属性名取出。"""
+        """按分组过滤列表（分组=子集合，成员=集合归属）。
+        5.2 传入的 data 是宿主 ID（Scene），集合需按属性名取出。"""
         col = getattr(data, property)
         flt = [0] * len(col)
         g = _active_group(context)
@@ -42,7 +43,7 @@ class CH_UL_profiles(bpy.types.UIList):
             obj = bpy.data.objects.get(item.name)
             if obj is None:
                 continue
-            og = obj.get(GROUP_TAG, "")
+            og = _profile_group_name(obj)
             if g == 'ALL' or (g == 'NONE' and not og) or og == g:
                 flt[i] = self.bitflag_filter_item
         order = sorted(range(len(col)), key=lambda i: col[i].name.lower())
@@ -61,9 +62,31 @@ class CH_UL_profiles(bpy.types.UIList):
         icn = 'CHECKBOX_HLT' if selected else 'CHECKBOX_DEHLT'
         op = row.operator("curve_hair.profile_select", text="", icon=icn, emboss=False)
         op.name = item.name
-        g = obj.get(GROUP_TAG, "")
+        g = _profile_group_name(obj)
         gtext = f"  「{g}」" if g else ""
         row.label(text=f"{item.name}{gtext}  ({usage_count(obj)})")
+
+
+class CH_MT_group_menu(bpy.types.Menu):
+    bl_idname = "CH_MT_group_menu"
+    bl_label = "分组"
+
+    def draw(self, context):
+        layout = self.layout
+        g = _active_group(context)
+
+        def item(name, label):
+            icn = 'CHECKMARK' if g == name else 'BLANK1'
+            op = layout.operator("curve_hair.group_set", text=label, icon=icn)
+            op.name = name
+
+        item('ALL', "全部")
+        item('NONE', "未分组")
+        layout.separator()
+        for name in _root_children_names():
+            item(name, name)
+        layout.separator()
+        layout.operator("curve_hair.group_new", text="＋ 新增分组", icon='ADD')
 
 
 class CH_MT_profile_specials(bpy.types.Menu):
@@ -100,9 +123,11 @@ class CH_PT_profile_panel(bpy.types.Panel):
             if not bpy.app.timers.is_registered(_delayed_sync):
                 bpy.app.timers.register(_delayed_sync, first_interval=0.0)
 
-        # 分组切换与操作（UVPackMaster 风格）
+        # 分组切换与操作（下拉菜单含 ＋新增分组）
         col = layout.column()
-        col.prop(scene, "hc_group_active", text="分组")
+        g = _active_group(context)
+        glabel = {"ALL": "全部", "NONE": "未分组"}.get(g, g)
+        col.menu("CH_MT_group_menu", text=f"分组: {glabel}", icon='DOWNARROW_HLT')
         row = col.row(align=True)
         row.operator("curve_hair.profile_assign_group", text="指定分组")
         row.operator("curve_hair.profile_remove_group", text="移除")
@@ -144,6 +169,7 @@ class CH_PT_profile_panel(bpy.types.Panel):
 
 classes = (
     CH_UL_profiles,
+    CH_MT_group_menu,
     CH_MT_profile_specials,
     CH_PT_profile_panel,
 )
