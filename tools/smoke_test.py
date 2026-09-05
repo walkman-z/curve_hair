@@ -165,4 +165,23 @@ if scene.get("hc_tab") != "hair":
 bpy.ops.curve_hair.tab_set(tab="profile")
 print("[OK] 面板切换")
 
+# 9. 面板图标名校验（5.2 枚举）
+import re as _re, os as _os
+_valid = {e.identifier for e in bpy.types.UILayout.bl_rna.functions["operator"]
+          .parameters["icon"].enum_items}
+_bad = []
+for fn in ("panel.py", "profiles.py", "items.py", "hair.py"):
+    fp = _os.path.join(_os.path.dirname(MOD.replace(".", _os.sep)), fn)
+    fp = bpy.utils.resource_path('USER').replace('resources', '') if False else fp
+    try:
+        txt = open(fp, encoding="utf-8").read()
+    except OSError:
+        continue
+    for ic in _re.findall(r"icon='([A-Z0-9_]+)'", txt):
+        if ic not in _valid:
+            _bad.append(f"{fn}:{ic}")
+if _bad:
+    fail("非法图标名: " + ", ".join(_bad))
+print("[OK] 图标名校验")
+
 print("SMOKE OK")

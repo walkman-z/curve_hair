@@ -7,7 +7,7 @@ v0.22.0：三面板架构（轮廓曲线/发型 M/发型曲线 C），通用列�
 bl_info = {
     "name": "Curve Hair Tools 曲线头发工具",
     "author": "Curve Hair Dev",
-    "version": (0, 23, 0),
+    "version": (0, 23, 1),
     "blender": (5, 2, 0),
     "location": "3D视图侧边栏 (N) > 曲线头发",
     "description": "动漫头发混合建模工具集：直线网格模板(M) + 形状曲线(C)",

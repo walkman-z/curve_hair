@@ -287,7 +287,7 @@ class CH_PT_main(bpy.types.Panel):
         row = layout.row(align=True)
         op = row.operator("curve_hair.hair_new", text="网格", icon='MESH_DATA')
         op.method = "mesh"
-        op = row.operator("curve_hair.hair_new", text="管型", icon='CURVE')
+        op = row.operator("curve_hair.hair_new", text="管型", icon='CURVE_DATA')
         op.method = "tube"
         op = row.operator("curve_hair.hair_new", text="几何节点", icon='NODETREE')
         op.method = "gn"
