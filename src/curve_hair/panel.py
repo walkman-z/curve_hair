@@ -54,7 +54,7 @@ class CH_UL_profiles(bpy.types.UIList):
         if obj is None:
             layout.label(text=item.name, icon='ERROR')
             return
-        selected = obj.select_get()
+        selected = bool(obj.get("hc_selected", False))
         g = _profile_group_name(obj)
         gtext = f"  「{g}」" if g else ""
         op = layout.operator("curve_hair.profile_select",

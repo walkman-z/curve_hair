@@ -5,6 +5,7 @@ from mathutils import Quaternion, Vector
 
 # 轮廓曲线对象的自定义属性标记
 PROFILE_TAG = "hc_profile"
+SELECTED_TAG = "hc_selected"
 PROFILE_COLLECTION_NAME = "HC_轮廓曲线"
 CAMERA_NAME = "HC_轮廓相机"
 
@@ -128,8 +129,62 @@ class HC_ProfileItem(bpy.types.PropertyGroup):
 
 
 def _selected_profiles():
-    """当前选择集：场景中处于选中状态的轮廓（列表高亮/面板显示/批量操作共用）。"""
-    return [o for o in bpy.data.objects if is_profile(o) and o.select_get()]
+    """当前选择集：带选择标记的轮廓（隐藏物体也能保持选中）。"""
+    return [o for o in bpy.data.objects if is_profile(o) and o.get(SELECTED_TAG, False)]
+
+
+def _try_select(obj, state):
+    """尽量同步场景选择；隐藏物体的选择状态无法保持，自动跳过。"""
+    try:
+        if not (obj.hide_get() or obj.hide_viewport):
+            obj.select_set(state)
+    except RuntimeError:
+        pass
+
+
+def _selection_mirror_timer():
+    """一次性镜像：可见轮廓的选择标记 := 场景选择；隐藏轮廓的标记保持冻结。
+    （隐藏物体的场景选择无法保持，见 select_get 探针结论）"""
+    try:
+        ctx = bpy.context
+        scene = ctx.scene
+        vl = ctx.view_layer
+        vis_sel, vis_stored, kept_hidden = set(), set(), set()
+        for name in _profile_names():
+            obj = bpy.data.objects.get(name)
+            if obj is None:
+                continue
+            hidden = obj.hide_get() or obj.hide_viewport
+            if hidden:
+                if obj.get(SELECTED_TAG, False):
+                    kept_hidden.add(name)
+            else:
+                try:
+                    if obj.select_get():
+                        vis_sel.add(name)
+                except RuntimeError:
+                    pass
+                if obj.get(SELECTED_TAG, False):
+                    vis_stored.add(name)
+        if vis_sel != vis_stored:
+            for name in _profile_names():
+                obj = bpy.data.objects.get(name)
+                if obj is None:
+                    continue
+                obj[SELECTED_TAG] = name in (vis_sel | kept_hidden)
+            for w in ctx.window_manager.windows:
+                for area in w.screen.areas:
+                    if area.type == 'VIEW_3D':
+                        area.tag_redraw()
+    except Exception:
+        pass
+    return None
+
+
+def _on_select_msgbus(*args):
+    """场景选择变化 → 调度镜像（msgbus 回调内直接写数据不安全，转定时器）。"""
+    if not bpy.app.timers.is_registered(_selection_mirror_timer):
+        bpy.app.timers.register(_selection_mirror_timer, first_interval=0.0)
 
 
 def _panel_keep_names(context):
@@ -516,26 +571,30 @@ class CH_OT_profile_select(bpy.types.Operator):
             return
         idx = rows.index(self.name)
 
+        if mode == 'TOGGLE':
+            obj[SELECTED_TAG] = not obj.get(SELECTED_TAG, False)
+        elif mode == 'RANGE':
+            last = scene.get("hc_sel_anchor", -1)
+            if not isinstance(last, int) or not (0 <= last < len(rows)):
+                last = idx
+            a, b = sorted((last, idx))
+            for n in rows[a:b + 1]:
+                o = bpy.data.objects.get(n)
+                if o is not None:
+                    o[SELECTED_TAG] = True
+        else:  # SINGLE：仅选中该轮廓（其他轮廓取消选中）
+            for n in _profile_names():
+                o = bpy.data.objects.get(n)
+                if o is not None:
+                    o[SELECTED_TAG] = (n == self.name)
+        # 可见物体尽力同步场景选择并切换活动物体；隐藏物体自动跳过
         try:
             vl = context.view_layer
-            if mode == 'TOGGLE':
-                obj.select_set(not obj.select_get())
-            elif mode == 'RANGE':
-                last = scene.get("hc_sel_anchor", -1)
-                if not isinstance(last, int) or not (0 <= last < len(rows)):
-                    last = idx
-                a, b = sorted((last, idx))
-                for n in rows[a:b + 1]:
-                    o = bpy.data.objects.get(n)
-                    if o is not None:
-                        o.select_set(True)
-            else:  # SINGLE：仅选中该轮廓（其他轮廓取消选中）+ 活动物体
-                for n in _profile_names():
-                    o = bpy.data.objects.get(n)
-                    if o is not None:
-                        o.select_set(n == self.name)
-                obj.select_set(True)
-                vl.objects.active = obj
+            for n in _profile_names():
+                o = bpy.data.objects.get(n)
+                if o is not None:
+                    _try_select(o, o.get(SELECTED_TAG, False))
+            vl.objects.active = obj
         except RuntimeError:
             pass
         scene["hc_sel_anchor"] = idx
@@ -565,7 +624,8 @@ class CH_OT_profile_select_all(bpy.types.Operator):
         for name in _profile_names():
             obj = bpy.data.objects.get(name)
             if obj is not None:
-                obj.select_set(True)
+                obj[SELECTED_TAG] = True
+                _try_select(obj, True)
         return {'FINISHED'}
 
 
@@ -579,7 +639,8 @@ class CH_OT_profile_select_none(bpy.types.Operator):
         for name in _profile_names():
             obj = bpy.data.objects.get(name)
             if obj is not None:
-                obj.select_set(False)
+                obj[SELECTED_TAG] = False
+                _try_select(obj, False)
         return {'FINISHED'}
 
 
@@ -605,6 +666,7 @@ class CH_OT_profile_new(bpy.types.Operator):
             if it.name == obj.name:
                 context.scene.hc_profile_index = i
                 break
+        obj[SELECTED_TAG] = True
         try:
             if not bpy.app.background:
                 obj.select_set(True)
@@ -633,6 +695,7 @@ class CH_OT_profile_duplicate(bpy.types.Operator):
         obj.hide_render = True
         for c in src.users_collection:
             c.objects.link(obj)
+        obj[SELECTED_TAG] = True
         _sync_profile_mirror(context.scene)
         for i, it in enumerate(context.scene.hc_profiles):
             if it.name == obj.name:
@@ -901,10 +964,16 @@ classes = (
 )
 
 
+_msgbus_owner = object()
+
+
 def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.utils.register_class(HC_ProfileItem)
+    bpy.msgbus.subscribe_rna(key=(bpy.types.Object, "select"),
+                             owner=_msgbus_owner, args=(),
+                             notify=_on_select_msgbus)
     bpy.types.Scene.hc_profile_index = bpy.props.IntProperty(default=-1)
     bpy.types.Scene.hc_profiles = bpy.props.CollectionProperty(type=HC_ProfileItem)
     if _on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
@@ -912,6 +981,10 @@ def register():
 
 
 def unregister():
+    try:
+        bpy.msgbus.unsubscribe_by_owner(_msgbus_owner)
+    except Exception:
+        pass
     if _on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_update)
     del bpy.types.Scene.hc_profiles
