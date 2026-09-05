@@ -100,9 +100,7 @@ if coll is None or coll.name not in [c.name for c in root.children]:
 scene["hc_group_active"] = "ALL"  # 即使显示全部也应可用
 for o in bpy.data.objects:
     if o.get("hc_profile"):
-        o["hc_selected"] = False
         o.select_set(False)
-prof["hc_selected"] = True
 prof.select_set(True)
 bpy.ops.curve_hair.profile_assign_group(name="测试组")
 if prof.name not in coll.objects:
@@ -134,9 +132,7 @@ bpy.ops.curve_hair.profile_duplicate()
 prof2 = active_prof(scene)
 for o in bpy.data.objects:
     if o.get("hc_profile"):
-        o["hc_selected"] = False
         o.select_set(False)
-prof2["hc_selected"] = True
 prof2.select_set(True)
 bpy.ops.curve_hair.profile_assign_group(name="临时组")
 scene["hc_group_active"] = "临时组"
@@ -151,10 +147,10 @@ print("[OK] 分组：新增/指定/移除/删除(含/不含物体)/复选框记�
 
 # 12. 整行选择（后台无修饰键 → 单选语义）：唯一选中
 bpy.ops.curve_hair.profile_select(name=prof.name)
-if not prof.get("hc_selected", False):
+if not prof.select_get():
     fail("整行单选失败")
 others = [o for o in bpy.data.objects if o.get("hc_profile") and o.name != prof.name
-          and o.get("hc_selected", False)]
+          and o.select_get()]
 if others:
     fail("单选未清除其他选择")
 if scene.hc_profile_index != [it.name for it in scene.hc_profiles].index(prof.name):

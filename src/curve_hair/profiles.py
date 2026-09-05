@@ -5,7 +5,6 @@ from mathutils import Quaternion, Vector
 
 # 轮廓曲线对象的自定义属性标记
 PROFILE_TAG = "hc_profile"
-SELECTED_TAG = "hc_selected"
 PROFILE_COLLECTION_NAME = "HC_轮廓曲线"
 CAMERA_NAME = "HC_轮廓相机"
 
@@ -129,29 +128,18 @@ class HC_ProfileItem(bpy.types.PropertyGroup):
 
 
 def _is_picked(obj):
-    """轮廓是否处于面板选中态：可见物体**只看场景选择**（3D/大纲的选择与
-    弃选即时双向同步）；隐藏物体用存储标记（Blender 无法保持隐藏物体的
-    选择状态）。标记仅作为隐藏期的后备，不参与可见物体的判定。"""
+    """面板选中态 = 场景选择状态（与大纲一致，对隐藏与否一视同仁）。
+    注：Blender 无法保持隐藏物体的选择状态（探针实测）——隐藏物体在大纲中
+    同样不处于选中态，面板因此同样不高亮，规则完全一致。"""
     try:
-        if obj.hide_get() or obj.hide_viewport:
-            return obj.get(SELECTED_TAG, False)
         return obj.select_get()
     except RuntimeError:
-        return obj.get(SELECTED_TAG, False)
+        return False
 
 
 def _selected_profiles():
     """当前选择集（面板高亮/批量操作/面板显示共用）。"""
     return [o for o in bpy.data.objects if is_profile(o) and _is_picked(o)]
-
-
-def _try_select(obj, state):
-    """尽量同步场景选择；隐藏物体的选择状态无法保持，自动跳过。"""
-    try:
-        if not (obj.hide_get() or obj.hide_viewport):
-            obj.select_set(state)
-    except RuntimeError:
-        pass
 
 
 def _panel_keep_names(context):
@@ -538,8 +526,9 @@ class CH_OT_profile_select(bpy.types.Operator):
             return
         idx = rows.index(self.name)
 
+        vl = context.view_layer
         if mode == 'TOGGLE':
-            obj[SELECTED_TAG] = not obj.get(SELECTED_TAG, False)
+            obj.select_set(not obj.select_get())
         elif mode == 'RANGE':
             last = scene.get("hc_sel_anchor", -1)
             if not isinstance(last, int) or not (0 <= last < len(rows)):
@@ -548,19 +537,13 @@ class CH_OT_profile_select(bpy.types.Operator):
             for n in rows[a:b + 1]:
                 o = bpy.data.objects.get(n)
                 if o is not None:
-                    o[SELECTED_TAG] = True
+                    o.select_set(True)
         else:  # SINGLE：仅选中该轮廓（其他轮廓取消选中）
             for n in _profile_names():
                 o = bpy.data.objects.get(n)
                 if o is not None:
-                    o[SELECTED_TAG] = (n == self.name)
-        # 可见物体尽力同步场景选择并切换活动物体；隐藏物体自动跳过
+                    o.select_set(n == self.name)
         try:
-            vl = context.view_layer
-            for n in _profile_names():
-                o = bpy.data.objects.get(n)
-                if o is not None:
-                    _try_select(o, o.get(SELECTED_TAG, False))
             vl.objects.active = obj
         except RuntimeError:
             pass
@@ -591,8 +574,7 @@ class CH_OT_profile_select_all(bpy.types.Operator):
         for name in _profile_names():
             obj = bpy.data.objects.get(name)
             if obj is not None:
-                obj[SELECTED_TAG] = True
-                _try_select(obj, True)
+                obj.select_set(True)
         return {'FINISHED'}
 
 
@@ -606,8 +588,7 @@ class CH_OT_profile_select_none(bpy.types.Operator):
         for name in _profile_names():
             obj = bpy.data.objects.get(name)
             if obj is not None:
-                obj[SELECTED_TAG] = False
-                _try_select(obj, False)
+                obj.select_set(False)
         return {'FINISHED'}
 
 
@@ -633,7 +614,6 @@ class CH_OT_profile_new(bpy.types.Operator):
             if it.name == obj.name:
                 context.scene.hc_profile_index = i
                 break
-        obj[SELECTED_TAG] = True
         try:
             if not bpy.app.background:
                 obj.select_set(True)
@@ -662,7 +642,6 @@ class CH_OT_profile_duplicate(bpy.types.Operator):
         obj.hide_render = True
         for c in src.users_collection:
             c.objects.link(obj)
-        obj[SELECTED_TAG] = True
         _sync_profile_mirror(context.scene)
         for i, it in enumerate(context.scene.hc_profiles):
             if it.name == obj.name:
