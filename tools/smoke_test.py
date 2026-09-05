@@ -125,13 +125,14 @@ if scene.get("hc_group_del_contents", False):
 # 删除分组（连同物体）：副本轮廓入组后整组删除
 bpy.ops.curve_hair.group_new(name="临时组")
 bpy.ops.curve_hair.profile_duplicate()
-prof2 = scene.hc_active_profile
+prof2 = active_prof(scene)
 bpy.ops.curve_hair.profile_assign_group(name="临时组")
 scene["hc_group_active"] = "临时组"
+name_dup = prof2.name
 bpy.ops.curve_hair.group_delete(delete_contents=True)
 if "临时组" in bpy.data.collections:
     fail("删除分组（含物体）失败")
-if prof2.name in bpy.data.objects:
+if name_dup in bpy.data.objects:
     fail("组内物体未被删除")
 scene["hc_group_active"] = "ALL"
 print("[OK] 分组：新增/指定/移除/删除(含/不含物体)/复选框记忆")
