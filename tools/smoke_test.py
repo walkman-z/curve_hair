@@ -130,6 +130,9 @@ if scene.get("hc_group_del_contents", False):
 bpy.ops.curve_hair.group_new(name="临时组")
 bpy.ops.curve_hair.profile_duplicate()
 prof2 = active_prof(scene)
+for o in bpy.context.view_layer.objects:
+    if o.get("hc_profile"):
+        o.select_set(False)
 prof2.select_set(True)
 bpy.ops.curve_hair.profile_assign_group(name="临时组")
 scene["hc_group_active"] = "临时组"
