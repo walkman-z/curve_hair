@@ -638,21 +638,28 @@ class CH_OT_profile_apply_bevel(bpy.types.Operator):
 class CH_OT_profile_assign_group(bpy.types.Operator):
     bl_idname = "curve_hair.profile_assign_group"
     bl_label = "指定分组"
-    bl_description = "把当前轮廓归入下拉中选中的分组（选「未分组」则清除分组归属）"
+    bl_description = "把当前轮廓归入分组：输入新分组名即可建组并归入"
     bl_options = {'REGISTER', 'UNDO'}
+
+    name: bpy.props.StringProperty(name="分组名")
 
     @classmethod
     def poll(cls, context):
         return _active_profile(context) is not None
 
-    def execute(self, context):
-        prof = _active_profile(context)
+    def invoke(self, context, event):
         g = _active_group(context)
-        if g == 'ALL':
-            self.report({'WARNING'}, "请先在下拉中选择具体分组")
+        self.name = "" if g in ('ALL', 'NONE') else g
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        name = self.name.strip()
+        if not name:
+            self.report({'WARNING'}, "分组名不能为空")
             return {'CANCELLED'}
-        prof[GROUP_TAG] = "" if g == 'NONE' else g
-        bpy.ops.ed.undo_push(message=f"指定分组 {g}")
+        prof = _active_profile(context)
+        prof[GROUP_TAG] = name
+        bpy.ops.ed.undo_push(message=f"指定分组 {name}")
         return {'FINISHED'}
 
 

@@ -104,4 +104,20 @@ bp = prof.data.splines[0].bezier_points[0]
 bp.co = (0.8, 0.0, 0.0)
 print("[OK] 数据写入刷新（视口效果留待人工确认）")
 
+# 11. 分组：指定 / 移除 / 选中分组物体
+bpy.ops.curve_hair.profile_assign_group(name="测试组")
+if prof.get("hc_group") != "测试组":
+    fail("指定分组失败")
+bpy.ops.curve_hair.profile_remove_group()
+if prof.get("hc_group", "") != "":
+    fail("从分组移除失败")
+prof["hc_group"] = "测试组"
+scene["hc_group_active"] = "测试组"
+bpy.ops.curve_hair.group_select_objects()
+sel_profiles = [o for o in bpy.context.view_layer.objects.selected if o.get("hc_profile")]
+if prof not in sel_profiles:
+    fail("选中分组物体失败")
+scene["hc_group_active"] = "ALL"
+print("[OK] 分组：指定/移除/选中分组物体")
+
 print("SMOKE OK")
