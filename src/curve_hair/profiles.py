@@ -128,9 +128,22 @@ class HC_ProfileItem(bpy.types.PropertyGroup):
     pass
 
 
+def _is_picked(obj):
+    """轮廓是否处于面板选中态：可见物体以场景选择为准（随视口重绘即时更新、
+    双向同步）；隐藏物体用存储标记（Blender 无法保持隐藏物体的选择状态）。"""
+    if obj.get(SELECTED_TAG, False):
+        return True
+    try:
+        if not (obj.hide_get() or obj.hide_viewport):
+            return obj.select_get()
+    except RuntimeError:
+        pass
+    return False
+
+
 def _selected_profiles():
-    """当前选择集：带选择标记的轮廓（隐藏物体也能保持选中）。"""
-    return [o for o in bpy.data.objects if is_profile(o) and o.get(SELECTED_TAG, False)]
+    """当前选择集（面板高亮/批量操作/面板显示共用）。"""
+    return [o for o in bpy.data.objects if is_profile(o) and _is_picked(o)]
 
 
 def _try_select(obj, state):
@@ -140,51 +153,6 @@ def _try_select(obj, state):
             obj.select_set(state)
     except RuntimeError:
         pass
-
-
-def _selection_mirror_timer():
-    """一次性镜像：可见轮廓的选择标记 := 场景选择；隐藏轮廓的标记保持冻结。
-    （隐藏物体的场景选择无法保持，见 select_get 探针结论）"""
-    try:
-        ctx = bpy.context
-        scene = ctx.scene
-        vl = ctx.view_layer
-        vis_sel, vis_stored, kept_hidden = set(), set(), set()
-        for name in _profile_names():
-            obj = bpy.data.objects.get(name)
-            if obj is None:
-                continue
-            hidden = obj.hide_get() or obj.hide_viewport
-            if hidden:
-                if obj.get(SELECTED_TAG, False):
-                    kept_hidden.add(name)
-            else:
-                try:
-                    if obj.select_get():
-                        vis_sel.add(name)
-                except RuntimeError:
-                    pass
-                if obj.get(SELECTED_TAG, False):
-                    vis_stored.add(name)
-        if vis_sel != vis_stored:
-            for name in _profile_names():
-                obj = bpy.data.objects.get(name)
-                if obj is None:
-                    continue
-                obj[SELECTED_TAG] = name in (vis_sel | kept_hidden)
-            for w in ctx.window_manager.windows:
-                for area in w.screen.areas:
-                    if area.type == 'VIEW_3D':
-                        area.tag_redraw()
-    except Exception:
-        pass
-    return None
-
-
-def _on_select_msgbus(*args):
-    """场景选择变化 → 调度镜像（msgbus 回调内直接写数据不安全，转定时器）。"""
-    if not bpy.app.timers.is_registered(_selection_mirror_timer):
-        bpy.app.timers.register(_selection_mirror_timer, first_interval=0.0)
 
 
 def _panel_keep_names(context):
@@ -964,16 +932,10 @@ classes = (
 )
 
 
-_msgbus_owner = object()
-
-
 def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.utils.register_class(HC_ProfileItem)
-    bpy.msgbus.subscribe_rna(key=(bpy.types.Object, "select"),
-                             owner=_msgbus_owner, args=(),
-                             notify=_on_select_msgbus)
     bpy.types.Scene.hc_profile_index = bpy.props.IntProperty(default=-1)
     bpy.types.Scene.hc_profiles = bpy.props.CollectionProperty(type=HC_ProfileItem)
     if _on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
@@ -981,10 +943,6 @@ def register():
 
 
 def unregister():
-    try:
-        bpy.msgbus.unsubscribe_by_owner(_msgbus_owner)
-    except Exception:
-        pass
     if _on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_update)
     del bpy.types.Scene.hc_profiles

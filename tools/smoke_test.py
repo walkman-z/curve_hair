@@ -101,7 +101,9 @@ scene["hc_group_active"] = "ALL"  # 即使显示全部也应可用
 for o in bpy.data.objects:
     if o.get("hc_profile"):
         o["hc_selected"] = False
+        o.select_set(False)
 prof["hc_selected"] = True
+prof.select_set(True)
 bpy.ops.curve_hair.profile_assign_group(name="测试组")
 if prof.name not in coll.objects:
     fail("指定分组失败（轮廓未进子集合）")
@@ -133,7 +135,9 @@ prof2 = active_prof(scene)
 for o in bpy.data.objects:
     if o.get("hc_profile"):
         o["hc_selected"] = False
+        o.select_set(False)
 prof2["hc_selected"] = True
+prof2.select_set(True)
 bpy.ops.curve_hair.profile_assign_group(name="临时组")
 scene["hc_group_active"] = "临时组"
 name_dup = prof2.name
