@@ -85,8 +85,22 @@ class CH_MT_group_menu(bpy.types.Menu):
         layout.separator()
         for name in _root_children_names():
             item(name, name)
-        layout.separator()
-        layout.operator("curve_hair.group_new", text="＋ 新增分组", icon='ADD')
+
+
+class CH_MT_assign_group(bpy.types.Menu):
+    bl_idname = "CH_MT_assign_group"
+    bl_label = "指定分组"
+
+    def draw(self, context):
+        layout = self.layout
+        names = _root_children_names()
+        if not names:
+            layout.label(text="（暂无分组，先点 ＋ 新增）", icon='INFO')
+            return
+        for name in names:
+            op = layout.operator("curve_hair.profile_assign_group", text=name,
+                                 icon='FILE_FOLDER')
+            op.name = name
 
 
 class CH_MT_profile_specials(bpy.types.Menu):
@@ -123,15 +137,17 @@ class CH_PT_profile_panel(bpy.types.Panel):
             if not bpy.app.timers.is_registered(_delayed_sync):
                 bpy.app.timers.register(_delayed_sync, first_interval=0.0)
 
-        # 分组切换与操作（下拉菜单含 ＋新增分组）
+        # 分组切换与操作
         col = layout.column()
         g = _active_group(context)
         glabel = {"ALL": "全部", "NONE": "未分组"}.get(g, g)
-        col.menu("CH_MT_group_menu", text=f"分组: {glabel}", icon='DOWNARROW_HLT')
         row = col.row(align=True)
-        row.operator("curve_hair.profile_assign_group", text="指定分组")
-        row.operator("curve_hair.profile_remove_group", text="移除")
-        row.operator("curve_hair.group_select_objects", text="选中物体")
+        row.menu("CH_MT_group_menu", text=f"分组: {glabel}", icon='DOWNARROW_HLT')
+        row.operator("curve_hair.group_new", text="", icon='ADD')
+        row = col.row(align=True)
+        row.menu("CH_MT_assign_group", text="指定分组")
+        row.operator("curve_hair.profile_remove_group", text="从分组移除")
+        row.operator("curve_hair.group_delete", text="删除分组")
 
         # 形态键风格：列表 + 右侧 ＋/－/下拉
         row = layout.row()
@@ -170,6 +186,7 @@ class CH_PT_profile_panel(bpy.types.Panel):
 classes = (
     CH_UL_profiles,
     CH_MT_group_menu,
+    CH_MT_assign_group,
     CH_MT_profile_specials,
     CH_PT_profile_panel,
 )

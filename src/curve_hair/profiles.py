@@ -90,23 +90,6 @@ def _move_profile_to(obj, target):
         target.objects.link(obj)
 
 
-def _cleanup_empty_group(name):
-    """分组变空后自动删除对应子集合（保持分组列表整洁）。"""
-    if not name or name in ("ALL", "NONE"):
-        return
-    root = bpy.data.collections.get(PROFILE_COLLECTION_NAME)
-    coll = bpy.data.collections.get(name)
-    if root is not None and coll is not None and coll.name in _root_children_names():
-        if not coll.objects and not coll.children:
-            bpy.data.collections.remove(coll)
-            if _active_group_safe(name):
-                pass
-
-
-def _active_group_safe(name):
-    return True
-
-
 def _sync_profile_mirror(scene):
     """把轮廓对象名同步进 scene.hc_profiles 镜像（仅限操作符/handler 上下文调用，
     禁止在 draw 中调用——draw 内写 ID 数据会抛异常）。"""
@@ -624,9 +607,7 @@ class CH_OT_profile_delete(bpy.types.Operator):
     def execute(self, context):
         obj = _active_profile(context)
         name = obj.name
-        old_group = _profile_group_name(obj)
         bpy.data.objects.remove(obj, do_unlink=True)
-        _cleanup_empty_group(old_group)
         bpy.ops.ed.undo_push(message=f"删除轮廓曲线 {name}")
         return {'FINISHED'}
 
@@ -719,39 +700,84 @@ class CH_OT_group_set(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class CH_OT_group_delete(bpy.types.Operator):
+    bl_idname = "curve_hair.group_delete"
+    bl_label = "删除分组"
+    bl_description = ("删除当前分组：默认把组内物体移回根集合；"
+                      "勾选复选框则连同组内物体一起删除（默认关闭，记忆上次选择）")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    delete_contents: bpy.props.BoolProperty(
+        name="删除分组内所有物体", default=False)
+
+    def invoke(self, context, event):
+        g = _active_group(context)
+        if g in ('ALL', 'NONE'):
+            self.report({'WARNING'}, "请先在下拉中选择要删除的分组")
+            return {'CANCELLED'}
+        # 记忆用户上次选择
+        self.delete_contents = bool(context.scene.get("hc_group_del_contents", False))
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        layout = self.layout
+        g = _active_group(context)
+        box = layout.box()
+        box.label(text=f"删除分组「{g}」", icon='TRASH')
+        layout.prop(self, "delete_contents")
+
+    def execute(self, context):
+        g = _active_group(context)
+        root = get_profile_collection(context)
+        coll = bpy.data.collections.get(g)
+        if coll is None or g not in _root_children_names():
+            self.report({'WARNING'}, f"分组「{g}」不存在")
+            return {'CANCELLED'}
+        if self.delete_contents:
+            for obj in list(coll.objects):
+                if is_profile(obj):
+                    bpy.data.objects.remove(obj, do_unlink=True)
+        else:
+            for obj in list(coll.objects):
+                _move_profile_to(obj, root)
+        # 子集合上提，避免连带丢失
+        for child in list(coll.children):
+            root.children.link(child)
+            coll.children.unlink(child)
+        bpy.data.collections.remove(coll)
+        context.scene["hc_group_del_contents"] = self.delete_contents  # 记忆
+        context.scene["hc_group_active"] = "ALL"
+        bpy.ops.ed.undo_push(message=f"删除分组 {g}")
+        return {'FINISHED'}
+
+
 class CH_OT_profile_assign_group(bpy.types.Operator):
     bl_idname = "curve_hair.profile_assign_group"
     bl_label = "指定分组"
-    bl_description = ("把当前轮廓移动到当前分组（下拉选择的分组；选「未分组」则移回根集合）。"
-                      "请先用下拉选择目标分组")
+    bl_description = "从弹出的分组列表中选择目标分组，把当前轮廓移动过去"
     bl_options = {'REGISTER', 'UNDO'}
+
+    name: bpy.props.StringProperty()
 
     @classmethod
     def poll(cls, context):
-        return _active_profile(context) is not None and _active_group(context) != 'ALL'
+        return _active_profile(context) is not None
 
     def execute(self, context):
         prof = _active_profile(context)
-        g = _active_group(context)
-        root = get_profile_collection(context)
-        if g == 'NONE':
-            target = root
-        else:
-            target = bpy.data.collections.get(g)
-            if target is None or g not in _root_children_names():
-                self.report({'WARNING'}, f"分组「{g}」不存在")
-                return {'CANCELLED'}
-        old_group = _profile_group_name(prof)
+        target = bpy.data.collections.get(self.name)
+        if target is None or self.name not in _root_children_names():
+            self.report({'WARNING'}, f"分组「{self.name}」不存在")
+            return {'CANCELLED'}
         _move_profile_to(prof, target)
-        _cleanup_empty_group(old_group)
-        bpy.ops.ed.undo_push(message=f"指定分组 {g}")
+        bpy.ops.ed.undo_push(message=f"指定分组 {self.name}")
         return {'FINISHED'}
 
 
 class CH_OT_profile_remove_group(bpy.types.Operator):
     bl_idname = "curve_hair.profile_remove_group"
-    bl_label = "从分组中移除"
-    bl_description = "把当前轮廓移回根集合（脱离其分组；分组变空自动删除）"
+    bl_label = "从分组移除"
+    bl_description = "把当前轮廓移回根集合（脱离其分组，不删除任何对象）"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -761,39 +787,8 @@ class CH_OT_profile_remove_group(bpy.types.Operator):
 
     def execute(self, context):
         prof = _active_profile(context)
-        old_group = _profile_group_name(prof)
         _move_profile_to(prof, get_profile_collection(context))
-        _cleanup_empty_group(old_group)
         bpy.ops.ed.undo_push(message="从分组移除")
-        return {'FINISHED'}
-
-
-class CH_OT_group_select_objects(bpy.types.Operator):
-    bl_idname = "curve_hair.group_select_objects"
-    bl_label = "选中分组物体"
-    bl_description = "在场景中选中当前分组的全部轮廓曲线"
-
-    def execute(self, context):
-        g = _active_group(context)
-        vl = context.view_layer
-        for o in vl.objects:
-            o.select_set(False)
-        count = 0
-        first = None
-        for name in _profile_names():
-            obj = bpy.data.objects.get(name)
-            if obj is None:
-                continue
-            og = _profile_group_name(obj)
-            match = (g == 'ALL') or (g == 'NONE' and not og) or (og == g)
-            if match:
-                obj.select_set(True)
-                count += 1
-                if first is None:
-                    first = obj
-        if first is not None:
-            vl.objects.active = first
-        self.report({'INFO'}, f"已选中 {count} 条轮廓")
         return {'FINISHED'}
 
 
@@ -833,10 +828,10 @@ class CH_OT_demo_setup(bpy.types.Operator):
 
 classes = (
     CH_OT_group_new,
+    CH_OT_group_delete,
     CH_OT_group_set,
     CH_OT_profile_assign_group,
     CH_OT_profile_remove_group,
-    CH_OT_group_select_objects,
     CH_OT_profile_select,
     CH_OT_profile_select_all,
     CH_OT_profile_select_none,
