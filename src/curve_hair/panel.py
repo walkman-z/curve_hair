@@ -20,6 +20,8 @@ from .profiles import (
     usage_count,
     _find_editor_area,
 )
+from .hair import hair_method, is_hair
+from .items import item_names as _item_names
 
 _TABS = ("profile", "hair", "haircurve")
 
@@ -182,6 +184,22 @@ class CH_MT_specials_haircurve(bpy.types.Menu):
         layout.operator("curve_hair.haircurve_apply_bevel", icon='MOD_CURVE')
 
 
+class CH_MT_hair_profiles(bpy.types.Menu):
+    bl_idname = "CH_MT_hair_profiles"
+    bl_label = "选择轮廓"
+
+    def draw(self, context):
+        layout = self.layout
+        names = _item_names("profile")
+        if not names:
+            layout.label(text="（暂无轮廓）", icon='INFO')
+            return
+        for name in names:
+            op = layout.operator("curve_hair.hair_set_profile", text=name,
+                                 icon='CURVE_BEZCURVE')
+            op.name = name
+
+
 class CH_PT_main(bpy.types.Panel):
     bl_idname = "CH_PT_main"
     bl_label = "曲线头发"
@@ -205,7 +223,7 @@ class CH_PT_main(bpy.types.Panel):
 
     # ---- 通用区（分组 + 列表） ----
 
-    def _draw_common(self, context, layout, ptype):
+    def _draw_common(self, context, layout, ptype, with_add=True):
         scene = context.scene
 
         g = active_group(context, ptype)
@@ -227,8 +245,9 @@ class CH_PT_main(bpy.types.Panel):
                           scene, mirror_prop(ptype),
                           scene, index_prop(ptype), rows=5)
         col = row.column(align=True)
-        op = col.operator("curve_hair.item_new", text="", icon='ADD')
-        op.ptype = ptype
+        if with_add:
+            op = col.operator("curve_hair.item_new", text="", icon='ADD')
+            op.ptype = ptype
         op = col.operator("curve_hair.item_delete", text="", icon='REMOVE')
         op.ptype = ptype
         col.menu("CH_MT_specials_%s" % ptype.capitalize(), text="",
@@ -264,7 +283,42 @@ class CH_PT_main(bpy.types.Panel):
         sub.operator("curve_hair.profile_close_window", text="", icon='X')
 
     def _draw_hair(self, context, layout):
-        self._draw_common(context, layout, "hair")
+        # 三种创建方式
+        row = layout.row(align=True)
+        op = row.operator("curve_hair.hair_new", text="网格", icon='MESH_DATA')
+        op.method = "mesh"
+        op = row.operator("curve_hair.hair_new", text="管型", icon='CURVE')
+        op.method = "tube"
+        op = row.operator("curve_hair.hair_new", text="几何节点", icon='NODETREE')
+        op.method = "gn"
+
+        self._draw_common(context, layout, "hair", with_add=False)
+
+        obj = active_item(context, "hair")
+        if obj is None or not is_hair(obj):
+            return
+        method = hair_method(obj)
+        if method == "tube":
+            # 轮廓下拉（可随时更换）
+            row = layout.row(align=True)
+            prof = obj.data.bevel_object
+            row.menu("CH_MT_hair_profiles",
+                     text=f"轮廓: {prof.name if prof else '无'}",
+                     icon='MOD_CURVE')
+        if method in ("tube", "gn"):
+            row = layout.row(align=True)
+            row.operator("curve_hair.hair_convert_mesh", icon='MESH_DATA')
+        if method == "tube":
+            col = layout.column()
+            col.separator()
+            win_open = context.window_manager.get("hc_hair_area_ptr") not in (None, "")
+            row = col.row(align=True)
+            row.operator("curve_hair.hair_focus_panel",
+                         text="聚焦发型面板" if win_open else "打开发型聚焦",
+                         icon='VIEW_ORTHO')
+            sub = row.row(align=True)
+            sub.enabled = win_open
+            sub.operator("curve_hair.hair_focus_close", text="", icon='X')
 
     def _draw_haircurve(self, context, layout):
         self._draw_common(context, layout, "haircurve")
@@ -277,6 +331,7 @@ class CH_PT_main(bpy.types.Panel):
 
 classes = (
     CH_OT_tab_set,
+    CH_MT_hair_profiles,
     CH_PT_main,
     CH_MT_specials_profile,
     CH_MT_specials_hair,

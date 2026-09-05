@@ -122,6 +122,42 @@ if others:
     fail("单选未清除其他选择")
 print("[OK] 整行选择")
 
+# 7.5 发型三种创建方式与转换
+import importlib as _il
+hair_mod = _il.import_module(MOD + ".hair")
+bpy.ops.curve_hair.item_select(ptype="profile", name=prof.name)  # 当前轮廓
+
+bpy.ops.curve_hair.hair_new(method="tube")
+tube = bpy.data.objects.get(scene.hc_hair_items[scene.hc_hair_index].name)
+if tube is None or hair_mod.hair_method(tube) != "tube":
+    fail("管型发型创建失败")
+if tube.data.bevel_object != prof:
+    fail("管型发型未使用当前轮廓")
+tube.select_set(True)
+bpy.ops.curve_hair.item_select(ptype="hair", name=tube.name)
+bpy.ops.curve_hair.hair_new(method="gn")
+gn = bpy.data.objects.get(scene.hc_hair_items[scene.hc_hair_index].name)
+if gn is None or hair_mod.hair_method(gn) != "gn":
+    fail("几何节点发型创建失败")
+if not any(m.type == 'NODES' and m.node_group for m in gn.modifiers):
+    fail("几何节点修改器缺失")
+# 新建第二个轮廓并换轮廓
+bpy.ops.curve_hair.item_new(ptype="profile")
+prof2 = bpy.data.objects.get(scene.hc_profile_items[scene.hc_profile_index].name)
+for o in bpy.data.objects:
+    if hair_mod.is_hair(o):
+        o.select_set(False)
+tube.select_set(True)
+bpy.ops.curve_hair.hair_set_profile(name=prof2.name)
+if tube.data.bevel_object != prof2:
+    fail("更换轮廓失败")
+# 转为网格（tube → mesh）
+scene.hc_hair_index = [it.name for it in scene.hc_hair_items].index(tube.name)
+bpy.ops.curve_hair.hair_convert_mesh()
+if hair_mod.hair_method(tube) != "mesh" or tube.type != 'MESH':
+    fail("转为网格失败")
+print("[OK] 发型：管型/几何节点创建、换轮廓、转为网格")
+
 # 8. 面板切换属性
 bpy.ops.curve_hair.tab_set(tab="hair")
 if scene.get("hc_tab") != "hair":

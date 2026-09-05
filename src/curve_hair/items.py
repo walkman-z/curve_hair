@@ -533,13 +533,15 @@ def on_depsgraph_update(scene, depsgraph):
                 if is_item(act, ptype):
                     _set_active_index(ctx.scene, ptype, act.name)
                     break
-        # 轮廓编辑面板打开时同步局部视图成员
+        # 轮廓/发型聚焦面板打开时同步局部视图成员
         from . import profiles
         win, area = profiles._find_editor_area(ctx)
         if area is not None:
             space = area.spaces.active
             if space is not None and space.type == 'VIEW_3D':
                 profiles._sync_local_view_membership(space, profiles._panel_keep_names(ctx))
+        from . import hair
+        hair.sync_hair_panel(ctx)
     except Exception:
         pass
 
