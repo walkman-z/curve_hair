@@ -129,16 +129,15 @@ class HC_ProfileItem(bpy.types.PropertyGroup):
 
 
 def _is_picked(obj):
-    """轮廓是否处于面板选中态：可见物体以场景选择为准（随视口重绘即时更新、
-    双向同步）；隐藏物体用存储标记（Blender 无法保持隐藏物体的选择状态）。"""
-    if obj.get(SELECTED_TAG, False):
-        return True
+    """轮廓是否处于面板选中态：可见物体**只看场景选择**（3D/大纲的选择与
+    弃选即时双向同步）；隐藏物体用存储标记（Blender 无法保持隐藏物体的
+    选择状态）。标记仅作为隐藏期的后备，不参与可见物体的判定。"""
     try:
-        if not (obj.hide_get() or obj.hide_viewport):
-            return obj.select_get()
+        if obj.hide_get() or obj.hide_viewport:
+            return obj.get(SELECTED_TAG, False)
+        return obj.select_get()
     except RuntimeError:
-        pass
-    return False
+        return obj.get(SELECTED_TAG, False)
 
 
 def _selected_profiles():
