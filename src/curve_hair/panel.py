@@ -402,7 +402,7 @@ class CH_PT_main(bpy.types.Panel):
         act = context.active_object
         if act is not None and act.type == 'CURVE' and MK.c2t_modifier(act) is not None:
             box = layout.box()
-            box.label(text="按轮廓标记转为网格", icon='MESH_DATA')
+            box.label(text="按轮廓标记生成网格对象", icon='MESH_DATA')
             mod = MK.c2t_modifier(act)
             prof = MK.profile_object_of(mod)
             if prof is not None:
@@ -412,6 +412,7 @@ class CH_PT_main(bpy.types.Panel):
                 box.label(text="该修改器没有轮廓对象", icon='INFO')
             box.operator("curve_hair.c2t_bake_marked",
                          text="转为网格（加锐边/缝合边）", icon='MOD_MESHDEFORM')
+            box.label(text="也可在 物体 > 转换为 子菜单里调用；原曲线会保留", icon='INFO')
 
 
 classes = (

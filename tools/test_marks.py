@@ -93,34 +93,32 @@ def main():
 
     me = ob.data
     nv = len(me.vertices)
-    if 'use_seam' in me.attributes and 'sharp_edge' in me.attributes:
-        seam_attr = me.attributes['use_seam']
-        sharp_attr = me.attributes['sharp_edge']
-        n_seam = sum(1 for d in seam_attr.data if d.value)
-        n_sharp = sum(1 for d in sharp_attr.data if d.value)
+    # 5.2：sharp_edge 是通用边属性，use_seam 不是，统一按 RNA 读
+    if me.edges:
+        n_seam = sum(1 for e in me.edges if e.use_seam)
+        n_sharp = sum(1 for e in me.edges if e.use_edge_sharp)
         print(f'   网格 {nv} 顶点; 缝合边 {n_seam}, 锐边 {n_sharp}')
         check('缝合边已标(>0)', n_seam > 0)
         check('锐边已标(>0)', n_sharp > 0)
         # 验证标的是纵边（两顶点环号差 1）
         # 几何判定：边方向应沿曲线（用转换前采样的折线近似）
-        import math as _m
-        ok_vertical = True
         bad = 0
         for e in me.edges:
-            if seam_attr.data[e.index].value or sharp_attr.data[e.index].value:
-                a, b = e.vertices
-                va, vb = me.vertices[a].co, me.vertices[b].co
-                d = vb - va
-                if d.length < 1e-9:
-                    continue
-                # 直曲线（沿 Z）时，纵向边应几乎平行 Z
-                if abs(d.normalized().z) < 0.6:
-                    bad += 1
+            if not (e.use_seam or e.use_edge_sharp):
+                continue
+            a, b = e.vertices
+            va, vb = me.vertices[a].co, me.vertices[b].co
+            d = vb - va
+            if d.length < 1e-9:
+                continue
+            # 直曲线（沿 Z）时，纵向边应几乎平行 Z
+            if abs(d.normalized().z) < 0.6:
+                bad += 1
         check('标记的都落在纵向边', bad == 0)
         if bad:
             print(f'   {bad} 条标记边不是纵向边')
     else:
-        check('边属性已创建', False)
+        check('网格有边', False)
 
     curve_hair.unregister()
     print(f'\n== 轮廓标记测试: {ok[0]} 通过, {fail[0]} 失败 ==')

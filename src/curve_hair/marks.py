@@ -123,17 +123,13 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d):
         return 0, 0, 0, 0
     rings = len(me.vertices) // n
 
-    # sharp_edge 是内置属性（网格自带默认值），必须整体清零
-    if 'sharp_edge' not in me.attributes:
-        me.attributes.new('sharp_edge', 'BOOLEAN', 'EDGE')
-    if 'use_seam' not in me.attributes:
-        me.attributes.new('use_seam', 'BOOLEAN', 'EDGE')
-    a_sharp = me.attributes['sharp_edge']
-    a_seam = me.attributes['use_seam']
-    for d in a_sharp.data:
-        d.value = False
-    for d in a_seam.data:
-        d.value = False
+    # 清空已有锐边/缝合边（网格自带默认值）。
+    # 注意：5.2 里 sharp_edge 是通用 BOOLEAN 边属性，而 use_seam 不是
+    # （实测 attributes['use_seam'] 与 edge.use_seam 各存一份、互不同步），
+    # 所以统一走 RNA 最稳。
+    for e in me.edges:
+        e.use_edge_sharp = False
+        e.use_seam = False
 
     # 校验布局：差值 == n 的边应恰好 (环数-1)*n 条
     vertical = 0
@@ -152,11 +148,11 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d):
         col = min(a, b) % n
         prof_idx = n - 1 - col
         if prof_idx in sharp_idx:
-            a_sharp.data[e.index].value = True
+            e.use_edge_sharp = True
             n_sharp += 1
             hit_cols.add(col)
         elif prof_idx in seam_idx:
-            a_seam.data[e.index].value = True
+            e.use_seam = True
             n_seam += 1
             hit_cols.add(col)
     return n_sharp, n_seam, len(hit_cols), n
@@ -287,11 +283,11 @@ class CH_OT_marks_clear(bpy.types.Operator):
 
 
 class CH_OT_c2t_bake_marked(bpy.types.Operator):
-    """把曲线（带 Curve to Tube）转为网格，并按轮廓点标记自动生成锐边/缝合边"""
+    """按当前修改器生成新的网格对象，并按轮廓点标记加锐边/缝合边（保留原曲线）"""
     bl_idname = "curve_hair.c2t_bake_marked"
     bl_label = "转为网格（按标记加边）"
-    bl_description = ("应用 Curve to Tube 转成网格，并把轮廓上标记的点的纵向边设为"
-                      "锐边 / 缝合边。轮廓未标记时等同普通转换")
+    bl_description = ("按曲线当前的修改器（Curve to Tube 等）烘焙出一个【新的网格对象】，"
+                      "原曲线保留；并把轮廓上标记的点的纵向边设为锐边 / 缝合边")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -300,44 +296,69 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         return (ob is not None and ob.type == 'CURVE' and c2t_modifier(ob) is not None)
 
     def execute(self, context):
-        ob = context.active_object
-        mod = c2t_modifier(ob)
+        src = context.active_object
+        mod = c2t_modifier(src)
         if mod is None:
             self.report({'WARNING'}, "当前曲线没有 Curve to Tube 修改器")
             return {'CANCELLED'}
         prof = profile_object_of(mod)
         seam, sharp = get_marks(prof)
         prof2d = profile_points2d(prof)
-        name = ob.name
+
+        # 取求值结果（= 所有修改器已应用），做成独立网格数据；原对象不动
+        dg = context.evaluated_depsgraph_get()
         try:
-            with context.temp_override(object=ob, active_object=ob,
-                                       selected_objects=[ob],
-                                       selected_editable_objects=[ob]):
-                bpy.ops.object.convert(target='MESH')
-        except RuntimeError as e:
-            self.report({'WARNING'}, f"转换失败: {e}")
+            me = bpy.data.meshes.new_from_object(
+                src.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+        except (RuntimeError, TypeError) as e:
+            self.report({'WARNING'}, f"生成网格失败: {e}")
             return {'CANCELLED'}
-        ob = context.view_layer.objects.active or bpy.data.objects.get(name) or ob
-        if ob.type != 'MESH':
-            cand = bpy.data.objects.get(name)
-            if cand is not None and cand.type == 'MESH':
-                ob = cand
-            else:
-                self.report({'WARNING'}, "转换后没找到网格对象")
-                return {'CANCELLED'}
-        me = ob.data
-        if not hasattr(me, 'vertices'):
-            self.report({'WARNING'}, "转换结果不是网格数据")
+        if me is None or not me.vertices:
+            self.report({'WARNING'}, "求值结果没有网格（检查 Curve to Tube 是否启用）")
             return {'CANCELLED'}
+
+        name = f"{src.name}_网格"
+        me.name = name
+        new_obj = bpy.data.objects.new(name, me)
+        new_obj.matrix_world = src.matrix_world.copy()
+        cols = list(src.users_collection) or [context.scene.collection]
+        for c in cols:
+            c.objects.link(new_obj)
+
+        ns = nse = hit = total = 0
+        if seam or sharp:
+            ns, nse, hit, total = mark_longitudinal(me, None, seam, sharp, prof2d)
+            me.update()
+
+        # 选中新对象，方便立刻接编辑
+        for ob in context.view_layer.objects:
+            ob.select_set(False)
+        new_obj.select_set(True)
+        context.view_layer.objects.active = new_obj
+
         if not (seam or sharp):
-            self.report({'INFO'}, f"已转为网格（{len(me.vertices)} 顶点；轮廓无标记，未加边）")
-            return {'FINISHED'}
-        ns, nse, hit, total = mark_longitudinal(me, None, seam, sharp, prof2d)
-        me.update()
-        self.report({'INFO'},
-                    f"已转为网格：锐边 {ns} 条、缝合边 {nse} 条"
-                    f"（{len(me.vertices)} 顶点；命中 {hit}/{total} 列）")
+            self.report({'INFO'}, f"已生成网格「{new_obj.name}」"
+                                  f"（{len(me.vertices)} 顶点；轮廓无标记，未加边）")
+        elif hit == 0:
+            self.report({'WARNING'}, f"已生成网格「{new_obj.name}」，但顶点排布不规整，"
+                                     f"没能加边（{len(me.vertices)} 顶点）")
+        else:
+            self.report({'INFO'}, f"已生成网格「{new_obj.name}」："
+                                  f"锐边 {ns} 条、缝合边 {nse} 条"
+                                  f"（命中 {hit}/{total} 列，{len(me.vertices)} 顶点）")
         return {'FINISHED'}
+
+
+# ---------------------------------------------------------------- 原生「转换为」菜单追加项
+
+def menu_convert(self, context):
+    """在原生 物体 > 转换为 子菜单末尾追加一项（不替换任何原生项）。"""
+    ob = context.active_object
+    if ob is None or ob.type != 'CURVE' or c2t_modifier(ob) is None:
+        return
+    self.layout.separator()
+    self.layout.operator(CH_OT_c2t_bake_marked.bl_idname,
+                         text="转为网格（按标记加边）", icon='MOD_MESHDEFORM')
 
 
 classes = (CH_OT_marks_toggle, CH_OT_marks_clear, CH_OT_c2t_bake_marked)
@@ -346,8 +367,17 @@ classes = (CH_OT_marks_toggle, CH_OT_marks_clear, CH_OT_c2t_bake_marked)
 def register():
     for c in classes:
         bpy.utils.register_class(c)
+    menu = getattr(bpy.types, 'VIEW3D_MT_object_convert', None)
+    if menu is not None:
+        menu.append(menu_convert)
 
 
 def unregister():
+    menu = getattr(bpy.types, 'VIEW3D_MT_object_convert', None)
+    if menu is not None:
+        try:
+            menu.remove(menu_convert)
+        except Exception:
+            pass
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
