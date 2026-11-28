@@ -23,6 +23,13 @@ from gpu_extras.batch import batch_for_shader
 # profiles 的辅助函数延迟导入（避免注册期的循环导入：profiles 的面板设置调起本模块）
 
 
+def _view3d_region_of(area):
+    for r in area.regions:
+        if r.type == 'WINDOW':
+            return r
+    return None
+
+
 def _profiles_helpers():
     from .profiles import _active_profile, _find_editor_area, _view3d_region
     return _active_profile, _find_editor_area, _view3d_region
@@ -300,6 +307,8 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         if prof is None or area is None or region is None:
             self.report({'WARNING'}, "未找到轮廓编辑面板或轮廓对象")
             return {'CANCELLED'}
+        self._area_ptr = str(area.as_pointer())
+        self._win_ptr = str(win.as_pointer())
         self.prof = prof
         self.ui = _ui_scale()
         self.clicks = _DoubleClick(self.ui)
@@ -317,11 +326,22 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             _draw_frames, (), 'WINDOW', 'POST_PIXEL')
         context.window_manager.modal_handler_add(self)
         _status(context, HEADER, KEYS)
+        self.report({'INFO'}, "帧编辑器已接管（Enter/Esc 退出）")
         context.area.tag_redraw()
         return {'RUNNING_MODAL'}
 
+    def _panel_region(self, context):
+        """锁定面板的当前 region（面板重排后 region 对象会换，按指针重找）。"""
+        area = next((a for w in context.window_manager.windows if str(w.as_pointer()) == self._win_ptr
+                     for a in w.screen.areas if str(a.as_pointer()) == self._area_ptr), None)
+        return (area, _view3d_region_of(area)) if area is not None else (None, None)
+
     def modal(self, context, event):
         try:
+            area, region = self._panel_region(context)
+            if area is not None and region is not None:
+                with context.temp_override(area=area, region=region):
+                    return self._modal(context, event)
             return self._modal(context, event)
         except Exception:
             self._end(context)
@@ -429,7 +449,11 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             dbl = self.clicks.press(event)
             h = self._hit(context, event)
             if h is None:
-                return self._finish(context)     # 框外点击退出（同 HairMesh）
+                # 框外点击：取消选择，不退出（误点代价太大；Enter/Esc 退出）
+                if self.sel:
+                    self.sel = []
+                    context.area.tag_redraw()
+                return {'RUNNING_MODAL'}
             k, fx, fy = h
             self.active_k = k
             pts = spline_pts(self._splines()[k], self._boxes(context)[k])
@@ -481,7 +505,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         if t == 'RIGHTMOUSE' and v == 'PRESS' and self.drag is None:
             h = self._hit(context, event)
             if h is None:
-                return self._finish(context)
+                return {'RUNNING_MODAL'}       # 框外右键：忽略（Enter/Esc 退出）
             k, fx, fy = h
             self.active_k = k
             sps = self._splines()

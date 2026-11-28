@@ -146,12 +146,6 @@ def _setup_profile_area_content(context, win, area, prof):
         context.view_layer.objects.active = prof
         if getattr(space, "local_view", None) is None:
             bpy.ops.view3d.localview()
-        # v0.24：面板不再进入 Blender 原生 Edit Mode——帧编辑器（profile_frame）接管交互；
-        # 保持 OBJECT 模式，进面板后自动调起帧编辑
-        try:
-            bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT')
-        except RuntimeError:
-            pass
 
         if space.type == 'VIEW_3D':
             space.shading.type = 'SOLID'
@@ -165,6 +159,26 @@ def _setup_profile_area_content(context, win, area, prof):
             space.camera = cam
             space.region_3d.view_perspective = 'CAMERA'
             _aim_camera_at(cam, keep_objs or [prof])
+            # v0.24：帧编辑器接管面板交互。timer 延后一帧调起——分割当帧 region 尚未
+            # 布局（width=0），等 Blender 完成首个绘制后事件坐标/帧布局才正确
+            area_ptr = str(area.as_pointer())
+            win_ptr = str(win.as_pointer())
+
+            def _start_frame_edit():
+                bpy.app.timers.unregister(_start_frame_edit)
+                if wm.get(AREA_PTR_KEY) != area_ptr:
+                    return None                     # 面板已关/刷新：放弃
+                try:
+                    with context.temp_override(window=win, area=area,
+                                               region=_view3d_region(area),
+                                               scene=context.scene,
+                                               view_layer=context.view_layer):
+                        bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT')
+                except RuntimeError:
+                    pass
+                return None
+            if not bpy.app.timers.is_registered(_start_frame_edit):
+                bpy.app.timers.register(_start_frame_edit, first_interval=0.0)
 
 
 class CH_OT_profile_edit_window(bpy.types.Operator):
