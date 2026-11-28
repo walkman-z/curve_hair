@@ -52,10 +52,13 @@ def has_marks(obj):
 
 
 def toggle_mark(obj, indices, kind):
-    """在给定点索引上切换某类标记（'seam' / 'sharp'）。返回切换后的状态(True=已标记)。"""
+    """在给定点索引上切换某类标记（'seam' / 'sharp'）。返回切换后的状态(True=已标记)。
+
+    两类标记互相独立：同一个点可以既是锐边又是缝合边（Blender 的边本身就支持
+    同时带这两种标记），所以切换一类不会影响另一类。
+    """
     seam, sharp = get_marks(obj)
     target = seam if kind == 'seam' else sharp
-    other = sharp if kind == 'seam' else seam
     idx = [i for i in indices if i >= 0]
     if not idx:
         return False
@@ -66,7 +69,6 @@ def toggle_mark(obj, indices, kind):
     else:
         for i in idx:
             target.add(i)
-            other.discard(i)          # 一个点只归一类
         state = True
     set_marks(obj, seam, sharp)
     return state
@@ -150,11 +152,12 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d):
     for e, m in verts:
         col = (m - base) % n
         prof_idx = n - 1 - col
+        # 两类标记独立判断，同一个点可以同时是锐边和缝合边
         if prof_idx in sharp_idx:
             e.use_edge_sharp = True
             n_sharp += 1
             hit_cols.add(col)
-        elif prof_idx in seam_idx:
+        if prof_idx in seam_idx:
             e.use_seam = True
             n_seam += 1
             hit_cols.add(col)

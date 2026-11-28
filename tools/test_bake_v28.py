@@ -131,6 +131,22 @@ def main():
     # 原曲线仍然隐藏
     check('二次转换后原曲线仍隐藏', src.hide_get() is True and src.hide_render is True)
 
+    # ================= 同一点同时标两类 =================
+    MK.set_marks(prof, {0}, {0})          # 点 0 同时是缝合边和锐边
+    bpy.context.view_layer.objects.active = src
+    src.select_set(True)
+    bpy.ops.curve_hair.c2t_bake_marked()
+    me2 = bpy.context.view_layer.objects.active.data
+    both_edge = [e for e in me2.edges if e.use_seam and e.use_edge_sharp]
+    n_sharp2 = sum(1 for e in me2.edges if e.use_edge_sharp)
+    n_seam2 = sum(1 for e in me2.edges if e.use_seam)
+    rings2 = len(me2.vertices) // n
+    P(f'同点双标记: 锐边 {n_sharp2} 缝合边 {n_seam2} 同时两种 {len(both_edge)} 环数 {rings2}')
+    check('同一点双标记：锐边整列', n_sharp2 == rings2 - 1, f'{n_sharp2} vs {rings2-1}')
+    check('同一点双标记：缝合边整列', n_seam2 == rings2 - 1, f'{n_seam2} vs {rings2-1}')
+    check('同一点双标记：同一条边两者兼有', len(both_edge) == rings2 - 1,
+          f'{len(both_edge)} vs {rings2-1}')
+
     curve_hair.unregister()
 
 

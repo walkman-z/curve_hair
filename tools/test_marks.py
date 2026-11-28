@@ -45,7 +45,7 @@ def main():
 
     MK.toggle_mark(prof, [5], 'seam')
     s, h = MK.get_marks(prof)
-    check('换类会移除另一类', 5 in s and 5 not in h)
+    check('换类不移除另一类（可共存）', 5 in s and 5 in h)
 
     MK.set_marks(prof, {1, 3, 5}, {2})
     MK.remap_after_insert(prof, 2)          # 在索引 2 处插入新点（旧 3,4,... 后移）
