@@ -20,10 +20,11 @@ import importlib
 from . import items
 from . import profiles
 from . import profile_frame
+from . import tube2
 from . import hair
 from . import panel
 
-_modules = (items, profiles, profile_frame, hair, panel)
+_modules = (items, profiles, profile_frame, tube2, hair, panel)
 
 # 支持开发期热重载
 for _m in _modules:

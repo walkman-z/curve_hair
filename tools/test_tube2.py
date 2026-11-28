@@ -1,0 +1,166 @@
+"""v0.25 两段轮廓管型：纯几何 + 对象级数值测试。
+关键断言：根部窄厚、梢部宽平（形状沿长度插值成立）。
+"""
+import math
+import os
+import sys
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(0, os.path.join(ROOT, 'src'))
+
+ok = [0]
+fail = [0]
+
+
+def check(name, cond):
+    if cond:
+        ok[0] += 1
+        print(f'PASS {name}')
+    else:
+        fail[0] += 1
+        print(f'FAIL {name}')
+
+
+def bbox_2d(verts, start, count):
+    """某一环顶点的截面尺寸（在世界 XY 上量，曲线沿 +Z 时有效）。"""
+    xs = [v[0] for v in verts[start:start + count]]
+    ys = [v[1] for v in verts[start:start + count]]
+    return max(xs) - min(xs), max(ys) - min(ys)
+
+
+def main():
+    import bpy
+    import curve_hair
+    curve_hair.register()
+    from curve_hair import tube2 as T
+
+    # ===== 纯几何层 =====
+    # 根：窄(0.02) 厚(0.08)；梢：宽(0.16) 薄(0.01)
+    def rect(w, h):
+        return [(-w / 2, -h / 2), (w / 2, -h / 2), (w / 2, h / 2), (-w / 2, h / 2)]
+
+    root = rect(0.02, 0.08)
+    tip = rect(0.16, 0.01)
+    line = [(0.0, 0.0, i * 0.1) for i in range(11)]        # 沿 +Z 的直线
+    verts, faces = T.sweep(line, root, tip, 8, scale=1.0)
+    check('扫掠顶点数 = 11*8', len(verts) == 88)
+    check('面数 = 10*8', len(faces) == 80)
+    check('不封口（面都是四边）', all(len(f) == 4 for f in faces))
+
+    rw, rh = bbox_2d(verts, 0, 8)
+    tw, th = bbox_2d(verts, 80, 8)
+    print(f'  根部截面 {rw:.3f} x {rh:.3f} | 梢部截面 {tw:.3f} x {th:.3f}')
+    check('根部 窄而厚 (宽<高)', rw < rh)
+    check('梢部 宽而平 (宽>高)', tw > th)
+    check('根部宽 ≈ 0.02', abs(rw - 0.02) < 0.005)
+    check('梢部宽 ≈ 0.16', abs(tw - 0.16) < 0.01)
+    check('根部厚 ≈ 0.08', abs(rh - 0.08) < 0.01)
+    check('梢部厚 ≈ 0.01', abs(th - 0.01) < 0.005)
+
+    # 中间环应是插值（宽在两端之间）
+    mw, mh = bbox_2d(verts, 40, 8)
+    print(f'  中间截面 {mw:.3f} x {mh:.3f}')
+    check('中间宽度在两端之间', 0.02 < mw < 0.16)
+    check('中间厚度在两端之间', 0.01 < mh < 0.08)
+
+    # ===== 重采样 =====
+    rs = T.resample_polyline(line, 5)
+    check('重采样到 5 点', len(rs) == 5)
+    check('重采样保留首尾', abs(rs[0][2]) < 1e-6 and abs(rs[-1][2] - 1.0) < 1e-6)
+    rp = T.resample_profile(root, 12)
+    check('轮廓重采样到 12 点', len(rp) == 12)
+
+    # ===== 帧（平行传输，无扭转）=====
+    fr = T.frames(line)
+    check('帧数 = 点数', len(fr) == 11)
+    same = all(abs(fr[i][1][0] - fr[0][1][0]) < 1e-6 and abs(fr[i][1][1] - fr[0][1][1]) < 1e-6 for i in range(11))
+    check('直线段法向不扭转', same)
+
+    # ===== 对象层：曲线 + 两轮廓 → 子网格 =====
+    def mk_curve(name, pts):
+        c = bpy.data.curves.new(name, 'CURVE')
+        c.dimensions = '3D'
+        sp = c.splines.new('POLY')
+        sp.points.add(len(pts) - 1)
+        for i, p in enumerate(pts):
+            sp.points[i].co = (p[0], p[1], p[2], 1.0)
+        ob = bpy.data.objects.new(name, c)
+        bpy.context.scene.collection.objects.link(ob)
+        return ob
+
+    def mk_prof(name, pts2d):
+        c = bpy.data.curves.new(name, 'CURVE')
+        c.dimensions = '2D'
+        sp = c.splines.new('POLY')
+        sp.points.add(len(pts2d) - 1)
+        for i, (x, y) in enumerate(pts2d):
+            sp.points[i].co = (x, y, 0.0, 1.0)
+        sp.use_cyclic_u = True
+        ob = bpy.data.objects.new(name, c)
+        bpy.context.scene.collection.objects.link(ob)
+        return ob
+
+    hair = mk_curve('测试头发', line)
+    proot = mk_prof('根轮廓', root)
+    ptip = mk_prof('梢轮廓', tip)
+
+    bpy.context.view_layer.objects.active = hair
+    r = bpy.ops.curve_hair.hair2_add(root=proot.name, tip=ptip.name)
+    check('hair2_add 成功', 'FINISHED' in r)
+    child = T._child_of(hair)
+    check('子网格已创建', child is not None and child.type == 'MESH')
+    check('子网格有几何', child is not None and len(child.data.vertices) > 0)
+    if child is not None:
+        nv = len(child.data.vertices)
+        rings = hair.get(T.P_RINGS)
+        rsv = hair.get(T.P_RS_COUNT)
+        check(f'顶点数 = {rsv}*{rings}', nv == rsv * rings)
+        # 关 Resample → 点数 = 曲线采样点数
+        hair[T.P_RESAMPLE] = False
+        T._cache.pop(hair.name, None)
+        T.rebuild(hair, force=True)
+        check('关 Resample 后顶点数 = 曲线点数*环数', len(child.data.vertices) == 11 * rings)
+        hair[T.P_RESAMPLE] = True
+
+    # Profile Resolution 参数生效
+    hair[T.P_RINGS] = 6
+    T._cache.pop(hair.name, None)
+    T.rebuild(hair, force=True)
+    check('Profile Resolution 生效（6 环点）', len(child.data.vertices) == hair.get(T.P_RS_COUNT) * 6)
+    hair[T.P_RINGS] = 12
+    T._cache.pop(hair.name, None)
+    T.rebuild(hair, force=True)
+
+    # Scale 参数生效
+    hair[T.P_SCALE] = 2.0
+    T._cache.pop(hair.name, None)
+    T.rebuild(hair, force=True)
+    v2, _f = T.sweep(line, root, tip, 12, scale=2.0)
+    w2, h2 = bbox_2d(v2, 0, 12)
+    check('Scale 2.0 截面放大一倍', abs(w2 - 0.04) < 0.01 and abs(h2 - 0.16) < 0.02)
+    hair[T.P_SCALE] = 1.0
+
+    # ===== 烘焙 =====
+    hair_name = hair.name
+    child_name = child.name
+    bpy.context.view_layer.objects.active = hair
+    r2 = bpy.ops.curve_hair.hair2_bake()
+    check('烘焙成功', 'FINISHED' in r2)
+    baked = bpy.context.view_layer.objects.active
+    check('烘焙结果是网格', baked is not None and baked.type == 'MESH')
+    check('源曲线已移除', hair_name not in bpy.data.objects)
+    check('子网格已移除', child_name not in bpy.data.objects)
+    check('烘焙网格有点', baked is not None and len(baked.data.vertices) > 0)
+
+    curve_hair.unregister()
+    print(f'\n== 两段轮廓管型测试: {ok[0]} 通过, {fail[0]} 失败 ==')
+    sys.exit(1 if fail[0] else 0)
+
+
+try:
+    main()
+except Exception as e:
+    import traceback
+    traceback.print_exc()
+    print(f'\n== 异常: {e!r} ==')
+    sys.exit(1)

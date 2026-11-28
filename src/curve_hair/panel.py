@@ -271,6 +271,42 @@ class CH_PT_main(bpy.types.Panel):
         col = layout.column()
         col.operator("curve_hair.demo_setup", icon='PLAY')
         col.separator()
+        # ---- 两段轮廓管型（v0.25）----
+        from . import tube2 as T2
+        box = layout.box()
+        box.label(text="两段轮廓管型（根部→梢部）", icon='MOD_THICKNESS')
+        act = context.active_object
+        if act is not None and act.type == 'CURVE' and not T2.is_tube2(act):
+            op = box.operator("curve_hair.hair2_add", text="添加到选中曲线", icon='ADD')
+            op.root = obj.name if obj is not None else ''
+            op.tip = obj.name if obj is not None else ''
+            box.label(text="斜坡截面：根部一个轮廓、梢部另一个", icon='INFO')
+        elif act is not None and T2.is_tube2(act):
+            pr = T2.params(act)
+            col2 = box.column(align=True)
+            r = col2.row()
+            r.label(text=f"根：{pr[T2.P_ROOT] or '（无）'}")
+            r.operator("curve_hair.edit_curve_profile", text="编辑", icon='CURVE_DATA').profile = pr[T2.P_ROOT]
+            r = col2.row()
+            r.label(text=f"梢：{pr[T2.P_TIP] or '（无）'}")
+            r.operator("curve_hair.edit_curve_profile", text="编辑", icon='CURVE_DATA').profile = pr[T2.P_TIP]
+            box.prop(act, f'["{T2.P_SCALE}"]', text="Scale")
+            box.prop(act, f'["{T2.P_RINGS}"]', text="Profile Resolution")
+            box.prop(act, f'["{T2.P_SMOOTH}"]', text="Shade Smooth")
+            box.prop(act, f'["{T2.P_RESAMPLE}"]', text="Resample")
+            if act.get(T2.P_RESAMPLE, True):
+                row = box.row(align=True)
+                row.prop(act, f'["{T2.P_RS_MODE}"]', text="")
+                if act.get(T2.P_RS_MODE) == 'COUNT':
+                    row.prop(act, f'["{T2.P_RS_COUNT}"]', text="Count")
+                else:
+                    row.prop(act, f'["{T2.P_RS_LENGTH}"]', text="Length")
+            box.prop(act, f'["{T2.P_RADIUS}"]', text="Consider Curve Radius")
+            box.prop(act, f'["{T2.P_TWIST}"]', text="Twist")
+            row = box.row(align=True)
+            row.operator("curve_hair.hair2_rebuild", text="重建", icon='FILE_REFRESH')
+            row.operator("curve_hair.hair2_bake", text="烘焙为网格", icon='MESH_DATA')
+
         from . import profile_frame
         from .profiles import selected_curve_profile
         running = profile_frame.STATE.get('op') is not None
