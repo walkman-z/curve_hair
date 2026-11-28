@@ -280,16 +280,16 @@ class CH_PT_main(bpy.types.Panel):
             op = box.operator("curve_hair.hair2_add", text="添加到选中曲线", icon='ADD')
             op.root = obj.name if obj is not None else ''
             op.tip = obj.name if obj is not None else ''
-            box.label(text="斜坡截面：根部一个轮廓、梢部另一个", icon='INFO')
+            box.label(text="头尾默认同一轮廓，改成不同即可渐变", icon='INFO')
         elif act is not None and T2.is_tube2(act):
             pr = T2.params(act)
             col2 = box.column(align=True)
             r = col2.row()
-            r.label(text=f"根：{pr[T2.P_ROOT] or '内置默认（窄厚）'}")
+            r.label(text=f"根：{pr[T2.P_ROOT] or '内置默认'}")
             if pr[T2.P_ROOT]:
                 r.operator("curve_hair.edit_curve_profile", text="编辑", icon='CURVE_DATA').profile = pr[T2.P_ROOT]
             r = col2.row()
-            r.label(text=f"梢：{pr[T2.P_TIP] or '内置默认（宽平）'}")
+            r.label(text=f"梢：{pr[T2.P_TIP] or '内置默认'}")
             if pr[T2.P_TIP]:
                 r.operator("curve_hair.edit_curve_profile", text="编辑", icon='CURVE_DATA').profile = pr[T2.P_TIP]
             box.prop(act, f'["{T2.P_SCALE}"]', text="Scale")

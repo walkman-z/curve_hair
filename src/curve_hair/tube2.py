@@ -38,10 +38,11 @@ P_MESH = 'hc2_mesh'            # 子网格对象名
 P_TAG = 'hc2_tube'             # 源曲线标记：这是两段轮廓管型
 P_MESH_TAG = 'hc2_tube_mesh'   # 子网格标记：它属于哪条曲线
 
-# 内置默认轮廓（不依赖外部对象）：根部窄而厚 → 梢部宽而平
+# 内置默认轮廓（不依赖外部对象）：头尾同一个形状，用户自己改成不同的
 # 矩形 4 点，按逆时针；数值为半宽/半厚
-DEFAULT_ROOT = [(-0.012, -0.040), (0.012, -0.040), (0.012, 0.040), (-0.012, 0.040)]
-DEFAULT_TIP = [(-0.080, -0.005), (0.080, -0.005), (0.080, 0.005), (-0.080, 0.005)]
+DEFAULT_PROFILE = [(-0.03, -0.03), (0.03, -0.03), (0.03, 0.03), (-0.03, 0.03)]
+DEFAULT_ROOT = DEFAULT_PROFILE          # 兼容旧引用
+DEFAULT_TIP = DEFAULT_PROFILE
 
 DEFAULTS = {
     P_SCALE: 1.0,
@@ -342,8 +343,8 @@ def _signature(curve, dg, pr):
     chains = _ordered_curve_chains(curve, dg)
     root = bpy.data.objects.get(pr[P_ROOT]) if pr[P_ROOT] else None
     tip = bpy.data.objects.get(pr[P_TIP]) if pr[P_TIP] else None
-    rpts = _profile_points(root, dg) if root is not None else list(DEFAULT_ROOT)
-    tpts = _profile_points(tip, dg) if tip is not None else list(DEFAULT_TIP)
+    rpts = _profile_points(root, dg) if root is not None else list(DEFAULT_PROFILE)
+    tpts = _profile_points(tip, dg) if tip is not None else list(DEFAULT_PROFILE)
     chain_sig = tuple(
         (len(ch), tuple(round(c, 5) for p in ch[:2] for c in p),
          tuple(round(c, 5) for p in ch[-2:] for c in p))
@@ -371,12 +372,12 @@ def rebuild(curve, dg=None, force=False):
     _cache[curve.name] = sig
     root = bpy.data.objects.get(pr[P_ROOT]) if pr[P_ROOT] else None
     tip = bpy.data.objects.get(pr[P_TIP]) if pr[P_TIP] else None
-    rpts = _profile_points(root, dg) if root is not None else list(DEFAULT_ROOT)
-    tpts = _profile_points(tip, dg) if tip is not None else list(DEFAULT_TIP)
+    rpts = _profile_points(root, dg) if root is not None else list(DEFAULT_PROFILE)
+    tpts = _profile_points(tip, dg) if tip is not None else list(DEFAULT_PROFILE)
     if len(rpts) < 3:
-        rpts = list(DEFAULT_ROOT)
+        rpts = list(DEFAULT_PROFILE)
     if len(tpts) < 3:
-        tpts = list(DEFAULT_TIP)
+        tpts = list(DEFAULT_PROFILE)
     rings = max(3, int(pr[P_RINGS]))
     verts, faces = [], []
     for pts in chains:

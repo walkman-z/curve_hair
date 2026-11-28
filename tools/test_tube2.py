@@ -169,8 +169,8 @@ def main():
               len(child2.data.vertices) == exp)
 
     # 内置默认轮廓（无外部对象）也有形状
-    check('内置默认根部窄厚', abs(T.DEFAULT_ROOT[1][0] * 2 - 0.024) < 1e-6)
-    check('内置默认梢部宽平', T.DEFAULT_TIP[1][0] > T.DEFAULT_ROOT[1][0])
+    check('内置默认头尾同一轮廓', T.DEFAULT_ROOT is T.DEFAULT_TIP)
+    check('内置默认是方形截面', abs(T.DEFAULT_PROFILE[1][0] - 0.03) < 1e-6)
 
     # 链条数量变化（合并/拆分 spline）→ 重建签名变化
     sig_before = T._signature(mob, bpy.context.evaluated_depsgraph_get(), T.params(mob))[1]
