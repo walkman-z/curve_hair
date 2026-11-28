@@ -18,7 +18,6 @@ from .items import (
 )
 from .profiles import (
     usage_count,
-    _find_editor_area,
 )
 from .hair import hair_method, is_hair
 from .items import item_names as _item_names
@@ -272,14 +271,15 @@ class CH_PT_main(bpy.types.Panel):
         col = layout.column()
         col.operator("curve_hair.demo_setup", icon='PLAY')
         col.separator()
-        win_open = _find_editor_area(context)[1] is not None
+        from . import profile_frame
+        running = profile_frame.STATE.get('op') is not None
         row = col.row(align=True)
-        row.enabled = obj is not None
+        row.enabled = obj is not None or running
         row.operator("curve_hair.profile_edit_window",
-                     text="聚焦轮廓面板" if win_open else "打开轮廓面板",
-                     icon='VIEW_ORTHO')
+                     text="结束轮廓编辑" if running else "编辑轮廓（帧编辑器）",
+                     icon='CANCEL' if running else 'CURVE_DATA')
         sub = row.row(align=True)
-        sub.enabled = win_open
+        sub.enabled = running
         sub.operator("curve_hair.profile_close_window", text="", icon='X')
 
     def _draw_hair(self, context, layout):

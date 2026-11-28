@@ -538,13 +538,7 @@ def on_depsgraph_update(scene, depsgraph):
                 if is_item(act, ptype):
                     _set_active_index(ctx.scene, ptype, act.name)
                     break
-        # 轮廓/发型聚焦面板打开时同步局部视图成员
-        from . import profiles
-        win, area = profiles._find_editor_area(ctx)
-        if area is not None:
-            space = area.spaces.active
-            if space is not None and space.type == 'VIEW_3D':
-                profiles._sync_local_view_membership(space, profiles._panel_keep_names(ctx))
+        # v0.24.6：轮廓帧编辑器不再分割面板/局部视图，无需同步（发型聚焦面板照旧）
         from . import hair
         hair.sync_hair_panel(ctx)
     except Exception:

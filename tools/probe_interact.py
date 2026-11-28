@@ -9,6 +9,11 @@ import os
 
 import bpy
 
+try:
+    bpy.ops.preferences.addon_enable(module='bl_ext.user_default.curve_hair')
+except Exception:
+    pass
+
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 OUT = os.path.join(ROOT, '_probe_events.txt')
 EVENTS = []
@@ -44,26 +49,41 @@ def _open_panel():
     print('INTERACT::面板已开, 请到新面板里: 1点帧内点 2拖动 3按Esc', flush=True)
 
 
-@after(4.0)
+_hook_tries = [0]
+
+
 def _hook():
-    """给运行中的编辑器 modal 套事件记录（包一层 modal）。"""
     try:
         from bl_ext.user_default.curve_hair import profile_frame as PF
         op = PF.STATE.get('op')
         if op is None:
-            print('INTERACT::编辑器未运行!', flush=True)
-            return
+            _hook_tries[0] += 1
+            if _hook_tries[0] < 40:      # ~8 秒内轮询
+                return 0.2
+            print('INTERACT::编辑器未运行(轮询超时)!', flush=True)
+            bpy.app.timers.register(_collect, first_interval=1.0)
+            return None
+        if getattr(op, '_hooked', False):
+            return None
         orig = op.modal
 
         def wrapped(context, event):
             _log('ev', event)
             return orig(context, event)
         op.modal = wrapped
+        op._hooked = True
         HOOKED[0] = True
-        print('INTERACT::事件记录已挂上, 请操作(10秒后收)', flush=True)
+        print('INTERACT::事件记录已挂上, 请操作(12秒后收)', flush=True)
         bpy.app.timers.register(_collect, first_interval=12.0)
+        return None
     except Exception as e:
         print('INTERACT::挂接失败', repr(e)[:120], flush=True)
+        return None
+
+
+@after(3.5)
+def _hook_sched():
+    bpy.app.timers.register(_hook, first_interval=0.2)
 
 
 def _collect():

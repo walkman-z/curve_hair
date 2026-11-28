@@ -1,0 +1,9 @@
+1_profile HC_轮廓
+2_open {'FINISHED'} areas 4 -> 4 NO_SPLIT
+3_state running
+3b_prof HC_轮廓
+3c_points [12]
+3d_boxes [(298, 235)]
+3e_modals 1 ['CURVE_HAIR_OT_profile_frame_edit']
+4_running_before_end yes
+5_final running
