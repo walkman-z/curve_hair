@@ -67,9 +67,20 @@ def _drag_threshold(ui):
     return bpy.context.preferences.inputs.drag_threshold_mouse * ui
 
 
-def _scale_of(box):
-    """帧内世界单位 → 像素（等比，内容 ±1.2 留边）"""
-    return min(box[2] / 2.5, box[3] / 2.4)
+def fit_of(splines):
+    """所有样条点的包围盒 → (中心x, 中心y, 半宽)。帧按它自动缩放，
+    轮廓再小也能铺满帧、再大也不会溢出。"""
+    xs, ys = [], []
+    for sp in splines:
+        for p in sp.points:
+            xs.append(p.co.x)
+            ys.append(p.co.y)
+    if not xs:
+        return (0.0, 0.0, 1.0)
+    cx = (min(xs) + max(xs)) / 2.0
+    cy = (min(ys) + max(ys)) / 2.0
+    half = max(max(xs) - min(xs), max(ys) - min(ys)) / 2.0
+    return (cx, cy, max(half, 1e-5))
 
 
 def frames_layout(region_w, n, ui):
@@ -82,16 +93,21 @@ def frames_layout(region_w, n, ui):
     return [(x + k * (w + g), y_top, w, h) for k in range(n)]
 
 
-def world_to_frame(box, x, y):
-    x0, y0, w, h = box
-    sc = _scale_of(box)
-    return x0 + w / 2.0 + x * sc, y0 + h / 2.0 + y * sc
+def _scale_of(box, fit):
+    """世界单位 → 像素：半宽映射到帧内 0.9 个半宽（留 10% 边）"""
+    return min(box[2], box[3]) * 0.45 / max(fit[2], 1e-9)
 
 
-def frame_to_world(box, fx, fy):
+def world_to_frame(box, x, y, fit=(0.0, 0.0, 1.0)):
     x0, y0, w, h = box
-    sc = _scale_of(box)
-    return (fx - (x0 + w / 2.0)) / sc, (fy - (y0 + h / 2.0)) / sc
+    sc = _scale_of(box, fit)
+    return x0 + w / 2.0 + (x - fit[0]) * sc, y0 + h / 2.0 + (y - fit[1]) * sc
+
+
+def frame_to_world(box, fx, fy, fit=(0.0, 0.0, 1.0)):
+    x0, y0, w, h = box
+    sc = _scale_of(box, fit)
+    return (fx - (x0 + w / 2.0)) / sc + fit[0], (fy - (y0 + h / 2.0)) / sc + fit[1]
 
 
 def _in_frame(box, fx, fy):
@@ -166,8 +182,8 @@ def ensure_poly(sp):
     return out
 
 
-def spline_pts(sp, box):
-    return [world_to_frame(box, p.co.x, p.co.y) for p in sp.points]
+def spline_pts(sp, box, fit=(0.0, 0.0, 1.0)):
+    return [world_to_frame(box, p.co.x, p.co.y, fit) for p in sp.points]
 
 
 def write_spline(sp, world_pts, cyclic=None):
@@ -292,6 +308,10 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         self._last_w = region.width
         return frames_layout(region.width, n, self.ui)
 
+    def _refit(self):
+        """点集变了（加点/删点/撤销）后重算缩放，保证轮廓始终铺满帧"""
+        self.fit = fit_of(self._splines())
+
     def _snapshot(self):
         return [(k, [(p.co.x, p.co.y) for p in sp.points], sp.use_cyclic_u)
                 for k, sp in enumerate(self._splines())]
@@ -302,6 +322,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             if k < len(sps):
                 write_spline(sps[k], pts, cyclic=cyc)
         self.sel = [(k, i) for k, i in self.sel if k < len(self._splines())]
+        self._refit()
         self._commit(context)
 
     def _commit(self, context):
@@ -357,6 +378,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         self.hist = []
         self.active_k = 0
         self._last_w = getattr(context.region, 'width', 0) or 0
+        self.fit = fit_of(self._splines())
         STATE['op'] = self
         STATE['handle'] = bpy.types.SpaceView3D.draw_handler_add(
             _draw_frames, (), 'WINDOW', 'POST_PIXEL')
@@ -395,7 +417,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                     self.moving = True
                     self.clicks.dragged()
                 box = self._boxes(context)[k]
-                wx, wy = frame_to_world(box, event.mouse_region_x, event.mouse_region_y)
+                wx, wy = frame_to_world(box, event.mouse_region_x, event.mouse_region_y, self.fit)
                 if event.shift:
                     wx = round(wx / SNAP_STEP) * SNAP_STEP
                     wy = round(wy / SNAP_STEP) * SNAP_STEP
@@ -409,7 +431,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 h, box = self._hit(context, event)
                 if h is not None:
                     k = h
-                    pts = spline_pts(self._splines()[k], box)
+                    pts = spline_pts(self._splines()[k], box, self.fit)
                     i = nearest(pts, event.mouse_region_x, event.mouse_region_y, self.ui)
                     self.hover = (k, i) if i >= 0 else None
                 else:
@@ -427,7 +449,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 return {'RUNNING_MODAL'}
             k = h
             self.active_k = k
-            pts = spline_pts(self._splines()[k], box)
+            pts = spline_pts(self._splines()[k], box, self.fit)
             i = nearest(pts, event.mouse_region_x, event.mouse_region_y, self.ui)
             if dbl and i >= 0:
                 sps = self._splines()
@@ -439,6 +461,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 write_spline(sps[k], world, cyclic=sps[k].use_cyclic_u)
                 self.sel = [q for q in self.sel if q != (k, i)]
                 self.changed = True
+                self._refit()
                 self._commit(context)
                 return {'RUNNING_MODAL'}
             if i >= 0:
@@ -478,9 +501,9 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             k = h
             self.active_k = k
             sps = self._splines()
-            pts = spline_pts(sps[k], box)
+            pts = spline_pts(sps[k], box, self.fit)
             at, q = insert_at(pts, event.mouse_region_x, event.mouse_region_y)
-            wx, wy = frame_to_world(box, *q)
+            wx, wy = frame_to_world(box, *q, self.fit)
             if event.shift:
                 wx = round(wx / SNAP_STEP) * SNAP_STEP
                 wy = round(wy / SNAP_STEP) * SNAP_STEP
@@ -489,6 +512,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             world.insert(at + 1, (wx, wy))
             write_spline(sps[k], world, cyclic=sps[k].use_cyclic_u)
             self.changed = True
+            self._refit()
             self._commit(context)
             return {'RUNNING_MODAL'}
 
@@ -513,6 +537,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 write_spline(sps[k], world, cyclic=sps[k].use_cyclic_u)
             self.sel = []
             self.changed = True
+            self._refit()
             self._commit(context)
             return {'RUNNING_MODAL'}
 
@@ -613,13 +638,15 @@ def _draw_frames():
             batch_for_shader(sh, 'TRI_FAN', {'pos': rect}).draw(sh)
             sh.uniform_float('color', BORDER)
             batch_for_shader(sh, 'LINE_STRIP', {'pos': [*rect, rect[0]]}).draw(sh)
-            for g in (-1.0, -0.5, 0.0, 0.5, 1.0):
-                gx, _ = world_to_frame(box, g, 0.0)
-                _, gy = world_to_frame(box, 0.0, g)
-                sh.uniform_float('color', AXIS if abs(g) < 1e-9 else GRID)
+            # 网格：以轮廓包围盒为基准的等比网格（4 格半宽 + 原点轴）
+            fit = op.fit
+            for f in (-1.0, -0.5, 0.0, 0.5, 1.0):
+                gx, _ = world_to_frame(box, fit[0] + f * fit[2], fit[1], fit)
+                _, gy = world_to_frame(box, fit[0], fit[1] + f * fit[2], fit)
+                sh.uniform_float('color', AXIS if abs(f) < 1e-9 else GRID)
                 batch_for_shader(sh, 'LINES', {'pos': [(gx, y0), (gx, y0 + h),
                                                        (x0, gy), (x0 + w, gy)]}).draw(sh)
-            pts = spline_pts(sp, box)
+            pts = spline_pts(sp, box, fit)
             if len(pts) >= 3 and sp.use_cyclic_u:
                 try:
                     from mathutils.geometry import tessellate_polygon
