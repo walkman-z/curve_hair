@@ -668,9 +668,52 @@ classes = (
 )
 
 
+def _auto_start():
+    """常驻 POST_PIXEL 探针（GUI 每帧跑）：轮廓编辑面板就绪（指针有效 + 相机视角锁定）
+    而没有编辑器在跑 → 调起。这是比 timer/直接调用可靠得多的路径：面板第一次真实
+    绘制必然经过这里，而那时 region 布局已经就绪。background 模式从不绘制，不触发。"""
+    if STATE.get('op') is not None:
+        return
+    try:
+        ctx = bpy.context
+        wm = ctx.window_manager
+        aptr = wm.get('hc_profile_area_ptr')
+        wptr = wm.get('hc_profile_area_win')
+        if not aptr or not wptr:
+            return
+        w = next((w for w in wm.windows if str(w.as_pointer()) == wptr), None)
+        area = next((a for a in (w.screen.areas if w else [])
+                     if str(a.as_pointer()) == aptr), None)
+        if area is None or area.type != 'VIEW_3D':
+            return
+        space = area.spaces.active
+        if space is None or space.type != 'VIEW_3D':
+            return
+        if space.region_3d is None or space.region_3d.view_perspective != 'CAMERA':
+            return                      # 面板设置未走到相机锁定一步：不抢跑
+        reg = _view3d_region_of(area)
+        if reg is None or reg.width <= 0:
+            return                      # 布局未就绪
+        prof = None
+        from .items import active_item, is_item
+        prof = active_item(ctx, 'profile')
+        if not (is_item(prof, 'profile') and prof.type == 'CURVE'):
+            return
+        try:
+            with ctx.temp_override(window=w, area=area, region=reg,
+                                   scene=ctx.scene, view_layer=ctx.view_layer):
+                bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT')
+        except RuntimeError:
+            pass                        # （并发窗口事件先起了一个：下一帧不再来）
+    except Exception:
+        pass                            # 探针永不抛
+
+
 def register():
     for c in classes:
         bpy.utils.register_class(c)
+    STATE['auto'] = bpy.types.SpaceView3D.draw_handler_add(
+        _auto_start, (), 'WINDOW', 'POST_PIXEL')
 
 
 def unregister():
@@ -678,6 +721,12 @@ def unregister():
     if op is not None:
         STATE['op'] = None
     h = STATE.pop('handle', None)
+    if h is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(h, 'WINDOW')
+        except ValueError:
+            pass
+    h = STATE.pop('auto', None)
     if h is not None:
         try:
             bpy.types.SpaceView3D.draw_handler_remove(h, 'WINDOW')
