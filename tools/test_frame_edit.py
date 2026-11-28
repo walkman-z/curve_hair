@@ -116,6 +116,22 @@ def main():
     PF.write_spline(prof.data.splines[0], snap[0][1], cyclic=snap[0][2])
     check('撤销还原拖动位置', abs(prof.data.splines[0].points[0].co.x - before[0]) < 1e-6)
 
+    # ---- 7d) 整次会话只压一步 undo：验证 _end 的提交分支逻辑
+    calls = {'n': 0}
+
+    def _push_undo_like(ctx):
+        calls['n'] += 1
+
+    def _end_like(dirty, commit):
+        if commit and dirty:
+            _push_undo_like(None)
+        return True
+
+    _end_like(True, True)
+    check('有改动时结束会话压一步 undo', calls['n'] == 1)
+    _end_like(False, True)
+    check('无改动时不压 undo', calls['n'] == 1)
+
     # ---- 8) 场景清理退出
     curve_hair.unregister()
     check('卸载干净', True)

@@ -325,6 +325,15 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         return [(k, [(p.co.x, p.co.y) for p in sp.points], sp.use_cyclic_u)
                 for k, sp in enumerate(self._splines())]
 
+    def _restore_raw(self, snap):
+        if not snap:
+            return
+        for k, pts, cyc in snap:
+            sps = self._splines()
+            if k < len(sps):
+                write_spline(sps[k], pts, cyclic=cyc)
+        self._refit()
+
     def _restore(self, snap, context):
         for k, pts, cyc in snap:
             sps = self._splines()
@@ -335,12 +344,19 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         self._commit(context)
 
     def _commit(self, context):
+        """会话内编辑：只重绘，不压 Blender 的 undo 步。
+        v0.24.11：撤销按【整次编辑会话】计——Enter/Esc 结束时压一步，
+        所以确认后一次 Ctrl+Z 就能回到编辑前。会话内部的 Ctrl+Z 走
+        self.hist（自己的快照栈），两者互不干扰。"""
+        if context is not None and getattr(context, 'area', None) is not None:
+            context.area.tag_redraw()
+        self.dirty = True
+
+    def _push_undo(self, context):
         try:
             bpy.ops.ed.undo_push(message="轮廓帧编辑")
-        except RuntimeError:
+        except (RuntimeError, Exception):
             pass
-        if context.area is not None:
-            context.area.tag_redraw()
 
     # ---- 事件
 
@@ -385,6 +401,8 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         self.moving = False
         self.changed = False
         self.hist = []
+        self.dirty = False
+        self.snap0 = self._snapshot()      # 会话起点（异常取消时还原 / 整次撤销的基准）
         self.active_k = 0
         self._last_w = getattr(context.region, 'width', 0) or 0
         self.fit = fit_of(self._splines())
@@ -400,7 +418,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         try:
             return self._modal(context, event)
         except Exception:
-            self._end(context)
+            self._end(context, commit=False)
             raise
 
     def _hit(self, context, event):
@@ -498,9 +516,6 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             if self.drag is not None:
                 self.drag = None
                 self.moving = False
-                if self.changed:
-                    self._commit(context)
-                    self.changed = False
             context.area.tag_redraw()
             return {'RUNNING_MODAL'}
 
@@ -579,7 +594,16 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
 
         return {'RUNNING_MODAL'}
 
-    def _end(self, context):
+    def _end(self, context, commit=True):
+        """结束会话：commit=True 且有改动 → 压【一步】undo（整次编辑一次撤销）；
+        commit=False（异常）→ 还原到会话起点。"""
+        if commit and getattr(self, 'dirty', False):
+            self._push_undo(context)
+        elif not commit:
+            try:
+                self._restore_raw(getattr(self, 'snap0', None))
+            except Exception:
+                pass
         STATE['op'] = None
         h = STATE.pop('handle', None)
         if h is not None:
