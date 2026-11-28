@@ -236,7 +236,7 @@ class CH_OT_edit_curve_profile(bpy.types.Operator):
             prof.select_set(True)
         except RuntimeError:
             pass
-        bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT')
+        bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT', profile=prof.name)
         return {'FINISHED'}
 
 

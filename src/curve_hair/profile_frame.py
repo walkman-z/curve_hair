@@ -234,6 +234,34 @@ class _DoubleClick:
 
 # ---------------------------------------------------------------- 算子
 
+def resolve_profile(context, name=''):
+    """要编辑的轮廓对象：显式名字 > 轮廓面板活动项 > 活动物体 > 选中的第一条曲线。
+    允许任意 CURVE 物体（用户的轮廓不必由本插件创建/打标记）。"""
+    if name:
+        ob = bpy.data.objects.get(name)
+        if ob is not None and ob.type == 'CURVE':
+            return ob
+    from .items import active_item, is_item
+    prof = active_item(context, 'profile')
+    if is_item(prof, 'profile') and prof.type == 'CURVE':
+        return prof
+    # 活动物体若是"使用轮廓的曲线"（倒角 / Curve to Tube），编辑它用的那个轮廓
+    from .profiles import profile_source
+
+    def _of(ob):
+        if ob is None or ob.type != 'CURVE':
+            return None
+        src, _kind = profile_source(ob)
+        return src if src is not None else ob
+
+    ob = getattr(context, 'active_object', None)
+    got = _of(ob)
+    if got is not None:
+        return got
+    return next((r for r in (_of(o) for o in getattr(context, 'selected_objects', ()))
+                 if r is not None), None)
+
+
 class CH_OT_profile_frame_edit(bpy.types.Operator):
     """在当前 3D 视口上以帧交互编辑选中的轮廓：点选/拖动/加点/删点/闭合切换/多 spline 轮换。
     HairMesh 式：帧画在视口底部，不分割面板、不改相机"""
@@ -241,12 +269,14 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
     bl_label = "编辑轮廓"
     bl_options = {'REGISTER'}
 
+    profile: bpy.props.StringProperty(
+        name='Profile', default='',
+        description='要编辑的轮廓对象名；留空则取轮廓面板的活动项或活动曲线')
+
     @classmethod
     def poll(cls, context):
-        from .items import active_item, is_item
-        prof = active_item(context, 'profile')
-        return bool(is_item(prof, 'profile') and prof.type == 'CURVE'
-                    and context.area is not None and context.area.type == 'VIEW_3D')
+        return (context.area is not None and context.area.type == 'VIEW_3D'
+                and resolve_profile(context) is not None)
 
     # ---- 状态
 
@@ -285,10 +315,9 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
     # ---- 事件
 
     def invoke(self, context, event):
-        from .items import active_item, is_item
-        prof = active_item(context, 'profile')
-        if not (is_item(prof, 'profile') and prof.type == 'CURVE'):
-            self.report({'WARNING'}, "请先在轮廓面板选中一条轮廓")
+        prof = resolve_profile(context, self.profile)
+        if prof is None:
+            self.report({'WARNING'}, "请先选中一条轮廓")
             return {'CANCELLED'}
         if context.area is None or context.area.type != 'VIEW_3D':
             self.report({'WARNING'}, "请在 3D 视口中使用")

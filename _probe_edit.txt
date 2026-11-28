@@ -1,0 +1,4 @@
+setup 自定义轮廓 profile_has_tag= False
+invoke {'FINISHED'}
+state running
+editing 自定义轮廓 pts [4]
