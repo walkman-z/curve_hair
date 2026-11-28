@@ -218,17 +218,22 @@ def main():
     xs = [v.co.x for v in vs]
     check('tilt=45° 旋转截面', (max(xs) - min(xs)) > 0.07)
 
-    # ===== 曲线缩放传递到网格 =====
-    v_before = (ch3.matrix_world @ ch3.data.vertices[0].co).copy()
+    # ===== 曲线变换传递到网格（顶点写成世界坐标，重建后应放大）=====
+    v_before = ch3.data.vertices[0].co.copy()
     hc3.scale = (2.0, 2.0, 2.0)
+    T._cache.pop(hc3.name, None)
+    T.rebuild(hc3, force=True)
     bpy.context.view_layer.update()
-    v_after = (ch3.matrix_world @ ch3.data.vertices[0].co).copy()
+    v_after = ch3.data.vertices[0].co.copy()
     check('曲线缩放传递到网格', abs(v_after.x - v_before.x * 2) < 0.01)
     hc3.scale = (1.0, 1.0, 1.0)
+    T._cache.pop(hc3.name, None)
+    T.rebuild(hc3, force=True)
 
     # ===== 子网格防误操作 =====
-    check('子网格不可选（防误删）', ch3.hide_select is True)
-    check('子网格父级绑定曲线', ch3.parent is hc3)
+    check('子网格不可选（防误选）', ch3.hide_select is True)
+    check('子网格留在原点（世界坐标写入）',
+          ch3.matrix_world.translation.length < 1e-6)
 
     # ===== 曲线挂着修改器时不受影响（关键回归：曾有网格偏移 bug）=====
     asset = os.path.join(bpy.utils.system_resource('DATAFILES', path='assets'),
@@ -243,8 +248,8 @@ def main():
     bpy.context.view_layer.objects.active = hc4
 
     # 采样必须是曲线路径（5 点），不是修改器输出的管网格
-    raw = T._sample_spline(hc4.data.splines[0])
-    check('带修改器时仍采样到曲线路径', len(raw) == 5)
+    chains4 = T._ordered_curve_chains(hc4)
+    check('带修改器时仍采样到曲线路径', len(chains4) == 1 and len(chains4[0]) == 5)
 
     bpy.ops.curve_hair.hair2_add(root='', tip='')
     ch4 = T._child_of(hc4)
@@ -252,7 +257,7 @@ def main():
     if ch4 is not None:
         import mathutils
         rings4 = hc4.get(T.P_RINGS)
-        vs4 = [ch4.matrix_world @ v.co for v in ch4.data.vertices[:rings4]]
+        vs4 = [v.co.copy() for v in ch4.data.vertices[:rings4]]
         c4 = sum(vs4, mathutils.Vector((0, 0, 0))) / len(vs4)
         expect4 = mathutils.Vector((5.0, 3.0, 0.0))
         check('网格贴合曲线起点（无偏移）', (c4 - expect4).length < 0.01)

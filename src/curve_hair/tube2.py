@@ -269,104 +269,91 @@ def sweep(points, root2d, tip2d, ring_count, scale=1.0,
 
 # =============================================================== Blender 侧
 
-def _sample_bezier(sp):
-    """BEZIER 样条 → 折线点（按 scene 的 resolution_u 细分）。"""
-    res = max(1, getattr(sp, 'resolution_u', 12))
-    bps = sp.bezier_points
-    n = len(bps)
-    if n < 2:
-        return [(p.co.x, p.co.y, p.co.z) for p in bps]
-    out = []
-    segs = n if sp.use_cyclic_u else n - 1
-    for i in range(segs):
-        a = bps[i]
-        b = bps[(i + 1) % n]
-        p0 = a.co
-        p1 = a.handle_right
-        p2 = b.handle_left
-        p3 = b.co
-        for k in range(res):
-            t = k / res
-            u = 1.0 - t
-            x = (u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x)
-            y = (u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y)
-            z = (u * u * u * p0.z + 3 * u * u * t * p1.z + 3 * u * t * t * p2.z + t * t * t * p3.z)
-            out.append((x, y, z))
-    last = bps[0] if sp.use_cyclic_u else bps[n - 1]
-    out.append((last.co.x, last.co.y, last.co.z))
-    return out
+def _walk_chain(adj, start):
+    """从 start 沿边走到端点，返回有序顶点索引。"""
+    order, seen = [start], {start}
+    cur = start
+    while True:
+        nxt = next((v for v in adj.get(cur, ()) if v not in seen), None)
+        if nxt is None:
+            return order
+        order.append(nxt)
+        seen.add(nxt)
+        cur = nxt
 
 
-def _sample_nurbs(sp):
-    """NURBS/BSPLINE → 折线点：de Boor 求值（有理样条，含权重）。
+def _chains_from_mesh(me):
+    """一整个 mesh 的边 → 连通分量 → 每条链的有序点列。
 
-    Blender 的 NURBS 默认均匀节点向量；use_endpoint_u 时首尾节点重复 order 次（clamped）。
+    一个 spline = 一条链（Blender 把每条 spline 求值成一条独立边链）。
+    闭合 spline 无端点：从任意点起走完一圈。
     """
-    pts = list(sp.points)
-    n = len(pts)
-    order = max(2, min(int(sp.order_u), n))
-    if n < 2:
-        return [(p.co.x, p.co.y, p.co.z) for p in pts]
-    res = max(1, getattr(sp, 'resolution_u', 12))
-    # 齐次控制点 (wx, wy, wz, w)
-    P = [(p.co.x * (p.co[3] if len(p.co) > 3 else 1.0),
-          p.co.y * (p.co[3] if len(p.co) > 3 else 1.0),
-          p.co.z * (p.co[3] if len(p.co) > 3 else 1.0),
-          (p.co[3] if len(p.co) > 3 else 1.0)) for p in pts]
-    m = n + order                                  # 节点数
-    if sp.use_endpoint_u:
-        knots = [0.0] * order + [float(i) for i in range(1, n - order + 1)] + [float(n - order + 1)] * order
-    else:
-        knots = [float(i) for i in range(m)]
-    u0, u1 = knots[order - 1], knots[n]
-    if u1 - u0 < 1e-9:
-        return [(p.co.x, p.co.y, p.co.z) for p in pts]
-    steps = max(1, res * (n - order + 1))
-    out = []
-    for s in range(steps + 1):
-        u = u0 + (u1 - u0) * (s / steps)
-        u = min(u, knots[n] - 1e-9)
-        k = order - 1
-        while k < n - 1 and u >= knots[k + 1]:
-            k += 1
-        d = [P[j + k - order + 1] for j in range(order)]
-        for r in range(1, order):
-            for j in range(order - 1, r - 1, -1):
-                idx = j + k - order + 1
-                den = knots[idx + order - r] - knots[idx]
-                a = 0.0 if abs(den) < 1e-12 else (u - knots[idx]) / den
-                d[j] = tuple(d[j - 1][q] * (1 - a) + d[j][q] * a for q in range(4))
-        w = d[order - 1][3]
-        if abs(w) < 1e-12:
-            out.append((d[order - 1][0], d[order - 1][1], d[order - 1][2]))
-        else:
-            out.append((d[order - 1][0] / w, d[order - 1][1] / w, d[order - 1][2] / w))
-    return out
-
-
-def _sample_spline(sp):
-    """一条样条 → 折线点（不看修改器）。"""
-    if sp.type == 'POLY':
-        return [(p.co.x, p.co.y, p.co.z) for p in sp.points]
-    if sp.type == 'BEZIER':
-        return _sample_bezier(sp)
-    return _sample_nurbs(sp)
+    adj = {}
+    for e in me.edges:
+        a, b = e.vertices
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+    seen, chains = set(), []
+    for v in adj:
+        if v in seen:
+            continue
+        stack, comp = [v], []
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            comp.append(cur)
+            stack.extend(adj.get(cur, ()))
+        if len(comp) < 2:
+            continue
+        cset = set(comp)
+        start = next((x for x in comp
+                      if len([n for n in adj.get(x, ()) if n in cset]) == 1), comp[0])
+        order = _walk_chain(adj, start)
+        chains.append([(me.vertices[i].co.x, me.vertices[i].co.y, me.vertices[i].co.z)
+                       for i in order])
+    return chains
 
 
 def _ordered_curve_chains(obj, dg=None):
-    """每条 spline 的路径点（直接读曲线数据，不受修改器影响）。
+    """每条 spline 的路径点，按【本对象自己的曲线数据】由 Blender 求值。
 
-    关键：不能用 evaluated mesh——曲线若挂着 Curve to Tube 等修改器，
-    求值结果是网格而不是路径，会解析出错位的短管。
-    返回 [[(x,y,z), ...], ...]（局部坐标，与对象矩阵同一空间）。"""
-    if obj is None or obj.type != 'CURVE':
+    为什么不用 obj.evaluated_get().to_mesh()：那含修改器（挂 Curve to Tube 时
+    得到的是整块管网格，解析出错位的短管）。
+    为什么不用手写 NURBS 求值：闭合 NURBS 的节点向量规则特殊，手写对不上
+    （实测点数 25 vs Blender 32、误差 2.5）。
+
+    做法：建一个临时对象共享同一条曲线数据（天然没有修改器），求值后读点，
+    立即删除。所有 spline 类型（POLY/BEZIER/NURBS，开/闭，任意 order/权重）
+    都与 Blender 完全一致。
+    """
+    if obj is None or obj.type != 'CURVE' or not obj.data.splines:
         return []
-    chains = []
-    for sp in obj.data.splines:
-        pts = _sample_spline(sp)
-        if len(pts) >= 2:
-            chains.append(pts)
-    return chains
+    scene = bpy.context.scene
+    tmp = bpy.data.objects.new('__hc2_path_probe', obj.data)
+    tmp.hide_render = True
+    scene.collection.objects.link(tmp)
+    me = None
+    try:
+        dg2 = bpy.context.evaluated_depsgraph_get()
+        ev = tmp.evaluated_get(dg2)
+        me = ev.to_mesh()
+        if me is None or not me.edges:
+            return []
+        return _chains_from_mesh(me)
+    except Exception:
+        return []
+    finally:
+        try:
+            if me is not None:
+                tmp.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh_clear()
+        except Exception:
+            pass
+        try:
+            bpy.data.objects.remove(tmp, do_unlink=True)
+        except Exception:
+            pass
 
 
 def _ordered_curve_points(obj, dg):
@@ -444,7 +431,9 @@ def _signature(curve, dg, pr):
            len(rpts), tuple(round(c, 5) for p in rpts[:3] for c in p),
            len(tpts), tuple(round(c, 5) for p in tpts[:3] for c in p),
            tuple(pr[k] for k in (P_SCALE, P_RINGS, P_RESAMPLE, P_RS_MODE,
-                                 P_RS_COUNT, P_RS_LENGTH, P_RS_SCALE, P_RADIUS, P_TWIST)))
+                                 P_RS_COUNT, P_RS_LENGTH, P_RS_SCALE, P_RADIUS, P_TWIST)),
+           # 曲线自身变换（顶点写成世界坐标，所以变换变了也要重建）
+           tuple(round(v, 5) for row in curve.matrix_world for v in row))
     return chains, sig
 
 
@@ -496,6 +485,10 @@ def rebuild(curve, dg=None, force=False):
         faces.extend([[i + base for i in fc] for fc in f])
     if not verts:
         return _child_of(curve, pr)
+    # 顶点写成【世界坐标】：子网格不 parent，留在原点即正确位置；
+    # 曲线的位移/旋转/缩放也一并烘进来（每次重建都重算）。
+    M = curve.matrix_world
+    verts = [tuple(M @ __import__('mathutils').Vector(v)) for v in verts]
     child = _child_of(curve, pr, create=True)
     me = child.data
     me.clear_geometry()
@@ -522,11 +515,13 @@ def _child_of(curve, pr=None, create=False):
     child[P_MESH_TAG] = curve.name
     cols = curve.users_collection
     (cols[0] if cols else bpy.context.scene.collection).objects.link(child)
-    # 防误删/误选（HairMesh 的 hide_select、HairCurveToolkit 的 parent 绑定）
-    child.hide_select = True                  # 视口里选不中，不会被误操作
-    child.parent = curve                      # 源曲线删掉时子网格跟着走
-    # 不设 matrix_parent_inverse：子网格的局部坐标就在曲线局部空间里，
-    # 于是曲线的缩放/旋转/位移会自然地作用到网格上（与 Curve to Tube 一致）
+    # 防误选（视口里选不中）；不设 parent——
+    # 实测某些 .blend 里给子对象设 parent 会异常改写 matrix_world，
+    # 把曲线首控制点写成对象的平移，导致网格整体偏移。
+    # 顶点直接按【世界坐标】写入（见 rebuild），于是本对象始终留在原点是正确的。
+    child.hide_select = True
+    child.matrix_basis.identity()
+    child.location = (0.0, 0.0, 0.0)
     curve[P_MESH] = child.name
     return child
 
@@ -550,25 +545,63 @@ def detach(curve):
 _rebuilding = [False]
 
 
+# 待重建的曲线名（handler 只登记，真正重建放到定时器里）
+_pending = set()
+TIMER_DELAY = 0.06          # 去抖：拖点时合并成一次重建
+
+
 def _depsgraph_update(scene, depsgraph):
-    """曲线/轮廓/参数变了就重建子网格（带签名短路，不动就不算）。"""
+    """曲线/轮廓/参数变了就登记待重建，由定时器去抖后执行。
+
+    为什么不在 handler 里直接重建：重建要用临时对象求值曲线路径
+    （见 _ordered_curve_chains），而在 depsgraph 回调里增删对象不安全。
+    """
     if _rebuilding[0]:
         return
     try:
-        curves = [o for o in bpy.data.objects if is_tube2(o)]
-        if not curves:
+        if not _pending and _cache is None:
             return
-        _rebuilding[0] = True
-        try:
-            for c in curves:
-                try:
-                    rebuild(c, depsgraph)
-                except Exception:
-                    pass
-        finally:
-            _rebuilding[0] = False
+        hit = False
+        for o in bpy.data.objects:
+            if is_tube2(o):
+                _pending.add(o.name)
+                hit = True
+                break
+        if hit and not bpy.app.timers.is_registered(_flush):
+            bpy.app.timers.register(_flush, first_interval=TIMER_DELAY)
     except Exception:
         pass
+
+
+def _flush():
+    """定时器：把登记的曲线重建一遍（签名没变的会直接跳过）。"""
+    # 先清理孤儿：源曲线已被删除、但子网格还在
+    try:
+        for ob in list(bpy.data.objects):
+            owner = ob.get(P_MESH_TAG)
+            if owner and bpy.data.objects.get(owner) is None:
+                me = ob.data
+                bpy.data.objects.remove(ob, do_unlink=True)
+                if me is not None and me.users == 0:
+                    bpy.data.meshes.remove(me)
+    except Exception:
+        pass
+    names = list(_pending)
+    _pending.clear()
+    if not names:
+        return None
+    _rebuilding[0] = True
+    try:
+        for n in names:
+            ob = bpy.data.objects.get(n)
+            if ob is not None and is_tube2(ob):
+                try:
+                    rebuild(ob)
+                except Exception:
+                    pass
+    finally:
+        _rebuilding[0] = False
+    return None
 
 
 # =============================================================== 内置轮廓编辑

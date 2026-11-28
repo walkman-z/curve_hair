@@ -1,0 +1,48 @@
+=== Blender 5.2.0 LTS | 对象总数: 4
+
+---- 曲线对象: HC2_内置轮廓_root_NurbsCurve
+  是否本插件管型: False
+  位置: (0.0, 0.0, 0.0) | 旋转: (0.0, 0.0, 0.0) | 缩放: (1.0, 1.0, 1.0)
+  父级: None
+  dimensions: 2D
+  修改器: []
+  倒角: mode=ROUND object=None
+  splines: 1
+    [0] type=POLY cyclic=True 点数=4 order=- endpoint=- res_u=12
+        pt0: co=(-0.0300,-0.0300,0.0000) r=1.000 tilt=0.0°
+        pt1: co=(0.0300,-0.0300,0.0000) r=1.000 tilt=0.0°
+        pt2: co=(0.0300,0.0300,0.0000) r=1.000 tilt=0.0°
+        pt末: co=(-0.0300,0.0300,0.0000)
+        求值: 4 顶点, 4 边
+
+---- 曲线对象: HC2_内置轮廓_tip_NurbsCurve
+  是否本插件管型: False
+  位置: (0.0, 0.0, 0.0) | 旋转: (0.0, 0.0, 0.0) | 缩放: (1.0, 1.0, 1.0)
+  父级: None
+  dimensions: 2D
+  修改器: []
+  倒角: mode=ROUND object=None
+  splines: 1
+    [0] type=POLY cyclic=False 点数=4 order=- endpoint=- res_u=12
+        pt0: co=(0.0371,-0.0319,0.0000) r=1.000 tilt=0.0°
+        pt1: co=(0.0338,-0.0155,0.0000) r=1.000 tilt=0.0°
+        pt2: co=(0.0300,0.0300,0.0000) r=1.000 tilt=0.0°
+        pt末: co=(-0.0300,0.0300,0.0000)
+        求值: 4 顶点, 3 边
+
+---- 曲线对象: NurbsCurve
+  是否本插件管型: True
+  位置: (0.0, 0.0, 0.0) | 旋转: (0.0, 0.0, 0.0) | 缩放: (1.0, 1.0, 1.0)
+  父级: None
+  dimensions: 3D
+  修改器: []
+  倒角: mode=ROUND object=None
+  splines: 1
+    [0] type=NURBS cyclic=False 点数=4 order=4 endpoint=True res_u=12
+        pt0: co=(-1.9376,1.2326,1.6284) r=1.000 tilt=0.0°
+        pt1: co=(-1.0000,1.0000,0.0000) r=1.000 tilt=0.0°
+        pt2: co=(0.4218,-0.2809,0.7483) r=1.000 tilt=0.0°
+        pt末: co=(1.5000,0.0000,0.0000)
+        求值: 13 顶点, 12 边
+  子网格: NurbsCurve.tube | 顶点: 576 | 世界位置: (-1.938, 1.233, 1.628)
+    子网格首顶点世界: (-3.8427, 2.4863, 3.2742)
