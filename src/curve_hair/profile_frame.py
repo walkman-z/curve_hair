@@ -56,11 +56,22 @@ RING_PX = 2.0
 SEL_RING_PX = 7.5
 GLUED = (0.37, 0.82, 1.0, 1.0)
 
+# 导航事件：中键转动 / 滚轮缩放 / 小键盘视角 —— 放行给 Blender，
+# 编辑轮廓时仍能自由转 3D 视角（HairMesh ops_draw.NAV_EVENTS 同款）
+NAV_EVENTS = frozenset({
+    'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'WHEELINMOUSE', 'WHEELOUTMOUSE',
+    'TRACKPADPAN', 'TRACKPADZOOM', 'MOUSEROTATE', 'MOUSESMARTZOOM',
+    'NUMPAD_0', 'NUMPAD_1', 'NUMPAD_2', 'NUMPAD_3', 'NUMPAD_4', 'NUMPAD_5',
+    'NUMPAD_6', 'NUMPAD_7', 'NUMPAD_8', 'NUMPAD_9', 'NUMPAD_PERIOD',
+    'NUMPAD_MINUS', 'NUMPAD_PLUS', 'NUMPAD_SLASH', 'NUMPAD_ASTERIX', 'HOME', 'NDOF_MOTION',
+})
+
 HEADER = "HairCurve 轮廓帧编辑器"
 KEYS = (
     (('左键',), '选点/拖动'), (('Shift+左键',), '扩选'), (('拖动中 Shift',), '吸附 0.05'),
     (('右键',), '加点'), (('双击',), '删点'), (('X',), '删选中'), (('C',), '闭合/开放'),
     (('Tab',), '下一 spline'), (('Ctrl+Z',), '撤销'), (('Enter/Esc',), '退出'),
+    (('中键拖',), '转视角'), (('滚轮',), '缩放'),
 )
 
 STATE = {'op': None}
@@ -430,6 +441,12 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
 
     def _modal(self, context, event):
         t, v = event.type, event.value
+        if t in NAV_EVENTS:
+            # 视角导航交给 Blender（中键旋转、滚轮缩放、小键盘视角）
+            if self.drag is not None and t == 'MIDDLEMOUSE':
+                self.drag = None; self.moving = False    # 拖动中点中键：先结束拖动，避免错位
+                self.clicks.dragged()
+            return {'PASS_THROUGH'}
         if t not in {'LEFTMOUSE', 'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
             self.clicks.other(event)
 
