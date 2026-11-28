@@ -272,7 +272,9 @@ class CH_PT_main(bpy.types.Panel):
         col.operator("curve_hair.demo_setup", icon='PLAY')
         col.separator()
         from . import profile_frame
+        from .profiles import selected_curve_profile
         running = profile_frame.STATE.get('op') is not None
+        src_obj, src_prof, src_kind = selected_curve_profile(context)
         row = col.row(align=True)
         row.enabled = obj is not None or running
         row.operator("curve_hair.profile_edit_window",
@@ -281,6 +283,15 @@ class CH_PT_main(bpy.types.Panel):
         sub = row.row(align=True)
         sub.enabled = running
         sub.operator("curve_hair.profile_close_window", text="", icon='X')
+        # v0.24.7：选中曲线使用的轮廓 → 一键编辑（倒角物体 / Curve to Tube 两种来源）
+        row2 = col.row(align=True)
+        if src_prof is not None:
+            label = f"编辑「{src_prof.name}」（{'倒角' if src_kind == 'BEVEL' else '管型'}）"
+            op2 = row2.operator("curve_hair.edit_curve_profile", text=label, icon='MOD_CURVE')
+            op2.profile = src_prof.name
+        else:
+            row2.enabled = False
+            row2.label(text="选中使用轮廓的曲线可一键编辑其轮廓", icon='INFO')
 
     def _draw_hair(self, context, layout):
         # 三种创建方式

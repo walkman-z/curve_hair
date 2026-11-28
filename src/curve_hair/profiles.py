@@ -200,9 +200,50 @@ class CH_OT_demo_setup(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class CH_OT_edit_curve_profile(bpy.types.Operator):
+    """编辑选中曲线正在使用的轮廓：把该轮廓设为活动后调起帧编辑器
+    （v0.24.7 临时工作流：倒角物体 / Curve to Tube 两种来源都可）"""
+    bl_idname = "curve_hair.edit_curve_profile"
+    bl_label = "编辑曲线的轮廓"
+    bl_description = "编辑选中曲线所用的轮廓（倒角物体或 Curve to Tube 的 Profile Object），帧编辑器就地打开"
+
+    profile: bpy.props.StringProperty()
+
+    @classmethod
+    def poll(cls, context):
+        return context.area is not None and context.area.type == 'VIEW_3D'
+
+    def execute(self, context):
+        from .items import is_item
+        prof = bpy.data.objects.get(self.profile) if self.profile else None
+        if prof is None:
+            # 未指定就按选中曲线反查
+            _obj, prof, _kind = selected_curve_profile(context)
+        if prof is None or prof.type != 'CURVE':
+            self.report({'WARNING'}, "没有找到选中曲线使用的轮廓")
+            return {'CANCELLED'}
+        # 设为轮廓面板的活动项，帧编辑器按活动轮廓工作
+        if is_item(prof, 'profile'):
+            scene = context.scene
+            try:
+                names = [o.name for o in bpy.data.objects if o.get('hc_profile')]
+                if prof.name in names:
+                    scene.hc_profile_index = names.index(prof.name)
+            except Exception:
+                pass
+        context.view_layer.objects.active = prof
+        try:
+            prof.select_set(True)
+        except RuntimeError:
+            pass
+        bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT')
+        return {'FINISHED'}
+
+
 classes = (
     CH_OT_profile_edit_window,
     CH_OT_profile_close_window,
+    CH_OT_edit_curve_profile,
     CH_OT_profile_toggle_cyclic,
     CH_OT_profile_apply_bevel,
     CH_OT_haircurve_apply_bevel,
@@ -218,3 +259,51 @@ def register():
 def unregister():
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
+
+
+# ======================= v0.24.7 从选中曲线反查轮廓（临时工作流） =======================
+
+def profile_source(obj):
+    """从选中的曲线对象反查它正在用的轮廓对象，两种来源：
+
+    1) 曲线数据 -> 倒角 -> 物体（bevel_mode='OBJECT' + bevel_object）
+    2) 曲面添加 Curve to Tube 几何节点修改器（Essentials 资产），
+       其 'Profile Object' 输入（Socket_3）指向的物体
+
+    返回 (profile_object, kind)；kind 为 'BEVEL' / 'TUBE' / None。没有轮廓时 (None, None)。
+    """
+    if obj is None or obj.type != 'CURVE':
+        return None, None
+    cu = obj.data
+    # 1) 原生倒角物体
+    if getattr(cu, 'bevel_mode', None) == 'OBJECT' and cu.bevel_object is not None:
+        return cu.bevel_object, 'BEVEL'
+    # 2) Curve to Tube（NODES 修改器，Profile Object 输入）
+    for m in obj.modifiers:
+        if m.type != 'NODES' or m.node_group is None:
+            continue
+        if 'Curve to Tube' not in m.node_group.name:
+            continue
+        for key in ('Socket_3', 'Socket_27'):          # Profile Object / Profile Geometry
+            try:
+                item = m.properties.inputs.bl_rna.properties.get(key)
+            except Exception:
+                item = None
+            if item is None:
+                continue
+            try:
+                val = getattr(m.properties.inputs, key).value
+            except Exception:
+                continue
+            if val is not None and isinstance(val, bpy.types.Object) and val.type == 'CURVE':
+                return val, 'TUBE'
+    return None, None
+
+
+def selected_curve_profile(context):
+    """当前选中的曲线（或活动物体）所用的轮廓对象；找不到返回 (None, None, None)。"""
+    obj = context.active_object
+    if obj is None or obj.type != 'CURVE':
+        obj = next((o for o in context.selected_objects if o.type == 'CURVE'), None)
+    prof, kind = profile_source(obj)
+    return obj, prof, kind
