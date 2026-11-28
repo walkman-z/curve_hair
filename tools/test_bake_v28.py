@@ -1,0 +1,147 @@
+"""v0.28.0 五项改动验证：
+  3) 重复转换覆盖已有网格对象（不新增）
+  4) 转换后原曲线视口+渲染隐藏
+  5) 命名 曲线名_mesh
+  1/2) 标记颜色互不冲突（颜色常量与选中/悬停色不同）
+
+blender -b "D:/tmp/curve.blend" --factory-startup -P tools/test_bake_v28.py
+"""
+import os
+import sys
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(0, os.path.join(ROOT, 'src'))
+
+OUT = os.path.join(ROOT, '_bake_v28.txt')
+L = []
+ok = [0]
+fail = [0]
+
+
+def P(*a):
+    s = ' '.join(str(x) for x in a)
+    print(s)
+    L.append(s)
+
+
+def check(name, cond, extra=''):
+    if cond:
+        ok[0] += 1
+        P('PASS', name, extra)
+    else:
+        fail[0] += 1
+        P('FAIL', name, extra)
+
+
+def main():
+    import bpy
+    import curve_hair
+    curve_hair.register()
+    from curve_hair import marks as MK
+    from curve_hair import profile_frame as PF
+
+    # ================= 1/2) 颜色不冲突 =================
+    pair = lambda a, b: max(abs(x - y) for x, y in zip(a[:3], b[:3]))
+    P('色板: PT', PF.PT[:3], 'HOVER', PF.HOVER[:3],
+      'SELECTED', PF.SELECTED[:3], 'SEAM', PF.SEAM[:3], 'SHARP', PF.SHARP[:3])
+    check('缝合边色 != 锐边色', PF.SEAM[:3] != PF.SHARP[:3])
+    check('锐边色与选中色明显不同', pair(PF.SHARP, PF.SELECTED) > 0.35,
+          f'最大分量差 {pair(PF.SHARP, PF.SELECTED):.2f}')
+    check('锐边色与悬停色明显不同', pair(PF.SHARP, PF.HOVER) > 0.25,
+          f'最大分量差 {pair(PF.SHARP, PF.HOVER):.2f}')
+    check('缝合边色与选中色明显不同', pair(PF.SEAM, PF.SELECTED) > 0.35,
+          f'最大分量差 {pair(PF.SEAM, PF.SELECTED):.2f}')
+    check('缝合边色与普通点色明显不同', pair(PF.SEAM, PF.PT) > 0.4,
+          f'最大分量差 {pair(PF.SEAM, PF.PT):.2f}')
+    check('两标记共存色 BOTH 独立于前两者',
+          PF.BOTH[:3] != PF.SEAM[:3] and PF.BOTH[:3] != PF.SHARP[:3])
+    check('标记环半径比选中环大（可同时看清）', PF.MARK_RING_PX > PF.SEL_RING_PX,
+          f'{PF.MARK_RING_PX} > {PF.SEL_RING_PX}')
+
+    # ================= 找一个带 C&T 的曲线 =================
+    src = None
+    for ob in bpy.data.objects:
+        if ob.type == 'CURVE' and MK.c2t_modifier(ob) is not None:
+            src = ob
+            break
+    check('找到带 C&T 的曲线', src is not None, src.name if src else '')
+    if src is None:
+        return
+    mod = MK.c2t_modifier(src)
+    prof = MK.profile_object_of(mod)
+    n = MK.ring_n_of(mod)
+    MK.set_marks(prof, {1}, {0})
+    P('轮廓', prof.name, '| N =', n)
+
+    # ================= 5) 命名 =================
+    n_obj0 = len(bpy.data.objects)
+    bpy.context.view_layer.objects.active = src
+    src.select_set(True)
+    res = bpy.ops.curve_hair.c2t_bake_marked()
+    check('首次转换 FINISHED', res == {'FINISHED'}, str(res))
+    first = bpy.context.view_layer.objects.active
+    expect = f'{src.name}_mesh'
+    check('命名规则 曲线名_mesh', first is not None and first.name == expect,
+          f'{getattr(first,"name",None)} (期望 {expect})')
+    check('对象数 +1', len(bpy.data.objects) == n_obj0 + 1,
+          f'{n_obj0} -> {len(bpy.data.objects)}')
+
+    # ================= 4) 原曲线隐藏 =================
+    check('原曲线视口隐藏', src.hide_get() is True, f'hide_get={src.hide_get()}')
+    check('原曲线渲染隐藏', src.hide_render is True, f'hide_render={src.hide_render}')
+    check('网格对象可见', first.hide_get() is False)
+
+    # ================= 覆盖行为 =================
+    # 改标记再转一次：应复用同一个对象，不新增
+    MK.set_marks(prof, {0}, {1})
+    bpy.context.view_layer.objects.active = src
+    src.select_set(True)
+    n_obj1 = len(bpy.data.objects)
+    n_mesh1 = len(bpy.data.meshes)
+    res2 = bpy.ops.curve_hair.c2t_bake_marked()
+    check('二次转换 FINISHED', res2 == {'FINISHED'}, str(res2))
+    second = bpy.context.view_layer.objects.active
+    check('覆盖：对象没有新增', len(bpy.data.objects) == n_obj1,
+          f'{n_obj1} -> {len(bpy.data.objects)}')
+    check('覆盖：网格数据也没泄漏', len(bpy.data.meshes) <= n_mesh1,
+          f'{n_mesh1} -> {len(bpy.data.meshes)}')
+    check('覆盖：还是同一个对象', second == first,
+          f'{getattr(second,"name",None)} vs {first.name}')
+    check('覆盖：名字仍是 _mesh', second.name == expect, second.name)
+
+    me = second.data
+    n_sharp = sum(1 for e in me.edges if e.use_edge_sharp)
+    n_seam = sum(1 for e in me.edges if e.use_seam)
+    rings = len(me.vertices) // n
+    P(f'二次结果: 顶点 {len(me.vertices)} 锐边 {n_sharp} 缝合边 {n_seam} 环数 {rings}')
+    check('覆盖后标记按新数据生效 锐边整列', n_sharp == rings - 1,
+          f'{n_sharp} vs {rings - 1}')
+    check('覆盖后标记按新数据生效 缝合边整列', n_seam == rings - 1,
+          f'{n_seam} vs {rings - 1}')
+
+    # 验证标记位置真的换了：第二次是 sharp={1}, seam={0}
+    #   列号 = n-1-点号  →  锐边列 n-2，缝合边列 n-1
+    sharp_cols = {min(e.vertices[0], e.vertices[1]) % n
+                  for e in me.edges if e.use_edge_sharp}
+    seam_cols = {min(e.vertices[0], e.vertices[1]) % n
+                 for e in me.edges if e.use_seam}
+    check('二次转换后锐边列已更新', sharp_cols == {n - 2}, str(sorted(sharp_cols)))
+    check('二次转换后缝合边列已更新', seam_cols == {n - 1}, str(sorted(seam_cols)))
+
+    # 原曲线仍然隐藏
+    check('二次转换后原曲线仍隐藏', src.hide_get() is True and src.hide_render is True)
+
+    curve_hair.unregister()
+
+
+try:
+    main()
+except Exception as e:
+    import traceback
+    P('EXCEPTION', repr(e))
+    P(traceback.format_exc())
+finally:
+    P('')
+    P(f'RESULT {ok[0]} passed, {fail[0]} failed')
+    with open(OUT, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(L))

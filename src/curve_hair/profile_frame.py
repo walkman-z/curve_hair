@@ -45,6 +45,10 @@ PT = (0.89, 0.84, 1.0, 1.0)
 HOVER = (1.0, 0.82, 0.48, 1.0)
 SELECTED = (1.0, 0.60, 0.18, 1.0)
 DRAG = (1.0, 0.60, 0.18, 1.0)
+# 标记色：与选中(橙)/悬停(浅黄)/普通(浅紫)都不冲突
+SEAM = (0.20, 0.85, 0.95, 1.0)      # 青蓝 = 缝合边
+SHARP = (0.95, 0.20, 0.25, 1.0)     # 纯红 = 锐边
+BOTH = (0.70, 1.0, 0.35, 1.0)       # 黄绿 = 两种都标了（异常数据兜底）
 CENTRE = (0.79, 0.72, 1.0, 1.0)
 SEL_RING = (1.0, 1.0, 1.0, 1.0)
 LABEL = (0.80, 0.80, 0.80, 1.0)
@@ -54,6 +58,7 @@ GRID_PX = 1.0
 OUTLINE_PX = 1.5
 RING_PX = 2.0
 SEL_RING_PX = 7.5
+MARK_RING_PX = 9.5          # 标记环半径（比选中环大一圈，两者可同时看清）
 GLUED = (0.37, 0.82, 1.0, 1.0)
 
 # 导航事件：中键转动 / 滚轮缩放 / 小键盘视角 —— 放行给 Blender，
@@ -798,12 +803,26 @@ def _draw_frames():
                 if on_sel:
                     _polyline(region, _ring(px, py, SEL_RING_PX * lw), SEL_RING, RING_PX * lw)
                 col = DRAG if on_drag else SELECTED if on_sel else HOVER if on_hover else PT
-                if i in seam_i:
-                    col = (0.95, 0.35, 0.75, 1.0)      # 洋红 = 缝合边
-                elif i in sharp_i:
-                    col = (0.95, 0.75, 0.30, 1.0)      # 橙黄 = 锐边
+                # 标记点：缝合边=青蓝空心环，锐边=纯红实心，两者都标=黄绿实心+青蓝环
+                # （两类各画各的，不再互相覆盖；形状也不同，一眼可分）
+                is_seam = i in seam_i
+                is_sharp = i in sharp_i
+                if is_seam and is_sharp:
+                    col = BOTH
+                elif is_seam:
+                    col = SEAM
+                elif is_sharp:
+                    col = SHARP
                 _dot(sh, batch_for_shader, px, py,
                      (5.5 if (on_drag or on_hover or on_sel) else 4.5) * lw, col)
+                if is_seam:
+                    _polyline(region, _ring(px, py, MARK_RING_PX * lw), SEAM, RING_PX * lw)
+                if is_sharp:
+                    # 锐边：再加一个方框，和缝合边的圆环区分
+                    r = MARK_RING_PX * lw
+                    _polyline(region, [(px - r, py - r), (px + r, py - r),
+                                       (px + r, py + r), (px - r, py + r), (px - r, py - r)],
+                              SHARP, RING_PX * lw)
             # 帧头标签
             blf.size(0, int(11 * ui))
             blf.color(0, *LABEL)

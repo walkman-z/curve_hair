@@ -18,6 +18,7 @@ import math
 import bpy
 
 MARK_PROP = 'hc_marks'          # 轮廓对象上：{"seam": [i...], "sharp": [i...]}
+BAKED_FROM = 'hc_baked_from'    # 网格对象上：来源曲线名（用于覆盖上一次结果）
 C2T_NAME = 'Curve to Tube'
 
 
@@ -304,11 +305,12 @@ class CH_OT_marks_clear(bpy.types.Operator):
 
 
 class CH_OT_c2t_bake_marked(bpy.types.Operator):
-    """按当前修改器生成新的网格对象，并按轮廓点标记加锐边/缝合边（保留原曲线）"""
+    """生成/更新曲线对应的网格对象，并按轮廓点标记加锐边/缝合边"""
     bl_idname = "curve_hair.c2t_bake_marked"
     bl_label = "转为网格（按标记加边）"
-    bl_description = ("按曲线当前的修改器 / 倒角烘焙出一个【新的网格对象】，原曲线保留；"
-                      "并把轮廓上标记的点的纵向边设为锐边 / 缝合边")
+    bl_description = ("把曲线烘焙成网格对象（名为 曲线名_mesh），原曲线转成隐藏；"
+                      "重复执行会覆盖上一次生成的网格。轮廓上标记的点，其纵向边"
+                      "设为锐边 / 缝合边")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -333,39 +335,70 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
             self.report({'WARNING'}, f"生成网格失败: {e}")
             return {'CANCELLED'}
         if me is None or not me.vertices:
-            self.report({'WARNING'}, "求值结果没有网格（检查 Curve to Tube 是否启用）")
+            self.report({'WARNING'}, "求值结果没有网格（检查 Curve to Tube / 倒角是否启用）")
             return {'CANCELLED'}
-
-        name = f"{src.name}_网格"
-        me.name = name
-        new_obj = bpy.data.objects.new(name, me)
-        new_obj.matrix_world = src.matrix_world.copy()
-        cols = list(src.users_collection) or [context.scene.collection]
-        for c in cols:
-            c.objects.link(new_obj)
 
         ns = nse = hit = total = 0
         if seam or sharp:
             ns, nse, hit, total = mark_longitudinal(me, None, seam, sharp, prof2d)
-            me.update()
 
-        # 选中新对象，方便立刻接编辑
-        for ob in context.view_layer.objects:
+        name = f"{src.name}_mesh"
+        me.name = name
+
+        # 覆盖上一次生成的网格（按对象名，其次按本插件打的来源标记找）
+        old = bpy.data.objects.get(name)
+        if old is None:
+            old = self._find_prev(src)
+        if old is not None and old.type == 'MESH':
+            old_mesh = old.data
+            old.data = me                 # 换数据，保留对象名/矩阵/集合/动画
+            old.matrix_world = src.matrix_world.copy()
+            old[BAKED_FROM] = src.name
+            target = old
+            if old_mesh is not None and old_mesh.users == 0:
+                bpy.data.meshes.remove(old_mesh)
+            reused = True
+        else:
+            target = bpy.data.objects.new(name, me)
+            target.matrix_world = src.matrix_world.copy()
+            target[BAKED_FROM] = src.name
+            for c in (list(src.users_collection) or [context.scene.collection]):
+                c.objects.link(target)
+            reused = False
+
+        me.update()
+
+        # 原曲线：视口与渲染都隐藏
+        src.hide_set(True)
+        src.hide_render = True
+
+        # 选中网格，接着编辑
+        for ob in context.selected_objects:
             ob.select_set(False)
-        new_obj.select_set(True)
-        context.view_layer.objects.active = new_obj
+        target.hide_set(False)
+        target.select_set(True)
+        context.view_layer.objects.active = target
 
+        verb = '已更新' if reused else '已生成'
         if not (seam or sharp):
-            self.report({'INFO'}, f"已生成网格「{new_obj.name}」"
+            self.report({'INFO'}, f"{verb}网格「{target.name}」"
                                   f"（{len(me.vertices)} 顶点；轮廓无标记，未加边）")
         elif hit == 0:
-            self.report({'WARNING'}, f"已生成网格「{new_obj.name}」，但没找到纵向边，"
+            self.report({'WARNING'}, f"{verb}网格「{target.name}」，但没找到纵向边，"
                                      f"没能加边（{len(me.vertices)} 顶点）")
         else:
-            self.report({'INFO'}, f"已生成网格「{new_obj.name}」："
+            self.report({'INFO'}, f"{verb}网格「{target.name}」："
                                   f"锐边 {ns} 条、缝合边 {nse} 条"
                                   f"（命中 {hit}/{total} 列，{len(me.vertices)} 顶点）")
         return {'FINISHED'}
+
+    @staticmethod
+    def _find_prev(src):
+        """找上一次由该曲线生成、但已被重命名的网格对象。"""
+        for ob in bpy.data.objects:
+            if ob.type == 'MESH' and ob.get(BAKED_FROM) == src.name:
+                return ob
+        return None
 
 
 # ---------------------------------------------------------------- 菜单追加项

@@ -410,7 +410,8 @@ class CH_PT_main(bpy.types.Panel):
                                f"缝合 {len(seam)} 点 / 锐边 {len(sharp)} 点")
                 box.operator("curve_hair.c2t_bake_marked",
                              text="转为网格（加锐边/缝合边）", icon='MOD_MESHDEFORM')
-                box.label(text="也可在 物体 > 转换为 子菜单里调用；原曲线会保留", icon='INFO')
+                box.label(text=f"生成「{act.name}_mesh」，原曲线自动隐藏；再次执行会覆盖",
+                          icon='INFO')
 
 
 classes = (
