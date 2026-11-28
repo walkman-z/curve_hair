@@ -107,17 +107,21 @@ def remap_after_delete(obj, deleted):
 def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d):
     """给轮廓标记点对应的【纵向边列】加锐边/缝合边。
 
-    实测（Blender 5.2）：
-      - Curve to Tube：顶点严格 v = i*n + j（i=环号, j=轮廓点号, n=轮廓点数），
-        且 j 与轮廓点号【反序】：j = n - 1 - 轮廓点号；封盖复用环顶点、不加点。
-      - 原生倒角 + 封盖：会把首尾环的顶点【整份复制】一份当盖子，排在主体前面，
-        所以主体区有个起始偏移 base，且封盖复制点之间的边长度为零。
-    两种情况都能用同一条判据：
-      纵向边的顶点索引差恰好为 n（横向边差 1 或 n-1）。
-    于是：
-      base   = 所有纵边里较小的那个端点索引的最小值
-      列号   = (min(a, b) - base) % n
-      轮廓点号 = n - 1 - 列号
+    两条判据并用（v0.29.0 起）：
+
+    1) 索引法（主）：实测（Blender 5.2）
+       - Curve to Tube：顶点严格 v = i*n + j（i=环号, j=轮廓点号, n=轮廓点数），
+         j 与轮廓点号【反序】：j = n - 1 - 轮廓点号；封盖复用环顶点、不加点。
+       - 原生倒角 + 封盖：把首尾环的顶点整份复制一份当盖子，排在主体前面，
+         所以主体区有起始偏移 base，且封盖复制点之间是零长度边。
+       纵向边顶点索引差恰好为 n（横向边差 1 或 n-1）。
+         列号 = (min(a,b) - base) % n，点号 = n - 1 - 列号
+
+    2) UV 法（补漏）：Curve to Tube / 倒角都会输出 UV，
+       U 沿曲线、V 绕截面。纵向边两端 V 相同、U 不同；横向边相反。
+       实测 V = j/n（j=0 显示为 1.0），故 列号 = round(V * n) % n。
+       镜像修改器合并/裁切顶点后，索引差不再成立（实测 24 顶点合并成 15，
+       索引法漏掉 3 条纵边），但 UV 依旧完整，用它补齐。
 
     polyline 参数保留但不再使用（早期几何推断方案遗留）。
     返回 (锐边数, 缝合边数, 命中列数, 总列数)。
@@ -134,34 +138,193 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d):
         e.use_edge_sharp = False
         e.use_seam = False
 
-    # 找纵边：索引差恰好 n，且不是封盖复制点之间的零长度边
-    verts = []
+    co = [v.co for v in me.vertices]        # 缓存，避免逐边取属性
+
+    # ---- 判据 1：索引差 == n，且不是封盖复制点之间的零长度边
+    idx_verts = []
     for e in me.edges:
         a, b = e.vertices
         if abs(a - b) != n:
             continue
-        if (me.vertices[a].co - me.vertices[b].co).length < 1e-6:
+        if (co[a] - co[b]).length < 1e-6:
             continue
-        verts.append((e, min(a, b)))
-    if not verts:
+        idx_verts.append((e, min(a, b)))
+
+    # ---- 判据 2：UV 纵向边（两端 V 相同、U 不同）
+    vmap = _uv_vertex_map(me)
+    uv_verts = _uv_vertical_edges(me, vmap)
+    if not idx_verts and not uv_verts:
         return 0, 0, 0, 0
-    base = min(m for _e, m in verts)
+
+    # ---- 建立 V → 列号 对照表，以索引法为准（它能精确处理不均匀的 V）
+    v_to_col = {}
+    if idx_verts:
+        base = min(m for _e, m in idx_verts)
+        for e, m in idx_verts:
+            v = _edge_v(vmap, e)
+            if v is None:
+                continue
+            col = (m - base) % n
+            cnt = v_to_col.setdefault(v, {})
+            cnt[col] = cnt.get(col, 0) + 1
+        v_to_col = {v: max(c, key=c.get) for v, c in v_to_col.items()}
+
+    # ---- 合并两组边：edge.index -> 列号
+    edge_col = {}
+    if idx_verts:
+        base = min(m for _e, m in idx_verts)
+        for e, m in idx_verts:
+            edge_col[e.index] = (m - base) % n
+    uv_only = 0
+    if uv_verts:
+        # 安全阀：只有 UV 法与索引法在重叠部分完全吻合时，才采信 UV 补漏。
+        # 倒角封盖的复制顶点 UV 是退化的（同一 V 出现在多处），那种情况下
+        # UV 法会把非纵边也算进来——此时宁可不补，也不能标错。
+        trusted = True
+        if idx_verts:
+            agree = total_overlap = 0
+            for e, v in uv_verts:
+                if e.index not in edge_col:
+                    continue
+                total_overlap += 1
+                if round(v * n) % n == edge_col[e.index]:
+                    agree += 1
+            trusted = total_overlap > 0 and agree == total_overlap
+        else:
+            # 没有索引法结果作对照时，用"每列边数应大致相等"来判可信：
+            # 退化 UV 会让某些列异常膨胀。
+            per_col = {}
+            for _e, v in uv_verts:
+                c = round(v * n) % n
+                per_col[c] = per_col.get(c, 0) + 1
+            if per_col:
+                lo, hi = min(per_col.values()), max(per_col.values())
+                trusted = hi <= max(2, lo * 2)
+        if trusted:
+            for e, v in uv_verts:
+                if e.index in edge_col:
+                    continue                    # 索引法已覆盖，以它为准
+                col = v_to_col.get(v)
+                if col is None:
+                    # 索引法没给出该 V 的列：按 V = j/n 的规律推算
+                    col = int(round(v * n)) % n
+                edge_col[e.index] = col
+                uv_only += 1
+
+    col_to_edge = {}
+    for e in me.edges:
+        if e.index in edge_col:
+            col_to_edge.setdefault(edge_col[e.index], []).append(e)
 
     n_sharp = n_seam = 0
     hit_cols = set()
-    for e, m in verts:
-        col = (m - base) % n
+    for col, edges in col_to_edge.items():
         prof_idx = n - 1 - col
         # 两类标记独立判断，同一个点可以同时是锐边和缝合边
         if prof_idx in sharp_idx:
-            e.use_edge_sharp = True
-            n_sharp += 1
+            for e in edges:
+                e.use_edge_sharp = True
+                n_sharp += 1
             hit_cols.add(col)
         if prof_idx in seam_idx:
-            e.use_seam = True
-            n_seam += 1
+            for e in edges:
+                e.use_seam = True
+                n_seam += 1
             hit_cols.add(col)
     return n_sharp, n_seam, len(hit_cols), n
+
+
+def _uv_vertex_map(me):
+    """vertex_index -> (u, v)。没有 UV 时返回空字典。"""
+    if not me.uv_layers:
+        return {}
+    uvl = me.uv_layers[0].data
+    m = {}
+    for loop in me.loops:
+        vi = loop.vertex_index
+        if vi not in m:
+            uv = uvl[loop.index].uv
+            m[vi] = (uv[0], uv[1])
+    return m
+
+
+def _edge_v(vmap, edge):
+    """边的 V 参数（第一端点的 UV.V，4 位小数）。无 UV 返回 None。"""
+    uv = vmap.get(edge.vertices[0])
+    return None if uv is None else round(uv[1], 4)
+
+
+def _uv_vertical_edges(me, vmap, model_dir=None):
+    """用 UV 找纵向边：两端 V 相同、U 不同。
+
+    不受顶点顺序 / 镜像合并影响（实测镜像 merge 后索引法漏边，UV 仍完整）。
+
+    封盖边（倒角 use_fill_caps）的 V 也相同、U 也不同，会把非纵边混进来。
+    实测它们的几何特征很干净：真纵边沿曲线方向（dZ=0.5, 截面内 dXY=0），
+    封盖边躺在截面上（dZ=0）。所以再加一条几何一致性判据：
+      边的方向必须在"曲线主方向"上有分量（默认 Z，可用 model_dir 指定）。
+
+    没有 UV 时返回空列表。
+    """
+    if not vmap:
+        return []
+    d = model_dir
+    if d is None:
+        d = _dominant_dir(me)
+    out = []
+    for e in me.edges:
+        a, b = e.vertices
+        ua = vmap.get(a)
+        ub = vmap.get(b)
+        if ua is None or ub is None:
+            continue
+        if abs(ua[1] - ub[1]) >= 1e-3:
+            continue
+        if abs(ua[0] - ub[0]) <= 1e-5:
+            continue
+        if d is not None:
+            va = me.vertices[a].co
+            vb = me.vertices[b].co
+            delta = vb - va
+            if delta.length < 1e-9:
+                continue
+            # 边方向与主方向的夹角要小（|cos| > 0.7，允许弯曲/倾斜）
+            if abs(delta.normalized().dot(d)) < 0.7:
+                continue
+        out.append((e, round(ua[1], 4)))
+    return out
+
+
+def _dominant_dir(me):
+    """网格沿曲线的主方向：用最长的若干条边的平均方向估计。
+
+    不能用全部边平均——横向边数量多且方向互相抵消，会污染结果（实测镜像后
+    会偏成斜向，导致纵边被误判为非纵边）。纵向边通常是最长的一批，取长的。
+    """
+    edges = []
+    for e in me.edges:
+        a, b = e.vertices
+        delta = me.vertices[b].co - me.vertices[a].co
+        ln = delta.length
+        if ln < 1e-6:
+            continue
+        edges.append((ln, delta / ln))
+    if not edges:
+        return None
+    # 取最长的 20%（至少 3 条）作为"主方向样本"
+    edges.sort(key=lambda t: -t[0])
+    take = max(3, len(edges) // 5)
+    acc = None
+    for _ln, n in edges[:take]:
+        if acc is None:
+            acc = n.copy()
+        elif acc.dot(n) > 0:
+            acc += n
+        else:
+            acc -= n
+    if acc is None or acc.length < 1e-6:
+        return None
+    return acc.normalized()
 
 
 # ---------------------------------------------------------------- Curve to Tube 参数
