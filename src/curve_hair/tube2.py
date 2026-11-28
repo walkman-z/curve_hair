@@ -39,6 +39,7 @@ P_PTS_TIP = 'hc2_pts_tip'      # 内置梢部轮廓点列（JSON，同上）
 P_MESH = 'hc2_mesh'            # 子网格对象名
 P_TAG = 'hc2_tube'             # 源曲线标记：这是两段轮廓管型
 P_MESH_TAG = 'hc2_tube_mesh'   # 子网格标记：它属于哪条曲线
+TAG_BOUND = 'hc2_is_bound'     # 绑标记（HairCurveToolkit 的 TAG_BOUND 同款）
 
 # 内置默认轮廓（不依赖外部对象）：头尾同一个形状，用户自己改成不同的
 # 矩形 4 点，按逆时针；数值为半宽/半厚
@@ -448,8 +449,8 @@ def _signature(curve, dg, pr):
            len(tpts), tuple(round(c, 5) for p in tpts[:3] for c in p),
            tuple(pr[k] for k in (P_SCALE, P_RINGS, P_RESAMPLE, P_RS_MODE,
                                  P_RS_COUNT, P_RS_LENGTH, P_RS_SCALE, P_RADIUS, P_TWIST)),
-           # 曲线自身变换（顶点写成世界坐标，所以变换变了也要重建）
-           tuple(round(v, 5) for row in curve.matrix_world for v in row))
+           # 曲线自身的 use_path（影响子对象排布）
+           bool(curve.data.use_path))
     return chains, sig
 
 
@@ -501,10 +502,9 @@ def rebuild(curve, dg=None, force=False):
         faces.extend([[i + base for i in fc] for fc in f])
     if not verts:
         return _child_of(curve, pr)
-    # 顶点写成【世界坐标】：子网格不 parent，留在原点即正确位置；
-    # 曲线的位移/旋转/缩放也一并烘进来（每次重建都重算）。
-    M = curve.matrix_world
-    verts = [tuple(M @ __import__('mathutils').Vector(v)) for v in verts]
+    # 顶点写【局部坐标】：子网格已挂成曲线的子对象，父级变换（位移/旋转/
+    # 缩放）由 Blender 自动应用，顶点只需曲线局部空间的坐标。
+    pass
     child = _child_of(curve, pr, create=True)
     me = child.data
     me.clear_geometry()
@@ -539,15 +539,62 @@ def _child_of(curve, pr=None, create=False):
     child[P_MESH_TAG] = curve.name
     cols = curve.users_collection
     (cols[0] if cols else bpy.context.scene.collection).objects.link(child)
-    # 防误选（视口里选不中）；不设 parent——
-    # 实测某些 .blend 里给子对象设 parent 会异常改写 matrix_world，
-    # 把曲线首控制点写成对象的平移，导致网格整体偏移。
-    # 顶点直接按【世界坐标】写入（见 rebuild），于是本对象始终留在原点是正确的。
+    # 防误操作 + 子对象绑定（HairCurveToolkit 的 _bind_mesh_to_hair 同款：
+    # parent = hair，matrix_parent_inverse / matrix_basis 全设 Identity）
     child.hide_select = True
-    child.matrix_basis.identity()
-    child.location = (0.0, 0.0, 0.0)
+    _bind_to_curve(child, curve)
     curve[P_MESH] = child.name
     return child
+
+
+def _bound_child(curve):
+    """反查绑定到这条曲线的子网格（HCT 的 _bound_mesh）。"""
+    for ob in bpy.data.objects:
+        if ob.get(TAG_BOUND) and ob.get(P_MESH_TAG) == curve.name:
+            return ob
+    name = curve.get(P_MESH)
+    ob = bpy.data.objects.get(name) if name else None
+    return ob if (ob is not None and ob.type == 'MESH') else None
+
+
+def _unbind(child):
+    """解除绑定（HCT 的 _unbind_mesh）：先断开 parent 再删。"""
+    if child is None:
+        return
+    try:
+        child.parent = None
+    except Exception:
+        pass
+    try:
+        if TAG_BOUND in child.keys():
+            del child[TAG_BOUND]
+    except Exception:
+        pass
+
+
+def _bind_to_curve(child, curve):
+    """把子网格挂成曲线的子对象。
+
+    关键防护：曲线数据的 use_path（路径动画）开着时，Blender 会把子对象
+    摆到路径上的位置（实测 matrix_world 被改写成路径某点坐标 → 网格整体偏移，
+    且任何 Identity/补偿都会被每帧覆盖）。所以绑定时关掉它并提示。
+    """
+    was_path = bool(curve.data.use_path)
+    if was_path:
+        curve.data.use_path = False
+        print(f'[curve_hair] 已关闭 {curve.name} 的路径动画（use_path）：'
+              f'它会让管型子网格偏离曲线。如需保留请告知。')
+    try:
+        child.parent = curve
+        child.matrix_parent_inverse.identity()
+        child.matrix_basis.identity()
+        child.location = (0.0, 0.0, 0.0)
+        child.rotation_euler = (0.0, 0.0, 0.0)
+        child.scale = (1.0, 1.0, 1.0)
+        child[TAG_BOUND] = True
+    finally:
+        if was_path:
+            curve.data.use_path = False      # 保持关闭：开着就会偏移
 
 
 def detach(curve):
@@ -555,6 +602,7 @@ def detach(curve):
     pr = params(curve)
     child = bpy.data.objects.get(pr.get(P_MESH, '') or '')
     if child is not None:
+        _unbind(child)
         me = child.data
         bpy.data.objects.remove(child, do_unlink=True)
         if me.users == 0:
@@ -603,6 +651,7 @@ def _flush():
         for ob in list(bpy.data.objects):
             owner = ob.get(P_MESH_TAG)
             if owner and bpy.data.objects.get(owner) is None:
+                _unbind(ob)
                 me = ob.data
                 bpy.data.objects.remove(ob, do_unlink=True)
                 if me is not None and me.users == 0:

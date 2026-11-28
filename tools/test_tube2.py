@@ -219,13 +219,16 @@ def main():
     check('tilt=45° 旋转截面', (max(xs) - min(xs)) > 0.07)
 
     # ===== 曲线变换传递到网格（顶点写成世界坐标，重建后应放大）=====
+    w_before_w = (ch3.matrix_world @ ch3.data.vertices[0].co).x
     v_before = ch3.data.vertices[0].co.copy()
     hc3.scale = (2.0, 2.0, 2.0)
     T._cache.pop(hc3.name, None)
     T.rebuild(hc3, force=True)
     bpy.context.view_layer.update()
     v_after = ch3.data.vertices[0].co.copy()
-    check('曲线缩放传递到网格', abs(v_after.x - v_before.x * 2) < 0.01)
+    # 子对象绑定后：顶点是父级局部坐标不变，但世界坐标随父级缩放
+    w_after = (ch3.matrix_world @ ch3.data.vertices[0].co).x
+    check('曲线缩放传递到网格', abs(w_after - w_before_w * 2) < 0.02)
     hc3.scale = (1.0, 1.0, 1.0)
     T._cache.pop(hc3.name, None)
     T.rebuild(hc3, force=True)
