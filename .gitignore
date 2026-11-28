@@ -2,3 +2,4 @@ dist/
 __pycache__/
 *.pyc
 HairMesh-CN/
+_marks_dump.txt
