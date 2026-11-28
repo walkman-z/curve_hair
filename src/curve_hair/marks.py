@@ -371,6 +371,12 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
 
         me.update()
 
+        # 平滑着色（shade_smooth）。锐边标记仍然生效：Blender 会按 use_edge_sharp
+        # 在平滑着色下保留硬边，这正是这个功能的意义。
+        if me.polygons:
+            me.polygons.foreach_set('use_smooth', [True] * len(me.polygons))
+            me.update()
+
         # 原曲线：视口与渲染都隐藏
         src.hide_set(True)
         src.hide_render = True

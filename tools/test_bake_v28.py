@@ -147,6 +147,23 @@ def main():
     check('同一点双标记：同一条边两者兼有', len(both_edge) == rings2 - 1,
           f'{len(both_edge)} vs {rings2-1}')
 
+    # ================= 平滑着色 =================
+    bpy.context.view_layer.objects.active = src
+    src.select_set(True)
+    MK.set_marks(prof, {1}, {0})
+    bpy.ops.curve_hair.c2t_bake_marked()
+    sm = bpy.context.view_layer.objects.active.data
+    n_poly = len(sm.polygons)
+    n_smooth = sum(1 for p in sm.polygons if p.use_smooth)
+    P(f'平滑着色: {n_smooth}/{n_poly} 个面 use_smooth=True')
+    check('所有面都是平滑着色', n_poly > 0 and n_smooth == n_poly, f'{n_smooth}/{n_poly}')
+    # 平滑之后锐边标记仍在
+    n_sharp3 = sum(1 for e in sm.edges if e.use_edge_sharp)
+    n_seam3 = sum(1 for e in sm.edges if e.use_seam)
+    rings3 = len(sm.vertices) // n
+    check('平滑后锐边仍整列', n_sharp3 == rings3 - 1, f'{n_sharp3} vs {rings3-1}')
+    check('平滑后缝合边仍整列', n_seam3 == rings3 - 1, f'{n_seam3} vs {rings3-1}')
+
     curve_hair.unregister()
 
 
