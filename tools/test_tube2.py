@@ -140,6 +140,47 @@ def main():
     check('Scale 2.0 截面放大一倍', abs(w2 - 0.04) < 0.01 and abs(h2 - 0.16) < 0.02)
     hair[T.P_SCALE] = 1.0
 
+    # ===== 多 spline（分离/合并场景）=====
+    multi = bpy.data.curves.new('多股', 'CURVE')
+    multi.dimensions = '3D'
+    for k in range(3):
+        sp = multi.splines.new('POLY')
+        sp.points.add(3)
+        for i in range(4):
+            sp.points[i].co = (k * 0.3, 0.0, i * 0.2, 1.0)
+    mob = bpy.data.objects.new('多股', multi)
+    bpy.context.scene.collection.objects.link(mob)
+    dg2 = bpy.context.evaluated_depsgraph_get()
+    chains = T._ordered_curve_chains(mob, dg2)
+    check('3 条 spline → 3 条链', len(chains) == 3)
+    check('每条链 4 点', all(len(c) == 4 for c in chains))
+
+    mob[T.P_TAG] = True
+    mob[T.P_ROOT] = ''
+    mob[T.P_TIP] = ''
+    for kk, vv in T.DEFAULTS.items():
+        mob[kk] = vv
+    T._cache.pop(mob.name, None)
+    child2 = T.rebuild(mob, force=True)
+    check('多 spline 子网格已建', child2 is not None)
+    if child2 is not None:
+        exp = 3 * mob.get(T.P_RS_COUNT) * mob.get(T.P_RINGS)
+        check(f'多 spline 顶点数 = 3*{mob.get(T.P_RS_COUNT)}*{mob.get(T.P_RINGS)}',
+              len(child2.data.vertices) == exp)
+
+    # 内置默认轮廓（无外部对象）也有形状
+    check('内置默认根部窄厚', abs(T.DEFAULT_ROOT[1][0] * 2 - 0.024) < 1e-6)
+    check('内置默认梢部宽平', T.DEFAULT_TIP[1][0] > T.DEFAULT_ROOT[1][0])
+
+    # 链条数量变化（合并/拆分 spline）→ 重建签名变化
+    sig_before = T._signature(mob, bpy.context.evaluated_depsgraph_get(), T.params(mob))[1]
+    sp4 = multi.splines.new('POLY')
+    sp4.points.add(3)
+    for i in range(4):
+        sp4.points[i].co = (1.0, 0.0, i * 0.2, 1.0)
+    sig_after = T._signature(mob, bpy.context.evaluated_depsgraph_get(), T.params(mob))[1]
+    check('新增 spline 使签名变化（会触发重建）', sig_before != sig_after)
+
     # ===== 烘焙 =====
     hair_name = hair.name
     child_name = child.name

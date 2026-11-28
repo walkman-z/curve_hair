@@ -38,6 +38,11 @@ P_MESH = 'hc2_mesh'            # 子网格对象名
 P_TAG = 'hc2_tube'             # 源曲线标记：这是两段轮廓管型
 P_MESH_TAG = 'hc2_tube_mesh'   # 子网格标记：它属于哪条曲线
 
+# 内置默认轮廓（不依赖外部对象）：根部窄而厚 → 梢部宽而平
+# 矩形 4 点，按逆时针；数值为半宽/半厚
+DEFAULT_ROOT = [(-0.012, -0.040), (0.012, -0.040), (0.012, 0.040), (-0.012, 0.040)]
+DEFAULT_TIP = [(-0.080, -0.005), (0.080, -0.005), (0.080, 0.005), (-0.080, 0.005)]
+
 DEFAULTS = {
     P_SCALE: 1.0,
     P_RINGS: 12,
@@ -236,8 +241,22 @@ def sweep(points, root2d, tip2d, ring_count, scale=1.0,
 
 # =============================================================== Blender 侧
 
-def _ordered_curve_points(obj, dg):
-    """沿曲线路径有序的采样点（用求值后的 mesh：POLY 精确、NURBS/BEZIER 已细分）。"""
+def _walk_chain(adj, start):
+    """从 start 沿边走到端点，返回有序顶点索引。"""
+    order, seen = [start], {start}
+    cur = start
+    while True:
+        nxt = next((v for v in adj.get(cur, ()) if v not in seen), None)
+        if nxt is None:
+            return order
+        order.append(nxt)
+        seen.add(nxt)
+        cur = nxt
+
+
+def _ordered_curve_chains(obj, dg):
+    """沿曲线路径有序的采样点，按 spline 拆分（多 spline / spline 分离合并都支持）。
+    返回 [[(x,y,z), ...], ...]——每个连通分量（=一条 spline）一条链。"""
     try:
         ev = obj.evaluated_get(dg)
         me = ev.to_mesh()
@@ -246,29 +265,43 @@ def _ordered_curve_points(obj, dg):
     try:
         if me is None or not me.vertices:
             return []
-        # 顺着边把顶点串成路径（单条样条：按边连接顺序走）
         adj = {}
         for e in me.edges:
             a, b = e.vertices
             adj.setdefault(a, []).append(b)
             adj.setdefault(b, []).append(a)
-        start = next((v for v, n in adj.items() if len(n) == 1), 0)
-        order, seen = [start], {start}
-        cur = start
-        while True:
-            nxt = next((v for v in adj.get(cur, ()) if v not in seen), None)
-            if nxt is None:
-                break
-            order.append(nxt)
-            seen.add(nxt)
-            cur = nxt
-        pts = [(me.vertices[i].co.x, me.vertices[i].co.y, me.vertices[i].co.z) for i in order]
-        return pts
+        # 连通分量（一个 spline = 一条链；曲线闭合时无端点，从任意点起走完一圈）
+        seen, chains = set(), []
+        for v in adj:
+            if v in seen:
+                continue
+            stack, comp = [v], []
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                comp.append(cur)
+                stack.extend(adj.get(cur, ()))
+            if len(comp) < 2:
+                continue
+            cset = set(comp)
+            start = next((x for x in comp if len([n for n in adj.get(x, ()) if n in cset]) == 1), comp[0])
+            order = _walk_chain(adj, start)
+            chains.append([(me.vertices[i].co.x, me.vertices[i].co.y, me.vertices[i].co.z)
+                           for i in order])
+        return chains
     finally:
         try:
             ev.to_mesh_clear()
         except Exception:
             pass
+
+
+def _ordered_curve_points(obj, dg):
+    """兼容单链调用：返回第一条链。"""
+    ch = _ordered_curve_chains(obj, dg)
+    return ch[0] if ch else []
 
 
 def _profile_points(obj, dg):
@@ -305,20 +338,22 @@ def _radii_along(obj, count):
 
 
 def _signature(curve, dg, pr):
-    """重建判定签名：曲线点、轮廓点、参数。"""
-    pts = _ordered_curve_points(curve, dg)
-    root = bpy.data.objects.get(pr[P_ROOT])
-    tip = bpy.data.objects.get(pr[P_TIP])
-    rpts = _profile_points(root, dg)
-    tpts = _profile_points(tip, dg)
-    sig = (len(pts),
-           tuple(round(c, 5) for p in pts[:3] for c in p),
-           tuple(round(c, 5) for p in pts[-3:] for c in p),
+    """重建判定签名：每条链的点、轮廓点、参数。"""
+    chains = _ordered_curve_chains(curve, dg)
+    root = bpy.data.objects.get(pr[P_ROOT]) if pr[P_ROOT] else None
+    tip = bpy.data.objects.get(pr[P_TIP]) if pr[P_TIP] else None
+    rpts = _profile_points(root, dg) if root is not None else list(DEFAULT_ROOT)
+    tpts = _profile_points(tip, dg) if tip is not None else list(DEFAULT_TIP)
+    chain_sig = tuple(
+        (len(ch), tuple(round(c, 5) for p in ch[:2] for c in p),
+         tuple(round(c, 5) for p in ch[-2:] for c in p))
+        for ch in chains)
+    sig = (chain_sig,
            len(rpts), tuple(round(c, 5) for p in rpts[:3] for c in p),
            len(tpts), tuple(round(c, 5) for p in tpts[:3] for c in p),
            tuple(pr[k] for k in (P_SCALE, P_RINGS, P_RESAMPLE, P_RS_MODE,
                                  P_RS_COUNT, P_RS_LENGTH, P_RS_SCALE, P_RADIUS, P_TWIST)))
-    return pts, sig
+    return chains, sig
 
 
 _cache = {}       # curve 名 -> 上次签名
@@ -330,33 +365,41 @@ def rebuild(curve, dg=None, force=False):
         return None
     dg = dg or bpy.context.evaluated_depsgraph_get()
     pr = params(curve)
-    pts, sig = _signature(curve, dg, pr)
+    chains, sig = _signature(curve, dg, pr)
     if not force and _cache.get(curve.name) == sig:
         return _child_of(curve, pr)
     _cache[curve.name] = sig
-    root = bpy.data.objects.get(pr[P_ROOT])
-    tip = bpy.data.objects.get(pr[P_TIP])
-    rpts = _profile_points(root, dg)
-    tpts = _profile_points(tip, dg)
-    if len(pts) < 2 or len(rpts) < 3:
-        return _child_of(curve, pr)
+    root = bpy.data.objects.get(pr[P_ROOT]) if pr[P_ROOT] else None
+    tip = bpy.data.objects.get(pr[P_TIP]) if pr[P_TIP] else None
+    rpts = _profile_points(root, dg) if root is not None else list(DEFAULT_ROOT)
+    tpts = _profile_points(tip, dg) if tip is not None else list(DEFAULT_TIP)
+    if len(rpts) < 3:
+        rpts = list(DEFAULT_ROOT)
     if len(tpts) < 3:
-        tpts = rpts                       # 只设了根部：退化成单轮廓
-    # Resample（对齐 C&T）
-    k = len(pts)
-    if pr[P_RESAMPLE]:
-        if pr[P_RS_MODE] == 'COUNT':
-            k = max(2, int(pr[P_RS_COUNT]))
-        else:
-            length = max(1e-4, float(pr[P_RS_LENGTH]))
-            k = max(2, int(poly_length(pts) / length) + 1)
-        pts = resample_polyline(pts, k)
-    radii = _radii_along(curve, len(pts)) if pr[P_RADIUS] else None
+        tpts = list(DEFAULT_TIP)
     rings = max(3, int(pr[P_RINGS]))
-    verts, faces = sweep(pts, rpts, tpts, rings,
-                         scale=float(pr[P_SCALE]),
-                         radii=[r * pr[P_RS_SCALE] for r in radii] if radii else None,
-                         twist_deg=float(pr[P_TWIST]))
+    verts, faces = [], []
+    for pts in chains:
+        if len(pts) < 2:
+            continue
+        # Resample（对齐 C&T）
+        if pr[P_RESAMPLE]:
+            if pr[P_RS_MODE] == 'COUNT':
+                k = max(2, int(pr[P_RS_COUNT]))
+            else:
+                length = max(1e-4, float(pr[P_RS_LENGTH]))
+                k = max(2, int(poly_length(pts) / length) + 1)
+            pts = resample_polyline(pts, k)
+        radii = _radii_along(curve, len(pts)) if pr[P_RADIUS] else None
+        v, f = sweep(pts, rpts, tpts, rings,
+                     scale=float(pr[P_SCALE]),
+                     radii=[r * pr[P_RS_SCALE] for r in radii] if radii else None,
+                     twist_deg=float(pr[P_TWIST]))
+        if not v:
+            continue
+        base = len(verts)
+        verts.extend(v)
+        faces.extend([[i + base for i in fc] for fc in f])
     if not verts:
         return _child_of(curve, pr)
     child = _child_of(curve, pr, create=True)
@@ -452,14 +495,11 @@ class CH_OT_hair2_add(bpy.types.Operator):
         if root is None:
             from .items import active_item, is_item
             cand = active_item(context, 'profile')
-            root = cand if is_item(cand, 'profile') else None
-        if root is None:
-            self.report({'WARNING'}, "请先指定根部轮廓（或先在轮廓面板选一条轮廓）")
-            return {'CANCELLED'}
+            root = cand if is_item(cand, 'profile') else None      # 也允许 None → 用内置默认
         tip = bpy.data.objects.get(self.tip) if self.tip else root
         curve[P_TAG] = True
-        curve[P_ROOT] = root.name
-        curve[P_TIP] = tip.name
+        curve[P_ROOT] = root.name if root is not None else ''
+        curve[P_TIP] = tip.name if tip is not None else ''
         for k, v in DEFAULTS.items():
             if k not in curve:
                 curve[k] = v

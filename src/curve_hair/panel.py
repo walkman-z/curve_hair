@@ -285,11 +285,13 @@ class CH_PT_main(bpy.types.Panel):
             pr = T2.params(act)
             col2 = box.column(align=True)
             r = col2.row()
-            r.label(text=f"根：{pr[T2.P_ROOT] or '（无）'}")
-            r.operator("curve_hair.edit_curve_profile", text="编辑", icon='CURVE_DATA').profile = pr[T2.P_ROOT]
+            r.label(text=f"根：{pr[T2.P_ROOT] or '内置默认（窄厚）'}")
+            if pr[T2.P_ROOT]:
+                r.operator("curve_hair.edit_curve_profile", text="编辑", icon='CURVE_DATA').profile = pr[T2.P_ROOT]
             r = col2.row()
-            r.label(text=f"梢：{pr[T2.P_TIP] or '（无）'}")
-            r.operator("curve_hair.edit_curve_profile", text="编辑", icon='CURVE_DATA').profile = pr[T2.P_TIP]
+            r.label(text=f"梢：{pr[T2.P_TIP] or '内置默认（宽平）'}")
+            if pr[T2.P_TIP]:
+                r.operator("curve_hair.edit_curve_profile", text="编辑", icon='CURVE_DATA').profile = pr[T2.P_TIP]
             box.prop(act, f'["{T2.P_SCALE}"]', text="Scale")
             box.prop(act, f'["{T2.P_RINGS}"]', text="Profile Resolution")
             box.prop(act, f'["{T2.P_SMOOTH}"]', text="Shade Smooth")
