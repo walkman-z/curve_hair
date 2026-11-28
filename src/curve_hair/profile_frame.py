@@ -35,17 +35,26 @@ MARGIN_PX = 48.0       # 帧底距视口底
 GAP_PX = 14.0          # 帧间距
 MIN_POINTS = 3         # 每条 spline 最少点数
 
-BG = (0.12, 0.13, 0.15, 0.92)
-BORDER = (0.55, 0.57, 0.60, 1.0)
-GRID = (0.25, 0.27, 0.30, 1.0)
-AXIS = (0.42, 0.45, 0.50, 1.0)
-LINE = (0.75, 0.72, 0.68, 1.0)
-FILL = (0.30, 0.55, 0.50, 0.25)
-PT = (0.85, 0.85, 0.85, 1.0)
-HOVER = (1.0, 0.85, 0.4, 1.0)
-SELECTED = (0.45, 0.95, 0.35, 1.0)
-DRAG = (0.95, 0.45, 0.2, 1.0)
-LABEL = (0.8, 0.8, 0.8, 1.0)
+BG = (0.10, 0.10, 0.10, 0.92)
+BORDER = (0.23, 0.23, 0.23, 1.0)
+GRID = (0.17, 0.17, 0.17, 1.0)
+AXIS = (0.29, 0.29, 0.29, 1.0)
+LINE = (0.73, 0.64, 1.0, 1.0)
+FILL = (0.56, 0.47, 0.88, 0.28)
+PT = (0.89, 0.84, 1.0, 1.0)
+HOVER = (1.0, 0.82, 0.48, 1.0)
+SELECTED = (1.0, 0.60, 0.18, 1.0)
+DRAG = (1.0, 0.60, 0.18, 1.0)
+CENTRE = (0.79, 0.72, 1.0, 1.0)
+SEL_RING = (1.0, 1.0, 1.0, 1.0)
+LABEL = (0.80, 0.80, 0.80, 1.0)
+
+# 线宽/环半径（逻辑像素，随 UI scale）
+GRID_PX = 1.0
+OUTLINE_PX = 1.5
+RING_PX = 2.0
+SEL_RING_PX = 7.5
+GLUED = (0.37, 0.82, 1.0, 1.0)
 
 HEADER = "HairCurve 轮廓帧编辑器"
 KEYS = (
@@ -471,6 +480,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                     self.sel = [q for q in self.sel if q != (k, i)]
                 elif (k, i) not in self.sel:
                     self.sel.append((k, i))
+                self.hist.append(self._snapshot())   # v0.24.10: 拖动前压快照（Ctrl+Z 可撤销）
                 self.drag = (k, i)
                 self.press_xy = (event.mouse_region_x, event.mouse_region_y)
                 self.moving = False
@@ -613,41 +623,64 @@ def _ring(x, y, r, n=24):
              y + r * math.sin(2 * math.pi * j / n)) for j in range(n + 1)]
 
 
+def _polyline(region, pts, rgba, width, mode='LINE_STRIP', smooth=True):
+    """抗锯齿折线（HairMesh draw.polyline2d 同款）：POLYLINE_UNIFORM_COLOR 可设线宽，
+    smooth 开着才有抗锯齿；沿像素的直线关掉 smooth 免得发虚。"""
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+    if len(pts) < 2:
+        return
+    sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    sh.bind()
+    sh.uniform_float('viewportSize', (region.width, region.height))
+    sh.uniform_float('lineWidth', max(1.0, width))
+    sh.uniform_bool('lineSmooth', smooth)
+    sh.uniform_float('color', rgba)
+    batch_for_shader(sh, mode, {'pos': [(p[0], p[1], 0.0) for p in pts]}).draw(sh)
+
+
 def _draw_frames():
+    """帧绘制：HairMesh profile_editor 同款（抗锯齿折线 + 紫色系 + 中心标记）"""
     import gpu
     from gpu_extras.batch import batch_for_shader
     op = STATE.get('op')
     ctx = bpy.context
-    if op is None or getattr(ctx, 'region', None) is None:
+    region = getattr(ctx, 'region', None)
+    if op is None or region is None:
         return
     if op.prof is None or op.prof.name not in bpy.data.objects:
         return
     sps = op._splines()
     if not sps:
         return
-    boxes = frames_layout(ctx.region.width, len(sps), op.ui)
+    import blf
+    ui = op.ui
+    lw = ui                                  # 线宽随 UI 缩放
     sh = gpu.shader.from_builtin('UNIFORM_COLOR')
-    try:
-        gpu.state.blend_set('ALPHA')
-        import blf
-        for k, box in enumerate(boxes):
-            sp = sps[k]
-            x0, y0, w, h = box
-            rect = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)]
+    boxes = frames_layout(region.width, len(sps), ui)
+    fit = op.fit
+    for k, box in enumerate(boxes):
+        sp = sps[k]
+        x0, y0, w, h = box
+        rect = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)]
+        try:
+            gpu.state.blend_set('ALPHA')
+            # 背景
             sh.uniform_float('color', BG)
             batch_for_shader(sh, 'TRI_FAN', {'pos': rect}).draw(sh)
-            sh.uniform_float('color', BORDER)
-            batch_for_shader(sh, 'LINE_STRIP', {'pos': [*rect, rect[0]]}).draw(sh)
-            # 网格：以轮廓包围盒为基准的等比网格（4 格半宽 + 原点轴）
-            fit = op.fit
+            # 边框（沿像素：关抗锯齿）
+            _polyline(region, [*rect, rect[0]], BORDER, GRID_PX * lw, smooth=False)
+            # 网格：以轮廓包围盒为基准的 4 格
             for f in (-1.0, -0.5, 0.0, 0.5, 1.0):
                 gx, _ = world_to_frame(box, fit[0] + f * fit[2], fit[1], fit)
                 _, gy = world_to_frame(box, fit[0], fit[1] + f * fit[2], fit)
-                sh.uniform_float('color', AXIS if abs(f) < 1e-9 else GRID)
-                batch_for_shader(sh, 'LINES', {'pos': [(gx, y0), (gx, y0 + h),
-                                                       (x0, gy), (x0 + w, gy)]}).draw(sh)
+                _polyline(region, [(gx, y0), (gx, y0 + h)],
+                          AXIS if abs(f) < 1e-9 else GRID, GRID_PX * lw, 'LINES', smooth=False)
+                _polyline(region, [(x0, gy), (x0 + w, gy)],
+                          AXIS if abs(f) < 1e-9 else GRID, GRID_PX * lw, 'LINES', smooth=False)
             pts = spline_pts(sp, box, fit)
-            if len(pts) >= 3 and sp.use_cyclic_u:
+            # 填充 + 轮廓
+            if len(pts) >= 3:
                 try:
                     from mathutils.geometry import tessellate_polygon
                     tris = tessellate_polygon([[(p[0], p[1], 0.0) for p in pts]])
@@ -655,34 +688,37 @@ def _draw_frames():
                     batch_for_shader(sh, 'TRIS', {'pos': [pts[i] for tr in tris for i in tr]}).draw(sh)
                 except Exception:
                     pass
-                sh.uniform_float('color', LINE)
-                batch_for_shader(sh, 'LINE_STRIP', {'pos': [*pts, pts[0]]}).draw(sh)
+                loop = [*pts, pts[0]] if sp.use_cyclic_u else pts
+                _polyline(region, loop, LINE, OUTLINE_PX * lw)
             elif len(pts) >= 2:
-                sh.uniform_float('color', LINE)
-                batch_for_shader(sh, 'LINE_STRIP', {'pos': pts}).draw(sh)
+                _polyline(region, pts, LINE, OUTLINE_PX * lw)
+            # 中心标记（曲线经过处）
+            cx, cy = world_to_frame(box, fit[0], fit[1], fit)
+            _dot(sh, batch_for_shader, cx, cy, 2.5 * lw, CENTRE)
+            # 顶点
             for i, (px, py) in enumerate(pts):
                 on_sel = (k, i) in op.sel
-                on_hover = op.hover is not None and op.hover == (k, i)
+                on_hover = op.hover == (k, i)
                 on_drag = op.drag is not None and op.drag[0] == k and op.drag[1] == i
-                r = (5.5 if (on_drag or on_hover or on_sel) else 4.5) * op.ui
                 if on_sel:
-                    sh.uniform_float('color', SELECTED)
-                    batch_for_shader(sh, 'LINE_STRIP', {'pos': _ring(px, py, 8.5 * op.ui)}).draw(sh)
-                _dot(sh, batch_for_shader, px, py, r,
+                    _polyline(region, _ring(px, py, SEL_RING_PX * lw), SEL_RING, RING_PX * lw)
+                _dot(sh, batch_for_shader, px, py,
+                     (5.5 if (on_drag or on_hover or on_sel) else 4.5) * lw,
                      DRAG if on_drag else SELECTED if on_sel else HOVER if on_hover else PT)
-            blf.size(0, int(11 * op.ui))
+            # 帧头标签
+            blf.size(0, int(11 * ui))
             blf.color(0, *LABEL)
             mark = f"Spline {k + 1} · {'闭合' if sp.use_cyclic_u else '开放'}"
             if k == op.active_k:
                 mark = '▶ ' + mark
-            blf.position(0, x0, y0 + h + 6 * op.ui, 0)
+            blf.position(0, x0, y0 + h + 6 * ui, 0)
             blf.draw(0, mark)
-        gpu.state.blend_set('NONE')
-    except Exception:
-        try:
-            gpu.state.blend_set('NONE')
         except Exception:
             pass
+    try:
+        gpu.state.blend_set('NONE')
+    except Exception:
+        pass
 
 
 classes = (CH_OT_profile_frame_edit,)

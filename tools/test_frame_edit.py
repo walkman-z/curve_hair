@@ -107,6 +107,15 @@ def main():
     check('cyclic 保留', converted.use_cyclic_u is True)
     check('点位值正确', abs(converted.points[0].co.x - 0.5) < 1e-6)
 
+    # ---- 7c) 撤销快照包含拖动前的点位置
+    import copy
+    snap = [(0, [(p.co.x, p.co.y) for p in prof.data.splines[0].points], True)]
+    before = snap[0][1][0]
+    # 模拟拖动
+    prof.data.splines[0].points[0].co = (before[0] + 0.1, before[1], 0.0, 1.0)
+    PF.write_spline(prof.data.splines[0], snap[0][1], cyclic=snap[0][2])
+    check('撤销还原拖动位置', abs(prof.data.splines[0].points[0].co.x - before[0]) < 1e-6)
+
     # ---- 8) 场景清理退出
     curve_hair.unregister()
     check('卸载干净', True)
