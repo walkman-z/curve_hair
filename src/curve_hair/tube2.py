@@ -507,6 +507,14 @@ def _child_of(curve, pr=None, create=False):
     child = bpy.data.objects.get(name) if name else None
     if child is not None and child.type == 'MESH':
         return child
+    # 名字残留但对象已删（用户手删/上次清理）：清掉标记，下面重建
+    if name and child is None:
+        try:
+            if P_MESH in curve:
+                del curve[P_MESH]
+        except Exception:
+            pass
+        pr[P_MESH] = ''
     if not create:
         return None
     # 建子网格：同集合、命名 <曲线名>.tube
