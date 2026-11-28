@@ -332,6 +332,19 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         """点集变了（加点/删点/撤销）后重算缩放，保证轮廓始终铺满帧"""
         self.fit = fit_of(self._splines())
 
+    def _any_outside(self, context):
+        """是否有顶点落在帧框之外（松手时用来决定要不要重新取景）"""
+        boxes = self._boxes(context)
+        sps = self._splines()
+        for k, box in enumerate(boxes):
+            if k >= len(sps):
+                continue
+            x0, y0, w, h = box
+            for (px, py) in spline_pts(sps[k], box, self.fit):
+                if not (x0 - 1 <= px <= x0 + w + 1 and y0 - 1 <= py <= y0 + h + 1):
+                    return True
+        return False
+
     def _snapshot(self):
         return [(k, [(p.co.x, p.co.y) for p in sp.points], sp.use_cyclic_u)
                 for k, sp in enumerate(self._splines())]
@@ -433,11 +446,24 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             raise
 
     def _hit(self, context, event):
+        """光标命中的帧 (k, box)。优先帧内；帧外也认——只要光标附近有该帧的顶点，
+        这样拖出小窗口范围的点仍然能选中和继续拖。"""
         mx, my = event.mouse_region_x, event.mouse_region_y
-        for k, box in enumerate(self._boxes(context)):
+        boxes = self._boxes(context)
+        for k, box in enumerate(boxes):
             if _in_frame(box, mx, my):
                 return k, box
-        return (-1, None) if False else (None, None)
+        # 帧外：附近有顶点也算命中（点在窗口外时仍可拾取）
+        best, best_d = None, PICK_PX * self.ui * 2.0
+        sps = self._splines()
+        for k, box in enumerate(boxes):
+            if k >= len(sps):
+                continue
+            for (px, py) in spline_pts(sps[k], box, self.fit):
+                d = math.hypot(px - mx, py - my)
+                if d < best_d:
+                    best, best_d = (k, box), d
+        return best if best is not None else (None, None)
 
     def _modal(self, context, event):
         t, v = event.type, event.value
@@ -533,6 +559,10 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             if self.drag is not None:
                 self.drag = None
                 self.moving = False
+                # 有顶点跑出帧外 → 松手时重新取景，把全部点收进视野
+                if self.changed and self._any_outside(context):
+                    self._refit()
+                    self.changed = False
             context.area.tag_redraw()
             return {'RUNNING_MODAL'}
 
