@@ -317,27 +317,43 @@ def _chains_from_mesh(me):
 
 
 def _ordered_curve_chains(obj, dg=None):
-    """每条 spline 的路径点，按【本对象自己的曲线数据】由 Blender 求值。
+    """每条 spline 的路径点（不经过修改器）。
 
-    为什么不用 obj.evaluated_get().to_mesh()：那含修改器（挂 Curve to Tube 时
-    得到的是整块管网格，解析出错位的短管）。
-    为什么不用手写 NURBS 求值：闭合 NURBS 的节点向量规则特殊，手写对不上
-    （实测点数 25 vs Blender 32、误差 2.5）。
+    两种求值路径，按对象有没有修改器决定：
+    - 无修改器：直接 obj.evaluated_get(dg).to_mesh()
+      ← Edit Mode 下只有这条能拿到【编辑中的最新坐标】
+        （实测 data.copy() 副本读到的还是旧点）
+    - 有修改器：临时对象共享 data（天然无修改器），Object Mode 下准确
 
-    做法：建一个临时对象共享同一条曲线数据（天然没有修改器），求值后读点，
-    立即删除。所有 spline 类型（POLY/BEZIER/NURBS，开/闭，任意 order/权重）
-    都与 Blender 完全一致。
+    返回 [[(x,y,z), ...], ...]（局部坐标，与对象矩阵同一空间）。
     """
     if obj is None or obj.type != 'CURVE' or not obj.data.splines:
         return []
-    scene = bpy.context.scene
+    dg2 = bpy.context.evaluated_depsgraph_get()
+    if not obj.modifiers:
+        # 直接求值本对象：Edit Mode 也能拿到最新几何
+        me = None
+        try:
+            ev = obj.evaluated_get(dg2)
+            me = ev.to_mesh()
+            if me is None or not me.edges:
+                return []
+            return _chains_from_mesh(me)
+        except Exception:
+            return []
+        finally:
+            try:
+                if me is not None:
+                    obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh_clear()
+            except Exception:
+                pass
+    # 有修改器：借临时对象（共享 data）只求曲线本身
     tmp = bpy.data.objects.new('__hc2_path_probe', obj.data)
     tmp.hide_render = True
-    scene.collection.objects.link(tmp)
+    bpy.context.scene.collection.objects.link(tmp)
     me = None
     try:
-        dg2 = bpy.context.evaluated_depsgraph_get()
-        ev = tmp.evaluated_get(dg2)
+        ev = tmp.evaluated_get(bpy.context.evaluated_depsgraph_get())
         me = ev.to_mesh()
         if me is None or not me.edges:
             return []
@@ -574,7 +590,6 @@ def _depsgraph_update(scene, depsgraph):
             if is_tube2(o):
                 _pending.add(o.name)
                 hit = True
-                break
         if hit and not bpy.app.timers.is_registered(_flush):
             bpy.app.timers.register(_flush, first_interval=TIMER_DELAY)
     except Exception:
@@ -605,8 +620,8 @@ def _flush():
             if ob is not None and is_tube2(ob):
                 try:
                     rebuild(ob)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f'[curve_hair] tube2 重建失败 {n}: {e!r}')
     finally:
         _rebuilding[0] = False
     return None
