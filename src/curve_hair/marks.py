@@ -104,14 +104,17 @@ def remap_after_delete(obj, deleted):
 def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d):
     """给轮廓标记点对应的【纵向边列】加锐边/缝合边。
 
-    实测（Blender 5.2 + 官方 Curve to Tube）：
-      顶点严格按 v = i*n + j 排列（i=环号, j=轮廓点号, n=轮廓点数），
-      且 j 与轮廓点序号是【反序】：j = n - 1 - 轮廓点号。
+    实测（Blender 5.2）：
+      - Curve to Tube：顶点严格 v = i*n + j（i=环号, j=轮廓点号, n=轮廓点数），
+        且 j 与轮廓点号【反序】：j = n - 1 - 轮廓点号；封盖复用环顶点、不加点。
+      - 原生倒角 + 封盖：会把首尾环的顶点【整份复制】一份当盖子，排在主体前面，
+        所以主体区有个起始偏移 base，且封盖复制点之间的边长度为零。
+    两种情况都能用同一条判据：
       纵向边的顶点索引差恰好为 n（横向边差 1 或 n-1）。
-    所以：
-      列号   = min(a, b) % n
+    于是：
+      base   = 所有纵边里较小的那个端点索引的最小值
+      列号   = (min(a, b) - base) % n
       轮廓点号 = n - 1 - 列号
-    标记某轮廓点 → 把该列所有顶点对的边都加上属性。
 
     polyline 参数保留但不再使用（早期几何推断方案遗留）。
     返回 (锐边数, 缝合边数, 命中列数, 总列数)。
@@ -119,9 +122,6 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d):
     n = len(profile2d or ())
     if n < 3 or not me.edges:
         return 0, 0, 0, 0
-    if len(me.vertices) % n != 0:
-        return 0, 0, 0, 0
-    rings = len(me.vertices) // n
 
     # 清空已有锐边/缝合边（网格自带默认值）。
     # 注意：5.2 里 sharp_edge 是通用 BOOLEAN 边属性，而 use_seam 不是
@@ -131,21 +131,23 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d):
         e.use_edge_sharp = False
         e.use_seam = False
 
-    # 校验布局：差值 == n 的边应恰好 (环数-1)*n 条
-    vertical = 0
-    for e in me.edges:
-        if abs(e.vertices[0] - e.vertices[1]) == n:
-            vertical += 1
-    if vertical != (rings - 1) * n:
-        return 0, 0, 0, 0            # 不是规整布局：不动（宁可不动也不标错）
-
-    n_sharp = n_seam = 0
-    hit_cols = set()
+    # 找纵边：索引差恰好 n，且不是封盖复制点之间的零长度边
+    verts = []
     for e in me.edges:
         a, b = e.vertices
         if abs(a - b) != n:
             continue
-        col = min(a, b) % n
+        if (me.vertices[a].co - me.vertices[b].co).length < 1e-6:
+            continue
+        verts.append((e, min(a, b)))
+    if not verts:
+        return 0, 0, 0, 0
+    base = min(m for _e, m in verts)
+
+    n_sharp = n_seam = 0
+    hit_cols = set()
+    for e, m in verts:
+        col = (m - base) % n
         prof_idx = n - 1 - col
         if prof_idx in sharp_idx:
             e.use_edge_sharp = True
@@ -225,6 +227,25 @@ def ring_n_of(mod):
         return 12
 
 
+def curve_profile(obj):
+    """曲线的轮廓来源，返回 (轮廓对象, 'TUBE'|'BEVEL'|None)。
+
+    TUBE  → Curve to Tube 修改器的 Profile Object 输入
+    BEVEL → 曲线数据的原生倒角物体（bevel_mode='OBJECT'）
+    """
+    if obj is None or obj.type != 'CURVE':
+        return None, None
+    mod = c2t_modifier(obj)
+    if mod is not None:
+        prof = profile_object_of(mod)
+        if prof is not None:
+            return prof, 'TUBE'
+    cu = obj.data
+    if getattr(cu, 'bevel_mode', None) == 'OBJECT' and cu.bevel_object is not None:
+        return cu.bevel_object, 'BEVEL'
+    return None, None
+
+
 # ---------------------------------------------------------------- 操作符
 
 class CH_OT_marks_toggle(bpy.types.Operator):
@@ -286,26 +307,24 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
     """按当前修改器生成新的网格对象，并按轮廓点标记加锐边/缝合边（保留原曲线）"""
     bl_idname = "curve_hair.c2t_bake_marked"
     bl_label = "转为网格（按标记加边）"
-    bl_description = ("按曲线当前的修改器（Curve to Tube 等）烘焙出一个【新的网格对象】，"
-                      "原曲线保留；并把轮廓上标记的点的纵向边设为锐边 / 缝合边")
+    bl_description = ("按曲线当前的修改器 / 倒角烘焙出一个【新的网格对象】，原曲线保留；"
+                      "并把轮廓上标记的点的纵向边设为锐边 / 缝合边")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
         ob = context.active_object
-        return (ob is not None and ob.type == 'CURVE' and c2t_modifier(ob) is not None)
+        return ob is not None and ob.type == 'CURVE'
 
     def execute(self, context):
         src = context.active_object
-        mod = c2t_modifier(src)
-        if mod is None:
-            self.report({'WARNING'}, "当前曲线没有 Curve to Tube 修改器")
+        if src is None or src.type != 'CURVE':
             return {'CANCELLED'}
-        prof = profile_object_of(mod)
+        prof, kind = curve_profile(src)
         seam, sharp = get_marks(prof)
         prof2d = profile_points2d(prof)
 
-        # 取求值结果（= 所有修改器已应用），做成独立网格数据；原对象不动
+        # 取求值结果（= 所有修改器/倒角已应用），做成独立网格数据；原对象不动
         dg = context.evaluated_depsgraph_get()
         try:
             me = bpy.data.meshes.new_from_object(
@@ -340,7 +359,7 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
             self.report({'INFO'}, f"已生成网格「{new_obj.name}」"
                                   f"（{len(me.vertices)} 顶点；轮廓无标记，未加边）")
         elif hit == 0:
-            self.report({'WARNING'}, f"已生成网格「{new_obj.name}」，但顶点排布不规整，"
+            self.report({'WARNING'}, f"已生成网格「{new_obj.name}」，但没找到纵向边，"
                                      f"没能加边（{len(me.vertices)} 顶点）")
         else:
             self.report({'INFO'}, f"已生成网格「{new_obj.name}」："
@@ -351,11 +370,27 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
 
 # ---------------------------------------------------------------- 原生「转换为」菜单追加项
 
+def _draw_log(ob):
+    """诊断用：记录菜单确实被绘制过（写到系统临时目录，很小）。"""
+    try:
+        import os
+        import tempfile
+        p = os.path.join(tempfile.gettempdir(), 'hc_convert_menu.log')
+        with open(p, 'a', encoding='utf-8') as f:
+            f.write(f'called ob={getattr(ob, "name", None)} '
+                    f'type={getattr(ob, "type", None)}\n')
+    except Exception:
+        pass
+
+
 def menu_convert(self, context):
-    """在原生 物体 > 转换为 子菜单末尾追加一项（不替换任何原生项）。"""
-    ob = context.active_object
-    if ob is None or ob.type != 'CURVE' or c2t_modifier(ob) is None:
-        return
+    """在原生 物体 > 转换为 子菜单末尾追加一项（不替换任何原生项）。
+
+    v0.27.2：不做任何对象类型过滤——过滤会让菜单项在某些情况下"凭空消失"，
+    排查成本极高。是否可点由算子 poll 决定（不满足时置灰）。
+    """
+    ob = getattr(context, 'active_object', None)
+    _draw_log(ob)
     self.layout.separator()
     self.layout.operator(CH_OT_c2t_bake_marked.bl_idname,
                          text="转为网格（按标记加边）", icon='MOD_MESHDEFORM')
@@ -363,21 +398,59 @@ def menu_convert(self, context):
 
 classes = (CH_OT_marks_toggle, CH_OT_marks_clear, CH_OT_c2t_bake_marked)
 
+_MENU_IDNAME = 'VIEW3D_MT_object_convert'
+
+
+def _menu_class():
+    return getattr(bpy.types, _MENU_IDNAME, None)
+
+
+def _hook_menu():
+    """把 menu_convert 挂到原生「转换为」菜单。成功返回 True。
+
+    扩展是在启动早期注册的，此时 UI 模块可能还没被导入、菜单类还不存在，
+    所以失败时由 load_post 再补一次（见 register）。
+    """
+    menu = _menu_class()
+    if menu is None:
+        return False
+    try:
+        funcs = list(menu._dyn_ui_initialize()) if hasattr(menu, '_dyn_ui_initialize') else []
+    except Exception:
+        funcs = []
+    if menu_convert not in funcs:
+        menu.append(menu_convert)
+    return True
+
+
+def _unhook_menu():
+    menu = _menu_class()
+    if menu is None or not hasattr(menu, 'remove'):
+        return
+    try:
+        if menu_convert in list(menu._dyn_ui_initialize()):
+            menu.remove(menu_convert)
+    except Exception:
+        pass
+
+
+def _on_load_post(*_args):
+    # 无条件补挂：别的插件若重置了菜单类，这里会重新挂上（幂等）
+    _hook_menu()
+
 
 def register():
     for c in classes:
         bpy.utils.register_class(c)
-    menu = getattr(bpy.types, 'VIEW3D_MT_object_convert', None)
-    if menu is not None:
-        menu.append(menu_convert)
+    hooked = _hook_menu()
+    print(f'[curve_hair] 原生「转换为」菜单追加项: {"已挂载" if hooked else "菜单类未就绪，等文件加载后挂载"}')
+    if _on_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load_post)
 
 
 def unregister():
-    menu = getattr(bpy.types, 'VIEW3D_MT_object_convert', None)
-    if menu is not None:
-        try:
-            menu.remove(menu_convert)
-        except Exception:
-            pass
+    if _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
+    _unhook_menu()
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

@@ -397,22 +397,20 @@ class CH_PT_main(bpy.types.Panel):
             row = layout.row(align=True)
             row.operator("curve_hair.haircurve_apply_bevel",
                          icon='MOD_CURVE', text="应用轮廓倒角（当前轮廓）")
-        # 曲线带 Curve to Tube 时：转为网格（按轮廓标记自动加锐边/缝合边）
+        # 曲线有轮廓来源（Curve to Tube 修改器 / 原生倒角物体）：按标记生成网格
         from . import marks as MK
         act = context.active_object
-        if act is not None and act.type == 'CURVE' and MK.c2t_modifier(act) is not None:
-            box = layout.box()
-            box.label(text="按轮廓标记生成网格对象", icon='MESH_DATA')
-            mod = MK.c2t_modifier(act)
-            prof = MK.profile_object_of(mod)
-            if prof is not None:
+        if act is not None and act.type == 'CURVE':
+            prof, kind = MK.curve_profile(act)
+            if kind is not None:
+                box = layout.box()
+                box.label(text="按轮廓标记生成网格对象", icon='MESH_DATA')
                 seam, sharp = MK.get_marks(prof)
-                box.label(text=f"轮廓「{prof.name}」：缝合 {len(seam)} 点 / 锐边 {len(sharp)} 点")
-            else:
-                box.label(text="该修改器没有轮廓对象", icon='INFO')
-            box.operator("curve_hair.c2t_bake_marked",
-                         text="转为网格（加锐边/缝合边）", icon='MOD_MESHDEFORM')
-            box.label(text="也可在 物体 > 转换为 子菜单里调用；原曲线会保留", icon='INFO')
+                box.label(text=f"轮廓「{prof.name}」（{'管型' if kind == 'TUBE' else '倒角'}）："
+                               f"缝合 {len(seam)} 点 / 锐边 {len(sharp)} 点")
+                box.operator("curve_hair.c2t_bake_marked",
+                             text="转为网格（加锐边/缝合边）", icon='MOD_MESHDEFORM')
+                box.label(text="也可在 物体 > 转换为 子菜单里调用；原曲线会保留", icon='INFO')
 
 
 classes = (
