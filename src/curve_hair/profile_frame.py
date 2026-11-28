@@ -307,6 +307,13 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         if prof is None or area is None or region is None:
             self.report({'WARNING'}, "未找到轮廓编辑面板或轮廓对象")
             return {'CANCELLED'}
+        prev = STATE.get('op')
+        if prev is not None and prev is not self:
+            # 上一个帧编辑器还活着（面板刷新/重开）：先让它干净退出，避免双 modal
+            try:
+                prev._end(context)
+            except Exception:
+                pass
         self._area_ptr = str(area.as_pointer())
         self._win_ptr = str(win.as_pointer())
         self.prof = prof

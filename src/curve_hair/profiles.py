@@ -160,19 +160,29 @@ def _setup_profile_area_content(context, win, area, prof):
             space.region_3d.view_perspective = 'CAMERA'
             _aim_camera_at(cam, keep_objs or [prof])
             # v0.24：帧编辑器接管面板交互。timer 延后一帧调起——分割当帧 region 尚未
-            # 布局（width=0），等 Blender 完成首个绘制后事件坐标/帧布局才正确
+            # 布局（width=0），等 Blender 完成首个绘制后事件坐标/帧布局才正确。
+            # 回调里必须用 bpy.context 重取：本函数的 context 在 operator 结束后失效，
+            # 闭包捕获它会导致调起静默失败（面板呈现原生 OBJECT 模式，即"旧面板"）。
             area_ptr = str(area.as_pointer())
             win_ptr = str(win.as_pointer())
 
             def _start_frame_edit():
                 bpy.app.timers.unregister(_start_frame_edit)
-                if wm.get(AREA_PTR_KEY) != area_ptr:
+                ctx = bpy.context                      # 重取（旧 context 已失效）
+                _wm = ctx.window_manager
+                if _wm.get(AREA_PTR_KEY) != area_ptr or _wm.get(WIN_PTR_KEY) != win_ptr:
                     return None                     # 面板已关/刷新：放弃
+                w2 = next((w for w in _wm.windows if str(w.as_pointer()) == win_ptr), None)
+                a2 = next((a for a in (w2.screen.areas if w2 else [])
+                           if str(a.as_pointer()) == area_ptr), None)
+                if w2 is None or a2 is None:
+                    return None
+                reg2 = _view3d_region(a2)
+                if reg2 is None:
+                    return None
                 try:
-                    with context.temp_override(window=win, area=area,
-                                               region=_view3d_region(area),
-                                               scene=context.scene,
-                                               view_layer=context.view_layer):
+                    with ctx.temp_override(window=w2, area=a2, region=reg2,
+                                           scene=ctx.scene, view_layer=ctx.view_layer):
                         bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT')
                 except RuntimeError:
                     pass
