@@ -72,6 +72,7 @@ KEYS = (
     (('右键',), '加点'), (('双击',), '删点'), (('X',), '删选中'), (('C',), '闭合/开放'),
     (('Tab',), '下一 spline'), (('Ctrl+Z',), '撤销'), (('Enter/Esc',), '退出'),
     (('中键拖',), '转视角'), (('滚轮',), '缩放'),
+    (('S',), '缝合边标记'), (('R',), '锐边标记'),
 )
 
 STATE = {'op': None}
@@ -621,6 +622,19 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             self._commit(context)
             return {'RUNNING_MODAL'}
 
+        if t in {'S', 'R'} and v == 'PRESS' and self.drag is None:
+            # 给选中/悬停的轮廓点切换 缝合边(S) / 锐边(R) 标记
+            from . import marks as MK
+            idx = [i for kk, i in self.sel if kk == 0]
+            if not idx and self.hover is not None and self.hover[1] >= 0:
+                idx = [self.hover[1]]
+            if not idx:
+                self.report({'INFO'}, "先点选轮廓点再按 S/R 标记")
+                return {'RUNNING_MODAL'}
+            MK.toggle_mark(self.prof, idx, 'seam' if t == 'S' else 'sharp')
+            context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
         if t == 'TAB' and v == 'PRESS' and self.drag is None:
             n = len(self._splines())
             if n:
@@ -774,15 +788,22 @@ def _draw_frames():
             cx, cy = world_to_frame(box, fit[0], fit[1], fit)
             _dot(sh, batch_for_shader, cx, cy, 2.5 * lw, CENTRE)
             # 顶点
+            # 轮廓点上的锐边/缝合边标记（取当前轮廓对象的标记）
+            from . import marks as MK
+            seam_i, sharp_i = MK.get_marks(op.prof) if k == 0 else (set(), set())
             for i, (px, py) in enumerate(pts):
                 on_sel = (k, i) in op.sel
                 on_hover = op.hover == (k, i)
                 on_drag = op.drag is not None and op.drag[0] == k and op.drag[1] == i
                 if on_sel:
                     _polyline(region, _ring(px, py, SEL_RING_PX * lw), SEL_RING, RING_PX * lw)
+                col = DRAG if on_drag else SELECTED if on_sel else HOVER if on_hover else PT
+                if i in seam_i:
+                    col = (0.95, 0.35, 0.75, 1.0)      # 洋红 = 缝合边
+                elif i in sharp_i:
+                    col = (0.95, 0.75, 0.30, 1.0)      # 橙黄 = 锐边
                 _dot(sh, batch_for_shader, px, py,
-                     (5.5 if (on_drag or on_hover or on_sel) else 4.5) * lw,
-                     DRAG if on_drag else SELECTED if on_sel else HOVER if on_hover else PT)
+                     (5.5 if (on_drag or on_hover or on_sel) else 4.5) * lw, col)
             # 帧头标签
             blf.size(0, int(11 * ui))
             blf.color(0, *LABEL)

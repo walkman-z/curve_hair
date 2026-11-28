@@ -319,6 +319,17 @@ class CH_PT_main(bpy.types.Panel):
             row.operator("curve_hair.hair2_rebuild", text="重建", icon='FILE_REFRESH')
             row.operator("curve_hair.hair2_bake", text="烘焙为网格", icon='MESH_DATA')
 
+        # ---- 轮廓点标记 → 转网格自动加锐边/缝合边 ----
+        from . import marks as MK
+        if obj is not None and obj.type == 'CURVE':
+            box2 = layout.box()
+            box2.label(text="轮廓点标记（转网格时加到纵边）", icon='EDGESEL')
+            seam, sharp = MK.get_marks(obj)
+            row2 = box2.row(align=True)
+            row2.label(text=f"缝合边标记 {len(seam)} 点 ｜ 锐边标记 {len(sharp)} 点")
+            row2.operator("curve_hair.marks_clear", text="", icon='X').profile = obj.name
+            box2.label(text="在帧编辑器里点选点后按 S（缝合边）/ R（锐边）", icon='INFO')
+
         from . import profile_frame
         from .profiles import selected_curve_profile
         running = profile_frame.STATE.get('op') is not None
@@ -386,6 +397,21 @@ class CH_PT_main(bpy.types.Panel):
             row = layout.row(align=True)
             row.operator("curve_hair.haircurve_apply_bevel",
                          icon='MOD_CURVE', text="应用轮廓倒角（当前轮廓）")
+        # 曲线带 Curve to Tube 时：转为网格（按轮廓标记自动加锐边/缝合边）
+        from . import marks as MK
+        act = context.active_object
+        if act is not None and act.type == 'CURVE' and MK.c2t_modifier(act) is not None:
+            box = layout.box()
+            box.label(text="按轮廓标记转为网格", icon='MESH_DATA')
+            mod = MK.c2t_modifier(act)
+            prof = MK.profile_object_of(mod)
+            if prof is not None:
+                seam, sharp = MK.get_marks(prof)
+                box.label(text=f"轮廓「{prof.name}」：缝合 {len(seam)} 点 / 锐边 {len(sharp)} 点")
+            else:
+                box.label(text="该修改器没有轮廓对象", icon='INFO')
+            box.operator("curve_hair.c2t_bake_marked",
+                         text="转为网格（加锐边/缝合边）", icon='MOD_MESHDEFORM')
 
 
 classes = (
