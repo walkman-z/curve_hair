@@ -145,18 +145,19 @@ def _set_active_index(scene, ptype, name):
 
 def _make_default(ptype, name):
     if ptype == "profile":
+        # v0.24：轮廓统一为 POLY 多点样条（帧编辑器直接读写点坐标；多点密度代替 BEZIER 圆角）
+        import math
         curve = bpy.data.curves.new(name, type='CURVE')
         curve.dimensions = '2D'
         curve.fill_mode = 'NONE'
-        spline = curve.splines.new('BEZIER')
+        spline = curve.splines.new('POLY')
         spline.use_cyclic_u = True
         rx, ry = 0.5, 0.18
-        pts = [(rx, 0.0), (0.0, ry), (-rx, 0.0), (0.0, -ry)]
-        spline.bezier_points.add(len(pts) - 1)
-        for bp, (x, y) in zip(spline.bezier_points, pts):
-            bp.co = (x, y, 0.0)
-            bp.handle_left_type = 'AUTO'
-            bp.handle_right_type = 'AUTO'
+        n = 12
+        spline.points.add(n - 1)
+        for i in range(n):
+            a = 2.0 * math.pi * i / n
+            spline.points[i].co = (rx * math.cos(a), ry * math.sin(a), 0.0, 1.0)
         return None, curve
     if ptype == "haircurve":
         curve = bpy.data.curves.new(name, type='CURVE')

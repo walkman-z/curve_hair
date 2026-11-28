@@ -146,13 +146,10 @@ def _setup_profile_area_content(context, win, area, prof):
         context.view_layer.objects.active = prof
         if getattr(space, "local_view", None) is None:
             bpy.ops.view3d.localview()
-        bpy.ops.object.mode_set(mode='EDIT')
+        # v0.24：面板不再进入 Blender 原生 Edit Mode——帧编辑器（profile_frame）接管交互；
+        # 保持 OBJECT 模式，进面板后自动调起帧编辑
         try:
-            with context.temp_override(object=prof, active_object=prof,
-                                       edit_object=prof.data,
-                                       selected_objects=[prof],
-                                       selected_editable_objects=[prof]):
-                bpy.ops.curve.select_all(action='SELECT')
+            bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT')
         except RuntimeError:
             pass
 

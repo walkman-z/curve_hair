@@ -30,8 +30,8 @@ prof = bpy.data.objects.get(scene.hc_profile_items[scene.hc_profile_index].name)
 if prof is None or not prof.get("hc_profile"):
     fail("profile 新建失败")
 sp = prof.data.splines[0]
-if sp.type != 'BEZIER' or len(sp.bezier_points) != 4 or not sp.use_cyclic_u:
-    fail("默认轮廓形状不正确")
+if sp.type != 'POLY' or len(sp.points) != 12 or not sp.use_cyclic_u:
+    fail("默认轮廓形状不正确(v0.24: POLY 12 点闭合)")
 print("[OK] 新建轮廓:", prof.name)
 
 bpy.ops.curve_hair.item_new(ptype="hair")
