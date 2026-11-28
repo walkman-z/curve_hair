@@ -200,6 +200,47 @@ def write_spline(sp, world_pts, cyclic=None):
     return out
 
 
+def ensure_poly(sp):
+    """(v0.24.3c) 非 POLY 样条原位转换为 POLY：旧版轮廓是 BEZIER 4 点——v0.24 的帧编辑
+    器读写 sp.points，BEZIER 的 points 是空集合（点在 bezier_points 里），帧会整个空白、
+    一个点也点不中。转换保点位（BEZIER 取 bezier_points 的 co），cyclic 保留。
+    返回转换后的 spline（未转换时原样返回）。"""
+    if sp.type == 'POLY':
+        return sp
+    cu = sp.id_data
+    k = next(i for i, s in enumerate(cu.splines) if s == sp)
+    if sp.type == 'BEZIER':
+        pts = [(bp.co.x, bp.co.y) for bp in sp.bezier_points]
+    else:                                   # NURBS 等：抽 x,y（w 丢弃，POLY 无权重）
+        pts = [(p.co.x, p.co.y) for p in sp.points]
+    cyc = sp.use_cyclic_u
+    # 保序转换：记录全部 → 清空 → 按原序重建，目标位换 POLY（splines 无 move API）
+    all_snap = []
+    for i, s in enumerate(cu.splines):
+        if i == k:
+            all_snap.append(('POLY', pts, cyc))
+        else:
+            kind = 'POLY' if s.type == 'POLY' else s.type
+            pp = [(p.co.x, p.co.y) for p in (s.bezier_points if s.type == 'BEZIER' else s.points)]
+            all_snap.append((kind, pp, s.use_cyclic_u))
+    cu.splines.clear()
+    out = None
+    for kind, pp, pc in all_snap:
+        s = cu.splines.new(kind)
+        s.points.add(len(pp) - 1) if kind != 'BEZIER' else None
+        if kind == 'BEZIER':
+            s.bezier_points.add(len(pp) - 1)
+            for j, (x, y) in enumerate(pp):
+                s.bezier_points[j].co = (x, y, 0.0)
+        else:
+            for j, (x, y) in enumerate(pp):
+                s.points[j].co = (x, y, 0.0, 1.0)
+        s.use_cyclic_u = pc
+        if out is None and kind == 'POLY':
+            out = s
+    return out if out is not None else (cu.splines[k] if len(cu.splines) > k else cu.splines[0])
+
+
 def glue_run(pts, i):
     """点 i 两侧与 i 距离 <= GLUE 的连续段（含 i），HairMesh gluedRun 语义。"""
     n = len(pts)
@@ -307,6 +348,10 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         if prof is None or area is None or region is None:
             self.report({'WARNING'}, "未找到轮廓编辑面板或轮廓对象")
             return {'CANCELLED'}
+        # v0.24.3c：旧版 BEZIER/NURBS 轮廓原位转 POLY（帧编辑器只读写 points）
+        cu = prof.data
+        for i in range(len(cu.splines)):
+            ensure_poly(cu.splines[i])
         prev = STATE.get('op')
         if prev is not None and prev is not self:
             # 上一个帧编辑器还活着（面板刷新/重开）：先让它干净退出，避免双 modal
@@ -669,9 +714,9 @@ classes = (
 
 
 def _auto_start():
-    """常驻 POST_PIXEL 探针（GUI 每帧跑）：轮廓编辑面板就绪（指针有效 + 相机视角锁定）
-    而没有编辑器在跑 → 调起。这是比 timer/直接调用可靠得多的路径：面板第一次真实
-    绘制必然经过这里，而那时 region 布局已经就绪。background 模式从不绘制，不触发。"""
+    """常驻 POST_PIXEL 探针：面板就绪（指针有效 + 相机视角锁定 + region 布局）且没有
+    编辑器在跑 → 只【标记】待调起。绝不在 draw handler 里调 bpy.ops（Blender 禁止：
+    draw 栈内跑 operator 会崩溃或静默失败）——由 _start_timer 在主循环安全点执行。"""
     if STATE.get('op') is not None:
         return
     try:
@@ -687,26 +732,54 @@ def _auto_start():
         if area is None or area.type != 'VIEW_3D':
             return
         space = area.spaces.active
-        if space is None or space.type != 'VIEW_3D':
+        if space is None or space.type != 'VIEW_3D' or space.region_3d is None:
             return
-        if space.region_3d is None or space.region_3d.view_perspective != 'CAMERA':
-            return                      # 面板设置未走到相机锁定一步：不抢跑
+        if space.region_3d.view_perspective != 'CAMERA':
+            return                      # 面板设置未到相机锁定一步：不抢跑
         reg = _view3d_region_of(area)
         if reg is None or reg.width <= 0:
             return                      # 布局未就绪
-        prof = None
         from .items import active_item, is_item
         prof = active_item(ctx, 'profile')
         if not (is_item(prof, 'profile') and prof.type == 'CURVE'):
             return
-        try:
-            with ctx.temp_override(window=w, area=area, region=reg,
-                                   scene=ctx.scene, view_layer=ctx.view_layer):
-                bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT')
-        except RuntimeError:
-            pass                        # （并发窗口事件先起了一个：下一帧不再来）
+        want = (wptr, aptr)
+        if STATE.get('want') != want:
+            STATE['want'] = want
+            if not bpy.app.timers.is_registered(_start_timer):
+                bpy.app.timers.register(_start_timer, first_interval=0.05, persistent=True)
     except Exception:
         pass                            # 探针永不抛
+
+
+def _start_timer():
+    """主循环安全点执行调起（不在 draw 栈内，调 ops 合法）。"""
+    want = STATE.get('want')
+    if STATE.get('op') is not None or want is None:
+        STATE.pop('want', None)
+        return None                     # 已在跑/无需求：停表
+    try:
+        ctx = bpy.context
+        wm = ctx.window_manager
+        wptr, aptr = want
+        w = next((w for w in wm.windows if str(w.as_pointer()) == wptr), None)
+        area = next((a for a in (w.screen.areas if w else [])
+                     if str(a.as_pointer()) == aptr), None)
+        if w is None or area is None:
+            STATE.pop('want', None)
+            return None                 # 面板没了：停表
+        reg = _view3d_region_of(area)
+        if reg is not None and reg.width > 0:
+            try:
+                with ctx.temp_override(window=w, area=area, region=reg,
+                                       scene=ctx.scene, view_layer=ctx.view_layer):
+                    bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT')
+            except RuntimeError:
+                pass                    # （窗口事件先起了一个：下一帧探针不再标记）
+    except Exception:
+        pass
+    STATE.pop('want', None)
+    return None                         # 单次执行即停；探针会按需再标记
 
 
 def register():

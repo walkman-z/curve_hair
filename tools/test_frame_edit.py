@@ -91,6 +91,22 @@ def main():
     except RuntimeError:
         check('无面板 invoke 安全取消', True)   # poll 拦截也算通过
 
+    # ---- 7b) 旧版 BEZIER 轮廓兼容：ensure_poly 原位转换
+    c2 = bpy.data.curves.new('旧轮廓', type='CURVE')
+    ob2 = bpy.data.objects.new('旧轮廓', c2)
+    bpy.context.scene.collection.objects.link(ob2)
+    ob2['hc_profile'] = True
+    spb = c2.splines.new('BEZIER')
+    spb.bezier_points.add(3)
+    for i, (x, y) in enumerate([(0.5, 0.0), (0.0, 0.18), (-0.5, 0.0), (0.0, -0.18)]):
+        spb.bezier_points[i].co = (x, y, 0.0)
+    spb.use_cyclic_u = True
+    converted = PF.ensure_poly(spb)
+    check('BEZIER 转 POLY', converted.type == 'POLY')
+    check('点位保留(4)', len(converted.points) == 4)
+    check('cyclic 保留', converted.use_cyclic_u is True)
+    check('点位值正确', abs(converted.points[0].co.x - 0.5) < 1e-6)
+
     # ---- 8) 场景清理退出
     curve_hair.unregister()
     check('卸载干净', True)

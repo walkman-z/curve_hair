@@ -1,0 +1,5 @@
+enabled_addons 42
+profile_new {'FINISHED'} HC_轮廓
+panel_open {'FINISHED'}
+editor_running True
+editor_prof HC_轮廓
