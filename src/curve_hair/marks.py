@@ -243,24 +243,28 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d=None):
     for d in a_seam.data:
         d.value = False
 
-    # 1) 分类：边方向 vs 局部切线
+    # 1) 分环：每个顶点按"最近的曲线采样点索引"归到一圈截面
+    #    （这比"边方向 vs 切线"稳：急弯处切线变化快，方向判据会断链，
+    #      把一列拆成碎片，进而配错轮廓点）
+    ring_of = {}
+    for v in me.vertices:
+        co = v.co
+        ring_of[v.index] = _nearest(pts, (co.x, co.y, co.z))
+
+    # 2) 纵向边 = 连接【相邻两环】的边；同环的边是横向边
     longs = []
     for e in me.edges:
         a, b = e.vertices
-        va, vb = me.vertices[a].co, me.vertices[b].co
-        dx, dy, dz = vb.x - va.x, vb.y - va.y, vb.z - va.z
-        L = math.sqrt(dx * dx + dy * dy + dz * dz)
-        if L < 1e-9:
+        ra, rb = ring_of.get(a), ring_of.get(b)
+        if ra is None or rb is None or ra == rb:
             continue
-        mid = ((va.x + vb.x) / 2, (va.y + vb.y) / 2, (va.z + vb.z) / 2)
-        t = tans[_nearest(pts, mid)]
-        dot = abs((dx / L) * t[0] + (dy / L) * t[1] + (dz / L) * t[2])
-        if dot > 0.6:
-            longs.append(e)
+        if abs(ra - rb) > 2:                # 跨太多环：不是同一列的相邻段
+            continue
+        longs.append(e)
     if not longs:
         return 0, 0, 0, 0
 
-    # 2) 纵向边 → 连通分量 = 列
+    # 3) 纵向边 → 连通分量 = 列（每列是沿管身的一条边链）
     adj = {}
     for e in longs:
         a, b = e.vertices
@@ -283,27 +287,73 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d=None):
     if not cols:
         return 0, 0, 0, 0
 
-    # 3) 列 → 轮廓点：按截面角度排序配对
-    def col_angle(vs):
-        v = me.vertices[vs[0]].co
-        _t, (ou, ow) = _frame_at(pts, tans, (v.x, v.y, v.z))
-        return math.atan2(ow, ou)
+    # 3) 列 → 轮廓点：在【同一圈截面】上统一算角度
+    #
+    # 为什么必须用同一圈：每列各自用自己的切线构造 (u, w) 基，切线变化时
+    # 手性/朝向可能翻转，导致"按角度排序"的整体顺序错乱（直管没问题，
+    # 弯曲管会错位）。做法：把顶点按"最近曲线点索引"分组成环，取含列数
+    # 最多的那一环作参照，在它上面统一算每列角度，再与轮廓点按角度配对。
+    ring_of = {}
+    by_ring = {}
+    for k, vs in enumerate(cols):
+        for v in vs:
+            co = me.vertices[v].co
+            r = _nearest(pts, (co.x, co.y, co.z))
+            ring_of[v] = r
+            by_ring.setdefault(r, {})[k] = v
+    ref_ring, ref_best = None, -1
+    for r, m_cols in by_ring.items():
+        if len(m_cols) > ref_best:
+            ref_best, ref_ring = len(m_cols), r
+    if ref_ring is None or ref_best <= 0:
+        return 0, 0, 0, 0
+    ref_cols = by_ring[ref_ring]
+    ref_t = tans[ref_ring]
+    ref_q = pts[ref_ring]
+    ax = (1.0, 0.0, 0.0) if abs(ref_t[0]) < 0.9 else (0.0, 1.0, 0.0)
+    dproj = ax[0] * ref_t[0] + ax[1] * ref_t[1] + ax[2] * ref_t[2]
+    u_ax = (ax[0] - ref_t[0] * dproj, ax[1] - ref_t[1] * dproj, ax[2] - ref_t[2] * dproj)
+    L = math.sqrt(u_ax[0] ** 2 + u_ax[1] ** 2 + u_ax[2] ** 2) or 1.0
+    u_ax = (u_ax[0] / L, u_ax[1] / L, u_ax[2] / L)
+    w_ax = (ref_t[1] * u_ax[2] - ref_t[2] * u_ax[1],
+            ref_t[2] * u_ax[0] - ref_t[0] * u_ax[2],
+            ref_t[0] * u_ax[1] - ref_t[1] * u_ax[0])
+    angles = {}
+    for k, v in ref_cols.items():
+        co = me.vertices[v].co
+        off = (co.x - ref_q[0], co.y - ref_q[1], co.z - ref_q[2])
+        angles[k] = math.atan2(off[0] * w_ax[0] + off[1] * w_ax[1] + off[2] * w_ax[2],
+                               off[0] * u_ax[0] + off[1] * u_ax[1] + off[2] * u_ax[2])
 
-    angles = [col_angle(vs) for vs in cols]
     n = len(cols)
     prof = [(i, math.atan2(p[1], p[0])) for i, p in enumerate(profile2d or ())]
-    if len(prof) == n:
-        col_to_prof = {}
+    col_to_prof = {}
+    if len(prof) == n and len(angles) == n:
+        # 两侧都是环状有序：按角度排序后找一个旋转量，使总角差最小
         by_col = sorted(range(n), key=lambda k: angles[k])
         by_prof = sorted(prof, key=lambda x: x[1])
+        ca = [angles[k] for k in by_col]
+        pa = [a for _i, a in by_prof]
+
+        def cost(r):
+            s = 0.0
+            for k in range(n):
+                s += abs((ca[k] - pa[(k + r) % n] + math.pi) % (2 * math.pi) - math.pi)
+            return s
+        best_r = min(range(n), key=cost)
         for k in range(n):
-            col_to_prof[by_col[k]] = by_prof[k][0]
+            col_to_prof[by_col[k]] = by_prof[(k + best_r) % n][0]
     else:
-        col_to_prof = {}
+        # 点数不一致：每列取角度最近的轮廓点
         for k in range(n):
+            a = angles.get(k)
+            if a is None:
+                co = me.vertices[cols[k][0]].co
+                _t, (ou, ow) = _frame_at(pts, tans, (co.x, co.y, co.z))
+                a = math.atan2(ow, ou)
             best, bd = 0, 1e9
-            for i, a in prof:
-                dd = abs((angles[k] - a + math.pi) % (2 * math.pi) - math.pi)
+            for i, pa2 in prof:
+                dd = abs((a - pa2 + math.pi) % (2 * math.pi) - math.pi)
                 if dd < bd:
                     bd, best = dd, i
             col_to_prof[k] = best
