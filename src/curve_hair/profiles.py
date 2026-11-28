@@ -159,6 +159,14 @@ def _setup_profile_area_content(context, win, area, prof):
             space.camera = cam
             space.region_3d.view_perspective = 'CAMERA'
             _aim_camera_at(cam, keep_objs or [prof])
+            # v0.24.5：在按钮的真实事件流里直接调起帧编辑器。
+            # （v0.24.1-4 曾走 timer/draw 标记旁路——timer 里 INVOKE 的 modal
+            # 不进 Blender 的事件路由表，真实鼠标事件一个也不会到达它。）
+            # region 布局延迟无害：_boxes 每个 modal 事件都按当前 region 重算。
+            try:
+                bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT')
+            except RuntimeError:
+                pass
 
 
 class CH_OT_profile_edit_window(bpy.types.Operator):

@@ -1,0 +1,11 @@
+1_new_profile {'FINISHED'} HC_轮廓
+2_open_panel {'FINISHED'}
+2b_view3d_areas 2 [(2100, 1191), (0, 0)]
+3_editor_state running
+3b_area_ptr 2333170637432
+3c_bound_area 669 1191 x= 1433
+3d_points [12]
+3f_modal_operators 1 ['CURVE_HAIR_OT_profile_frame_edit']
+3g_wm_keys True True
+4_esc_result {'FINISHED'}
+5_after_esc_state dead

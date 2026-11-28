@@ -352,6 +352,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         cu = prof.data
         for i in range(len(cu.splines)):
             ensure_poly(cu.splines[i])
+        # region 可能尚未布局（width=0）：无害——_boxes 每个事件按当前 region 重算
         prev = STATE.get('op')
         if prev is not None and prev is not self:
             # 上一个帧编辑器还活着（面板刷新/重开）：先让它干净退出，避免双 modal
@@ -713,80 +714,9 @@ classes = (
 )
 
 
-def _auto_start():
-    """常驻 POST_PIXEL 探针：面板就绪（指针有效 + 相机视角锁定 + region 布局）且没有
-    编辑器在跑 → 只【标记】待调起。绝不在 draw handler 里调 bpy.ops（Blender 禁止：
-    draw 栈内跑 operator 会崩溃或静默失败）——由 _start_timer 在主循环安全点执行。"""
-    if STATE.get('op') is not None:
-        return
-    try:
-        ctx = bpy.context
-        wm = ctx.window_manager
-        aptr = wm.get('hc_profile_area_ptr')
-        wptr = wm.get('hc_profile_area_win')
-        if not aptr or not wptr:
-            return
-        w = next((w for w in wm.windows if str(w.as_pointer()) == wptr), None)
-        area = next((a for a in (w.screen.areas if w else [])
-                     if str(a.as_pointer()) == aptr), None)
-        if area is None or area.type != 'VIEW_3D':
-            return
-        space = area.spaces.active
-        if space is None or space.type != 'VIEW_3D' or space.region_3d is None:
-            return
-        if space.region_3d.view_perspective != 'CAMERA':
-            return                      # 面板设置未到相机锁定一步：不抢跑
-        reg = _view3d_region_of(area)
-        if reg is None or reg.width <= 0:
-            return                      # 布局未就绪
-        from .items import active_item, is_item
-        prof = active_item(ctx, 'profile')
-        if not (is_item(prof, 'profile') and prof.type == 'CURVE'):
-            return
-        want = (wptr, aptr)
-        if STATE.get('want') != want:
-            STATE['want'] = want
-            if not bpy.app.timers.is_registered(_start_timer):
-                bpy.app.timers.register(_start_timer, first_interval=0.05, persistent=True)
-    except Exception:
-        pass                            # 探针永不抛
-
-
-def _start_timer():
-    """主循环安全点执行调起（不在 draw 栈内，调 ops 合法）。"""
-    want = STATE.get('want')
-    if STATE.get('op') is not None or want is None:
-        STATE.pop('want', None)
-        return None                     # 已在跑/无需求：停表
-    try:
-        ctx = bpy.context
-        wm = ctx.window_manager
-        wptr, aptr = want
-        w = next((w for w in wm.windows if str(w.as_pointer()) == wptr), None)
-        area = next((a for a in (w.screen.areas if w else [])
-                     if str(a.as_pointer()) == aptr), None)
-        if w is None or area is None:
-            STATE.pop('want', None)
-            return None                 # 面板没了：停表
-        reg = _view3d_region_of(area)
-        if reg is not None and reg.width > 0:
-            try:
-                with ctx.temp_override(window=w, area=area, region=reg,
-                                       scene=ctx.scene, view_layer=ctx.view_layer):
-                    bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT')
-            except RuntimeError:
-                pass                    # （窗口事件先起了一个：下一帧探针不再标记）
-    except Exception:
-        pass
-    STATE.pop('want', None)
-    return None                         # 单次执行即停；探针会按需再标记
-
-
 def register():
     for c in classes:
         bpy.utils.register_class(c)
-    STATE['auto'] = bpy.types.SpaceView3D.draw_handler_add(
-        _auto_start, (), 'WINDOW', 'POST_PIXEL')
 
 
 def unregister():
@@ -794,12 +724,6 @@ def unregister():
     if op is not None:
         STATE['op'] = None
     h = STATE.pop('handle', None)
-    if h is not None:
-        try:
-            bpy.types.SpaceView3D.draw_handler_remove(h, 'WINDOW')
-        except ValueError:
-            pass
-    h = STATE.pop('auto', None)
     if h is not None:
         try:
             bpy.types.SpaceView3D.draw_handler_remove(h, 'WINDOW')
