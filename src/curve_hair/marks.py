@@ -368,70 +368,93 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         return {'FINISHED'}
 
 
-# ---------------------------------------------------------------- 原生「转换为」菜单追加项
+# ---------------------------------------------------------------- 菜单追加项
+#
+# 有两个不同的菜单都会显示「转换为」，且它们互不相干：
+#   1) 3D 视图头部 物体 > 转换为   → VIEW3D_MT_object_convert（一个真正的 Menu 类）
+#   2) 视口右键菜单里的 转换为     → VIEW3D_MT_object_context_menu 内部调用
+#      layout.operator_menu_enum("object.convert", "target")，直接把 enum 项列出来，
+#      完全不经过 VIEW3D_MT_object_convert.draw()。
+# 所以两边都必须挂，否则从右键菜单永远看不到（v0.27.3 修正）。
 
-def _draw_log(ob):
+def _draw_log(where, ob):
     """诊断用：记录菜单确实被绘制过（写到系统临时目录，很小）。"""
     try:
         import os
         import tempfile
         p = os.path.join(tempfile.gettempdir(), 'hc_convert_menu.log')
         with open(p, 'a', encoding='utf-8') as f:
-            f.write(f'called ob={getattr(ob, "name", None)} '
+            f.write(f'[{where}] ob={getattr(ob, "name", None)} '
                     f'type={getattr(ob, "type", None)}\n')
     except Exception:
         pass
 
 
-def menu_convert(self, context):
-    """在原生 物体 > 转换为 子菜单末尾追加一项（不替换任何原生项）。
+def _draw_item(layout):
+    layout.separator()
+    layout.operator(CH_OT_c2t_bake_marked.bl_idname,
+                    text="转为网格（按标记加边）", icon='MOD_MESHDEFORM')
 
-    v0.27.2：不做任何对象类型过滤——过滤会让菜单项在某些情况下"凭空消失"，
-    排查成本极高。是否可点由算子 poll 决定（不满足时置灰）。
+
+def menu_convert(self, context):
+    """头部 物体 > 转换为 子菜单末尾追加一项（不替换任何原生项）。
+
+    不做对象类型过滤——过滤会让菜单项在某些情况下"凭空消失"，
+    是否可点由算子 poll 决定（不满足时置灰）。
     """
-    ob = getattr(context, 'active_object', None)
-    _draw_log(ob)
-    self.layout.separator()
-    self.layout.operator(CH_OT_c2t_bake_marked.bl_idname,
-                         text="转为网格（按标记加边）", icon='MOD_MESHDEFORM')
+    _draw_log('convert', getattr(context, 'active_object', None))
+    _draw_item(self.layout)
+
+
+def menu_context(self, context):
+    """视口右键菜单末尾追加一项。
+
+    右键菜单里的「转换为」是 operator_menu_enum 直出的 enum，无法把项塞进
+    那个子菜单里，所以放在右键菜单末尾（原生项一个不动）。
+    """
+    _draw_log('context', getattr(context, 'active_object', None))
+    _draw_item(self.layout)
 
 
 classes = (CH_OT_marks_toggle, CH_OT_marks_clear, CH_OT_c2t_bake_marked)
 
-_MENU_IDNAME = 'VIEW3D_MT_object_convert'
-
-
-def _menu_class():
-    return getattr(bpy.types, _MENU_IDNAME, None)
+# (菜单类 idname, 追加函数)
+_MENU_HOOKS = (
+    ('VIEW3D_MT_object_convert', menu_convert),
+    ('VIEW3D_MT_object_context_menu', menu_context),
+)
 
 
 def _hook_menu():
-    """把 menu_convert 挂到原生「转换为」菜单。成功返回 True。
-
-    扩展是在启动早期注册的，此时 UI 模块可能还没被导入、菜单类还不存在，
-    所以失败时由 load_post 再补一次（见 register）。
-    """
-    menu = _menu_class()
-    if menu is None:
-        return False
-    try:
-        funcs = list(menu._dyn_ui_initialize()) if hasattr(menu, '_dyn_ui_initialize') else []
-    except Exception:
-        funcs = []
-    if menu_convert not in funcs:
-        menu.append(menu_convert)
-    return True
+    """把两个追加函数挂到对应菜单类。全部成功返回 True（幂等）。"""
+    all_ok = True
+    for idname, fn in _MENU_HOOKS:
+        menu = getattr(bpy.types, idname, None)
+        if menu is None:
+            all_ok = False
+            continue
+        try:
+            funcs = list(menu._dyn_ui_initialize())
+        except Exception:
+            funcs = []
+        if fn not in funcs:
+            try:
+                menu.append(fn)
+            except Exception:
+                all_ok = False
+    return all_ok
 
 
 def _unhook_menu():
-    menu = _menu_class()
-    if menu is None or not hasattr(menu, 'remove'):
-        return
-    try:
-        if menu_convert in list(menu._dyn_ui_initialize()):
-            menu.remove(menu_convert)
-    except Exception:
-        pass
+    for idname, fn in _MENU_HOOKS:
+        menu = getattr(bpy.types, idname, None)
+        if menu is None or not hasattr(menu, 'remove'):
+            continue
+        try:
+            if fn in list(menu._dyn_ui_initialize()):
+                menu.remove(fn)
+        except Exception:
+            pass
 
 
 def _on_load_post(*_args):
