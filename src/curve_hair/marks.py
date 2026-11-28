@@ -13,6 +13,7 @@
 """
 
 import json
+import math
 
 import bpy
 
@@ -96,19 +97,141 @@ def remap_after_delete(obj, deleted):
               {x for x in (shift(i) for i in sharp) if x is not None})
 
 
-# ---------------------------------------------------------------- 网格标记
+# ---------------------------------------------------------------- 曲线采样（转换前）
 
-def mark_edges(me, seam_cols, sharp_cols, ring_n):
-    """在网格上按【轮廓点号列】标记纵向边。
+def curve_polyline(curve_obj):
+    """曲线对象 → (点列表, 切线列表)。直接读曲线数据，不受修改器影响。
 
-    纵边 = |a-b| == ring_n（ring-major 布局下唯一）；列号 = min(a,b) % ring_n。
-    写入 Blender 的 sharp_edge / use_seam（EDGE 域 BOOLEAN 属性）。
-    返回 (标记的锐边数, 标记的缝合边数)。
+    必须在 convert 之前调用：转换后曲线数据就没了。
     """
-    if ring_n < 3 or len(me.vertices) < ring_n:
-        return 0, 0
-    # sharp_edge 是 Blender 内置边属性（网格创建时已有默认值），
-    # use_seam 可能不存在。两者都【先整体清零】，否则残留 true 会污染计数。
+    if curve_obj is None or curve_obj.type != 'CURVE':
+        return [], []
+    pts = []
+    tmp_data = None
+    if curve_obj.modifiers or curve_obj.mode == 'EDIT':
+        # 有修改器 / 编辑中：借独立副本求值（副本没有修改器，且带着编辑中的坐标）
+        try:
+            tmp_data = curve_obj.data.copy()
+        except Exception:
+            tmp_data = None
+    data = tmp_data or curve_obj.data
+    tmp = bpy.data.objects.new('__mk_probe', data)
+    bpy.context.scene.collection.objects.link(tmp)
+    try:
+        dg = bpy.context.evaluated_depsgraph_get()
+        ev = tmp.evaluated_get(dg)
+        me = ev.to_mesh()
+        if me is not None:
+            pts = _ordered_chains(me)
+        ev.to_mesh_clear()
+    except Exception:
+        pts = []
+    finally:
+        try:
+            bpy.data.objects.remove(tmp, do_unlink=True)
+        except Exception:
+            pass
+        if tmp_data is not None:
+            try:
+                if tmp_data.users == 0:
+                    bpy.data.curves.remove(tmp_data)
+            except Exception:
+                pass
+    return pts, _tangents(pts)
+
+
+def _ordered_chains(me):
+    """mesh 的边 → 连通分量 → 每链有序点列（一个 spline 一条链）。"""
+    adj = {}
+    for e in me.edges:
+        a, b = e.vertices
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+    seen, out = set(), []
+    for v in adj:
+        if v in seen:
+            continue
+        stack, comp = [v], []
+        while stack:
+            c = stack.pop()
+            if c in seen:
+                continue
+            seen.add(c)
+            comp.append(c)
+            stack.extend(adj.get(c, ()))
+        if len(comp) < 2:
+            continue
+        cs = set(comp)
+        start = next((x for x in comp
+                      if len([n for n in adj.get(x, ()) if n in cs]) == 1), comp[0])
+        order, vis = [start], {start}
+        cur = start
+        while True:
+            nx = next((n for n in adj.get(cur, ()) if n not in vis), None)
+            if nx is None:
+                break
+            order.append(nx)
+            vis.add(nx)
+            cur = nx
+        out.extend((me.vertices[i].co.x, me.vertices[i].co.y, me.vertices[i].co.z)
+                   for i in order)
+    return out
+
+
+def _tangents(pts):
+    out = []
+    n = len(pts)
+    for i in range(n):
+        a = pts[max(i - 1, 0)]
+        b = pts[min(i + 1, n - 1)]
+        d = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+        L = math.sqrt(d[0] ** 2 + d[1] ** 2 + d[2] ** 2) or 1.0
+        out.append((d[0] / L, d[1] / L, d[2] / L))
+    return out
+
+
+def _nearest(pts, p):
+    best, bd = 0, float('inf')
+    for i, q in enumerate(pts):
+        d = (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2
+        if d < bd:
+            bd, best = d, i
+    return best
+
+
+def _frame_at(pts, tans, p):
+    """点 p 处：切线 t、离曲线点的偏移在截面基上的 (u, w) 分量。"""
+    i = _nearest(pts, p)
+    t = tans[i]
+    q = pts[i]
+    off = (p[0] - q[0], p[1] - q[1], p[2] - q[2])
+    ax = (1.0, 0.0, 0.0) if abs(t[0]) < 0.9 else (0.0, 1.0, 0.0)
+    d = ax[0] * t[0] + ax[1] * t[1] + ax[2] * t[2]
+    u = (ax[0] - t[0] * d, ax[1] - t[1] * d, ax[2] - t[2] * d)
+    L = math.sqrt(u[0] ** 2 + u[1] ** 2 + u[2] ** 2) or 1.0
+    u = (u[0] / L, u[1] / L, u[2] / L)
+    w = (t[1] * u[2] - t[2] * u[1],
+         t[2] * u[0] - t[0] * u[2],
+         t[0] * u[1] - t[1] * u[0])
+    return t, (off[0] * u[0] + off[1] * u[1] + off[2] * u[2],
+               off[0] * w[0] + off[1] * w[1] + off[2] * w[2])
+
+
+# ---------------------------------------------------------------- 网格标边（几何判定）
+
+def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d=None):
+    """按【几何方向】给纵向边加锐边/缝合边（不依赖顶点索引顺序）。
+
+    纵向边 = 方向与曲线局部切线夹角小（沿管身）；横向边 = 绕截面。
+    纵向边按连通分量聚成"列"，再按截面角度与轮廓点配对，
+    于是"轮廓第 j 点被标记"→"第 j 列整列加边"。
+
+    返回 (锐边数, 缝合边数, 命中列数, 总列数)。
+    """
+    pts, tans = polyline
+    if not pts or not me.edges:
+        return 0, 0, 0, 0
+    # sharp_edge 是内置属性（网格创建时已带默认值），必须整体清零
     if 'sharp_edge' not in me.attributes:
         me.attributes.new('sharp_edge', 'BOOLEAN', 'EDGE')
     if 'use_seam' not in me.attributes:
@@ -119,19 +242,99 @@ def mark_edges(me, seam_cols, sharp_cols, ring_n):
         d.value = False
     for d in a_seam.data:
         d.value = False
-    n_sharp = n_seam = 0
+
+    # 1) 分类：边方向 vs 局部切线
+    longs = []
     for e in me.edges:
         a, b = e.vertices
-        if abs(a - b) != ring_n:
-            continue                      # 不是纵向边
-        col = min(a, b) % ring_n
-        if col in sharp_cols:
-            a_sharp.data[e.index].value = True
-            n_sharp += 1
-        elif col in seam_cols:
-            a_seam.data[e.index].value = True
-            n_seam += 1
-    return n_sharp, n_seam
+        va, vb = me.vertices[a].co, me.vertices[b].co
+        dx, dy, dz = vb.x - va.x, vb.y - va.y, vb.z - va.z
+        L = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if L < 1e-9:
+            continue
+        mid = ((va.x + vb.x) / 2, (va.y + vb.y) / 2, (va.z + vb.z) / 2)
+        t = tans[_nearest(pts, mid)]
+        dot = abs((dx / L) * t[0] + (dy / L) * t[1] + (dz / L) * t[2])
+        if dot > 0.6:
+            longs.append(e)
+    if not longs:
+        return 0, 0, 0, 0
+
+    # 2) 纵向边 → 连通分量 = 列
+    adj = {}
+    for e in longs:
+        a, b = e.vertices
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+    seen, cols = set(), []
+    for v in adj:
+        if v in seen:
+            continue
+        stack, vs = [v], []
+        while stack:
+            c = stack.pop()
+            if c in seen:
+                continue
+            seen.add(c)
+            vs.append(c)
+            stack.extend(adj.get(c, ()))
+        if vs:
+            cols.append(vs)
+    if not cols:
+        return 0, 0, 0, 0
+
+    # 3) 列 → 轮廓点：按截面角度排序配对
+    def col_angle(vs):
+        v = me.vertices[vs[0]].co
+        _t, (ou, ow) = _frame_at(pts, tans, (v.x, v.y, v.z))
+        return math.atan2(ow, ou)
+
+    angles = [col_angle(vs) for vs in cols]
+    n = len(cols)
+    prof = [(i, math.atan2(p[1], p[0])) for i, p in enumerate(profile2d or ())]
+    if len(prof) == n:
+        col_to_prof = {}
+        by_col = sorted(range(n), key=lambda k: angles[k])
+        by_prof = sorted(prof, key=lambda x: x[1])
+        for k in range(n):
+            col_to_prof[by_col[k]] = by_prof[k][0]
+    else:
+        col_to_prof = {}
+        for k in range(n):
+            best, bd = 0, 1e9
+            for i, a in prof:
+                dd = abs((angles[k] - a + math.pi) % (2 * math.pi) - math.pi)
+                if dd < bd:
+                    bd, best = dd, i
+            col_to_prof[k] = best
+
+    # 4) 标边
+    col_edges = {k: [] for k in range(n)}
+    col_of_v = {}
+    for k, vs in enumerate(cols):
+        for v in vs:
+            col_of_v[v] = k
+    for e in longs:
+        a, b = e.vertices
+        col_edges[col_of_v.get(a, -1)].append(e)
+
+    n_sharp = n_seam = 0
+    hit = 0
+    for k in range(n):
+        pi = col_to_prof.get(k)
+        want_sharp = pi in sharp_idx
+        want_seam = pi in seam_idx
+        if not (want_sharp or want_seam):
+            continue
+        hit += 1
+        for e in col_edges.get(k, ()):
+            if want_sharp:
+                a_sharp.data[e.index].value = True
+                n_sharp += 1
+            else:
+                a_seam.data[e.index].value = True
+                n_seam += 1
+    return n_sharp, n_seam, hit, n
 
 
 # ---------------------------------------------------------------- Curve to Tube 参数
@@ -160,6 +363,16 @@ def _input(mod, key, default=None):
 def profile_object_of(mod):
     ob = _input(mod, 'Socket_3')
     return ob if (ob is not None and getattr(ob, 'type', None) == 'CURVE') else None
+
+
+def profile_points2d(profile_ob):
+    """轮廓对象的全部点（2D），按样条顺序。"""
+    if profile_ob is None or profile_ob.type != 'CURVE' or not profile_ob.data.splines:
+        return []
+    sp = profile_ob.data.splines[0]
+    if sp.type == 'BEZIER':
+        return [(bp.co.x, bp.co.y) for bp in sp.bezier_points]
+    return [(p.co.x, p.co.y) for p in sp.points]
 
 
 def profile_point_count(profile_ob):
@@ -267,14 +480,12 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         if mod is None:
             self.report({'WARNING'}, "当前曲线没有 Curve to Tube 修改器")
             return {'CANCELLED'}
-        # 先取参数（转换后就没了）
-        n = ring_n_of(mod)
         prof = profile_object_of(mod)
         seam, sharp = get_marks(prof)
+        prof2d = profile_points2d(prof)
+        # 转换前先采样曲线路径（convert 之后曲线数据就没了）
+        poly = curve_polyline(ob)
         name = ob.name
-        # 转网格：convert 会就地替换对象的数据（同一 object，类型变 MESH），
-        # 但用 bpy.ops 时可能同时新建对象，所以要用【返回的活动对象】并在
-        # 转换前清掉选择，避免旧曲线残留导致名字冲突。
         try:
             with context.temp_override(object=ob, active_object=ob,
                                        selected_objects=[ob],
@@ -283,10 +494,8 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         except RuntimeError as e:
             self.report({'WARNING'}, f"转换失败: {e}")
             return {'CANCELLED'}
-        # 就地转换：原对象类型已变，重新取一次引用
         ob = context.view_layer.objects.active or bpy.data.objects.get(name) or ob
         if ob.type != 'MESH':
-            # 兜底：找同名/同 data 的网格对象
             cand = bpy.data.objects.get(name)
             if cand is not None and cand.type == 'MESH':
                 ob = cand
@@ -297,20 +506,14 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         if not hasattr(me, 'vertices'):
             self.report({'WARNING'}, "转换结果不是网格数据")
             return {'CANCELLED'}
-        nv = len(me.vertices)
-        if nv % n != 0:
-            self.report({'WARNING'},
-                        f"网格顶点数 {nv} 不是每环点数 {n} 的整数倍"
-                        f"（环数推断失败，已跳过标记）")
-            return {'FINISHED'}
         if not (seam or sharp):
-            self.report({'INFO'}, f"已转为网格（轮廓无标记，未加边）")
+            self.report({'INFO'}, f"已转为网格（{len(me.vertices)} 顶点；轮廓无标记，未加边）")
             return {'FINISHED'}
-        ns, nse = mark_edges(me, seam, sharp, n)
+        ns, nse, hit, total = mark_longitudinal(me, poly, seam, sharp, prof2d)
         me.update()
         self.report({'INFO'},
                     f"已转为网格：锐边 {ns} 条、缝合边 {nse} 条"
-                    f"（轮廓 {n} 点，网格 {nv} 顶点）")
+                    f"（{len(me.vertices)} 顶点；命中 {hit}/{total} 列）")
         return {'FINISHED'}
 
 

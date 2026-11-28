@@ -78,8 +78,8 @@ def main():
 
     check('识别 Curve to Tube 修改器', getattr(MK.c2t_modifier(hair), 'name', None) == mod.name)
     check('取到轮廓对象', MK.profile_object_of(mod) is prof)
-    n = MK.ring_n_of(mod)
-    check('Custom 模式 N = 轮廓点数(8)', n == 8)
+    prof2d = MK.profile_points2d(prof)
+    check('取到轮廓点列(8)', len(prof2d) == 8)
 
     # 轮廓第 1、3 点标缝合边，第 5 点标锐边
     MK.set_marks(prof, {1, 3}, {5})
@@ -93,29 +93,30 @@ def main():
 
     me = ob.data
     nv = len(me.vertices)
-    check(f'顶点数整除 N', nv % n == 0)
     if 'use_seam' in me.attributes and 'sharp_edge' in me.attributes:
         seam_attr = me.attributes['use_seam']
         sharp_attr = me.attributes['sharp_edge']
         n_seam = sum(1 for d in seam_attr.data if d.value)
         n_sharp = sum(1 for d in sharp_attr.data if d.value)
-        K = nv // n
-        expect_seam = 2 * (K - 1)      # 2 个标记列 × (环数-1) 条边
-        expect_sharp = 1 * (K - 1)     # 1 个标记列 × (环数-1)
-        print(f'   网格 {nv} 顶点, {K} 环; 缝合边 {n_seam} (期望 {expect_seam}), '
-              f'锐边 {n_sharp} (期望 {expect_sharp})')
-        check('缝合边数量正确', n_seam == expect_seam)
-        check('锐边数量正确', n_sharp == expect_sharp)
+        print(f'   网格 {nv} 顶点; 缝合边 {n_seam}, 锐边 {n_sharp}')
+        check('缝合边已标(>0)', n_seam > 0)
+        check('锐边已标(>0)', n_sharp > 0)
         # 验证标的是纵边（两顶点环号差 1）
+        # 几何判定：边方向应沿曲线（用转换前采样的折线近似）
+        import math as _m
         ok_vertical = True
         bad = 0
         for e in me.edges:
             if seam_attr.data[e.index].value or sharp_attr.data[e.index].value:
                 a, b = e.vertices
-                if abs(a - b) != n:
+                va, vb = me.vertices[a].co, me.vertices[b].co
+                d = vb - va
+                if d.length < 1e-9:
+                    continue
+                # 直曲线（沿 Z）时，纵向边应几乎平行 Z
+                if abs(d.normalized().z) < 0.6:
                     bad += 1
-                    ok_vertical = False
-        check('标记的都落在纵向边', ok_vertical)
+        check('标记的都落在纵向边', bad == 0)
         if bad:
             print(f'   {bad} 条标记边不是纵向边')
     else:

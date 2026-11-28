@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "curve_hair"
-version = "0.26.0"
+version = "0.26.1"
 name = "Curve Hair Tools 曲线头发工具"
 tagline = "动漫头发混合建模工具集：轮廓曲线管理编辑"
 maintainer = "Curve Hair Dev"
