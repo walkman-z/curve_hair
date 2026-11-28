@@ -643,12 +643,19 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
 
     def _end(self, context, commit=True):
         """结束会话：commit=True 且有改动 → 压【一步】undo（整次编辑一次撤销）；
-        commit=False（异常）→ 还原到会话起点。"""
+        commit=False（异常）→ 还原到会话起点。
+        结束时调用 STATE['on_end'] 钩子（内置轮廓用它"写回 + 删临时对象"）。"""
         if commit and getattr(self, 'dirty', False):
             self._push_undo(context)
         elif not commit:
             try:
                 self._restore_raw(getattr(self, 'snap0', None))
+            except Exception:
+                pass
+        hook = STATE.pop('on_end', None)
+        if hook is not None:
+            try:
+                hook(context, commit)
             except Exception:
                 pass
         STATE['op'] = None

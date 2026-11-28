@@ -615,6 +615,44 @@ def _flush():
 # =============================================================== 内置轮廓编辑
 
 EDITOR_PREFIX = 'HC2_内置轮廓_'
+HIDDEN_COLL_NAME = 'HC2_临时轮廓编辑'
+
+
+def _hidden_collection():
+    """内置轮廓编辑对象专用的隐藏集合（Outliner 里排除、视图层禁用）。"""
+    col = bpy.data.collections.get(HIDDEN_COLL_NAME)
+    if col is None:
+        col = bpy.data.collections.new(HIDDEN_COLL_NAME)
+        bpy.context.scene.collection.children.link(col)
+        col.hide_viewport = True
+        col.hide_render = True
+        # Outliner 里也看不到（视图层排除）
+        try:
+            lc = bpy.context.view_layer.layer_collection.children.get(HIDDEN_COLL_NAME)
+            if lc is not None:
+                lc.exclude = True
+        except Exception:
+            pass
+    return col
+
+
+def drop_editor_objects():
+    """删除所有内置轮廓编辑用的临时对象与隐藏集合（编辑结束/取消时调用）。"""
+    col = bpy.data.collections.get(HIDDEN_COLL_NAME)
+    if col is None:
+        return
+    for ob in list(col.objects):
+        data = ob.data
+        bpy.data.objects.remove(ob, do_unlink=True)
+        try:
+            if data is not None and data.users == 0:
+                bpy.data.curves.remove(data)
+        except Exception:
+            pass
+    try:
+        bpy.data.collections.remove(col)
+    except Exception:
+        pass
 
 
 def editor_object(curve, which='root'):
@@ -632,9 +670,9 @@ def editor_object(curve, which='root'):
             sp.points[i].co = (x, y, 0.0, 1.0)
         sp.use_cyclic_u = True
         ob = bpy.data.objects.new(name, cu)
-        bpy.context.scene.collection.objects.link(ob)
+        _hidden_collection().objects.link(ob)
         ob.hide_viewport = True
-        ob.hide_set(True)
+        ob.hide_select = True
         ob[T2_EDITOR] = curve.name
         ob[T2_EDITOR_WHICH] = which
     else:
@@ -683,11 +721,28 @@ class CH_OT_hair2_edit_builtin(bpy.types.Operator):
         return is_tube2(context.active_object)
 
     def execute(self, context):
+        from . import profile_frame as PF
         curve = context.active_object
         which = 'root' if self.which == 'ROOT' else 'tip'
         ob = editor_object(curve, which)
-        # 让帧编辑器编辑这个临时对象
+        curve_name = curve.name
+
+        def on_end(_ctx, commit):
+            """帧编辑器关闭时：确认则写回并重建，然后删掉临时对象（不留在场景里）。"""
+            try:
+                c2 = bpy.data.objects.get(curve_name)
+                if c2 is not None:
+                    if commit:
+                        apply_from_editor(c2, which)
+                    else:
+                        # 取消：丢弃改动
+                        _cache.pop(c2.name, None)
+            finally:
+                drop_editor_objects()
+
+        # 让帧编辑器编辑这个临时对象，结束后自动清理
         bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT', profile=ob.name)
+        PF.STATE['on_end'] = on_end
         return {'FINISHED'}
 
 

@@ -263,6 +263,20 @@ def main():
         check('网格贴合曲线起点（无偏移）', (c4 - expect4).length < 0.01)
         print(f'  首环中心 {tuple(round(v,2) for v in c4)} vs 预期 {tuple(expect4)}')
 
+    # ===== 内置轮廓编辑对象不外露 =====
+    ed = T.editor_object(hair2, 'root')
+    check('编辑对象在隐藏集合', all(c.name == T.HIDDEN_COLL_NAME for c in ed.users_collection))
+    check('编辑对象 hide_viewport', ed.hide_viewport is True)
+    check('编辑对象 hide_select', ed.hide_select is True)
+    vis_names = [o.name for o in bpy.context.view_layer.objects if o.visible_get()]
+    check('编辑对象不在可见列表', ed.name not in vis_names)
+    col = bpy.data.collections.get(T.HIDDEN_COLL_NAME)
+    check('隐藏集合 hide_viewport', col is not None and col.hide_viewport is True)
+    ed_name = ed.name
+    T.drop_editor_objects()
+    check('清理后对象消失', bpy.data.objects.get(ed_name) is None)
+    check('清理后集合消失', bpy.data.collections.get(T.HIDDEN_COLL_NAME) is None)
+
     # ===== 烘焙 =====
     hair_name = hair.name
     child_name = child.name
