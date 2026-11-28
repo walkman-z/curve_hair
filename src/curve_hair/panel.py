@@ -284,14 +284,24 @@ class CH_PT_main(bpy.types.Panel):
         elif act is not None and T2.is_tube2(act):
             pr = T2.params(act)
             col2 = box.column(align=True)
-            r = col2.row()
-            r.label(text=f"根：{pr[T2.P_ROOT] or '内置默认'}")
+            # 根部/梢部：内置轮廓可直接编辑（无需外部物体）
+            r = col2.row(align=True)
+            r.label(text=f"根：{pr[T2.P_ROOT] or '内置'}")
             if pr[T2.P_ROOT]:
-                r.operator("curve_hair.edit_curve_profile", text="编辑", icon='CURVE_DATA').profile = pr[T2.P_ROOT]
-            r = col2.row()
-            r.label(text=f"梢：{pr[T2.P_TIP] or '内置默认'}")
+                r.operator("curve_hair.edit_curve_profile", text="", icon='CURVE_DATA').profile = pr[T2.P_ROOT]
+            else:
+                op = r.operator("curve_hair.hair2_edit_builtin", text="", icon='CURVE_DATA')
+                op.which = 'ROOT'
+            r = col2.row(align=True)
+            r.label(text=f"梢：{pr[T2.P_TIP] or '内置'}")
             if pr[T2.P_TIP]:
-                r.operator("curve_hair.edit_curve_profile", text="编辑", icon='CURVE_DATA').profile = pr[T2.P_TIP]
+                r.operator("curve_hair.edit_curve_profile", text="", icon='CURVE_DATA').profile = pr[T2.P_TIP]
+            else:
+                op = r.operator("curve_hair.hair2_edit_builtin", text="", icon='CURVE_DATA')
+                op.which = 'TIP'
+            col2.operator("curve_hair.hair2_apply_builtin",
+                          text="应用内置轮廓改动", icon='CHECKMARK').which = 'ROOT'
+            col2.label(text="所有 spline 共用这两个轮廓", icon='INFO')
             box.prop(act, f'["{T2.P_SCALE}"]', text="Scale")
             box.prop(act, f'["{T2.P_RINGS}"]', text="Profile Resolution")
             box.prop(act, f'["{T2.P_SMOOTH}"]', text="Shade Smooth")

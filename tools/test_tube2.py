@@ -181,6 +181,55 @@ def main():
     sig_after = T._signature(mob, bpy.context.evaluated_depsgraph_get(), T.params(mob))[1]
     check('新增 spline 使签名变化（会触发重建）', sig_before != sig_after)
 
+    # ===== 内置轮廓可编辑（无外部物体）=====
+    hair2 = mk_curve('内置轮廓测试', line)
+    bpy.context.view_layer.objects.active = hair2
+    bpy.ops.curve_hair.hair2_add(root='', tip='')
+    check('未指定轮廓也能建（用内置）', T.is_tube2(hair2))
+    pts0 = T.builtin_profile(hair2, 'root')
+    check('内置轮廓有默认值', len(pts0) >= 3)
+    T.set_builtin_profile(hair2, 'root', [(0.1, -0.01), (0.1, 0.01), (-0.1, 0.01), (-0.1, -0.01)])
+    pts1 = T.builtin_profile(hair2, 'root')
+    check('内置轮廓可改写', abs(pts1[0][0] - 0.1) < 1e-6)
+
+    # ===== 半径 / 倾斜 生效 =====
+    hc3 = mk_curve('半径测试', [(0, 0, i * 0.2) for i in range(5)])
+    bpy.context.view_layer.objects.active = hc3
+    bpy.ops.curve_hair.hair2_add(root='', tip='')
+    ch3 = T._child_of(hc3)
+    rings3 = hc3.get(T.P_RINGS)
+
+    def ring_r(idx):
+        vs = ch3.data.vertices[idx * rings3:(idx + 1) * rings3]
+        return max(math.hypot(v.co.x, v.co.y) for v in vs)
+
+    r0 = ring_r(0)
+    hc3.data.splines[0].points[2].radius = 2.0
+    T._cache.pop(hc3.name, None)
+    T.rebuild(hc3, force=True)
+    r_mid = ring_r(24)
+    check('radius=2 使中段变粗', r_mid > r0 * 1.5)
+
+    hc3.data.splines[0].points[2].radius = 1.0
+    hc3.data.splines[0].points[2].tilt = math.radians(45)
+    T._cache.pop(hc3.name, None)
+    T.rebuild(hc3, force=True)
+    vs = ch3.data.vertices[24 * rings3:25 * rings3]
+    xs = [v.co.x for v in vs]
+    check('tilt=45° 旋转截面', (max(xs) - min(xs)) > 0.07)
+
+    # ===== 曲线缩放传递到网格 =====
+    v_before = (ch3.matrix_world @ ch3.data.vertices[0].co).copy()
+    hc3.scale = (2.0, 2.0, 2.0)
+    bpy.context.view_layer.update()
+    v_after = (ch3.matrix_world @ ch3.data.vertices[0].co).copy()
+    check('曲线缩放传递到网格', abs(v_after.x - v_before.x * 2) < 0.01)
+    hc3.scale = (1.0, 1.0, 1.0)
+
+    # ===== 子网格防误操作 =====
+    check('子网格不可选（防误删）', ch3.hide_select is True)
+    check('子网格父级绑定曲线', ch3.parent is hc3)
+
     # ===== 烘焙 =====
     hair_name = hair.name
     child_name = child.name

@@ -32,8 +32,10 @@ P_RS_LENGTH = 'hc2_rs_length'
 P_RS_SCALE = 'hc2_rs_scale'
 P_RADIUS = 'hc2_use_radius'
 P_TWIST = 'hc2_twist'          # 梢部轮廓绕轴旋转（度）——对齐两个轮廓的起点
-P_ROOT = 'hc2_root'            # 根部轮廓对象名
-P_TIP = 'hc2_tip'              # 梢部轮廓对象名
+P_ROOT = 'hc2_root'            # 根部轮廓对象名（留空 = 用内置）
+P_TIP = 'hc2_tip'              # 梢部轮廓对象名（留空 = 用内置）
+P_PTS_ROOT = 'hc2_pts_root'    # 内置根部轮廓点列（JSON，留空 = DEFAULT_PROFILE）
+P_PTS_TIP = 'hc2_pts_tip'      # 内置梢部轮廓点列（JSON，同上）
 P_MESH = 'hc2_mesh'            # 子网格对象名
 P_TAG = 'hc2_tube'             # 源曲线标记：这是两段轮廓管型
 P_MESH_TAG = 'hc2_tube_mesh'   # 子网格标记：它属于哪条曲线
@@ -56,6 +58,27 @@ DEFAULTS = {
     P_RADIUS: True,
     P_TWIST: 0.0,
 }
+
+
+def builtin_profile(obj, which='root'):
+    """对象上存的内置轮廓点列；没有则返回默认方形。"""
+    import json
+    key = P_PTS_ROOT if which == 'root' else P_PTS_TIP
+    raw = obj.get(key, '')
+    if raw:
+        try:
+            pts = json.loads(raw)
+            if isinstance(pts, list) and len(pts) >= 3:
+                return [(float(p[0]), float(p[1])) for p in pts]
+        except Exception:
+            pass
+    return list(DEFAULT_PROFILE)
+
+
+def set_builtin_profile(obj, which, pts):
+    import json
+    key = P_PTS_ROOT if which == 'root' else P_PTS_TIP
+    obj[key] = json.dumps([[float(x), float(y)] for x, y in pts])
 
 
 def params(obj):
@@ -199,12 +222,14 @@ def frames(pts):
 
 
 def sweep(points, root2d, tip2d, ring_count, scale=1.0,
-          radii=None, twist_deg=0.0):
+          radii=None, twists=None, twist_deg=0.0):
     """两段轮廓扫掠。
 
     points: [(x,y,z)] 沿曲线的采样点（≥2）
     root2d / tip2d: [(x,y)] 截面点（会被重采样到 ring_count）
-    radii: 每个曲线点的半径系数（Consider Curve Radius），None 表示全 1
+    radii: 每个曲线点的半径系数（曲线点的 radius 属性）
+    twists: 每个曲线点的倾斜（弧度，曲线点的 tilt 属性），绕切线旋转截面
+    twist_deg: 整体扭转（梢部相对根部的额外旋转，度）
     返回 (verts, faces)；faces 是四边面，不封口。
     """
     k_len = len(points)
@@ -219,11 +244,13 @@ def sweep(points, root2d, tip2d, ring_count, scale=1.0,
         t = i / (k_len - 1)
         _tan, nrm, bin_ = fr[i]
         rad = (radii[i] if radii else 1.0) * scale
-        c, s_ = math.cos(twist * t), math.sin(twist * t)
+        tilt = twists[i] if twists else 0.0        # Blender 的 tilt 已是弧度
+        ang = tilt + twist * t
+        c, s_ = math.cos(ang), math.sin(ang)
         for j in range(ring_count):
             px = root[j][0] + (tip[j][0] - root[j][0]) * t
             py = root[j][1] + (tip[j][1] - root[j][1]) * t
-            if twist:
+            if ang:
                 px, py = px * c - py * s_, px * s_ + py * c
             verts.append((points[i][0] + bin_[0] * px * rad + nrm[0] * py * rad,
                           points[i][1] + bin_[1] * px * rad + nrm[1] * py * rad,
@@ -315,17 +342,21 @@ def _profile_points(obj, dg):
     return [(p.co.x, p.co.y) for p in sp.points]
 
 
-def _radii_along(obj, count):
-    """曲线点半径（Consider Curve Radius）：按索引线性取样到 count 个。"""
-    if obj is None or obj.type != 'CURVE' or not obj.data.splines:
+def _per_point_values(curve, chain_index, count, attr):
+    """按链取曲线点的逐点属性（radius / tilt），线性重采样到 count 个。
+    返回 None 表示该属性全为默认值（不参与）。"""
+    if curve is None or curve.type != 'CURVE':
         return None
-    sp = obj.data.splines[0]
-    src = ([bp.radius for bp in sp.bezier_points] if sp.type == 'BEZIER'
-           else [p.radius for p in sp.points])
+    if chain_index >= len(curve.data.splines):
+        return None
+    sp = curve.data.splines[chain_index]
+    src = ([getattr(bp, attr) for bp in sp.bezier_points] if sp.type == 'BEZIER'
+           else [getattr(p, attr) for p in sp.points])
     if not src:
         return None
-    if all(abs(r - 1.0) < 1e-6 for r in src):
-        return None                       # 全 1：不用半径
+    default = 1.0 if attr == 'radius' else 0.0
+    if all(abs(v - default) < 1e-6 for v in src):
+        return None                        # 全默认：不用
     n = len(src)
     out = []
     for i in range(count):
@@ -338,18 +369,35 @@ def _radii_along(obj, count):
     return out
 
 
+def _radii_along(obj, count, chain_index=0):
+    return _per_point_values(obj, chain_index, count, 'radius')
+
+
+def _tilts_along(obj, count, chain_index=0):
+    return _per_point_values(obj, chain_index, count, 'tilt')
+
+
 def _signature(curve, dg, pr):
     """重建判定签名：每条链的点、轮廓点、参数。"""
     chains = _ordered_curve_chains(curve, dg)
     root = bpy.data.objects.get(pr[P_ROOT]) if pr[P_ROOT] else None
     tip = bpy.data.objects.get(pr[P_TIP]) if pr[P_TIP] else None
-    rpts = _profile_points(root, dg) if root is not None else list(DEFAULT_PROFILE)
-    tpts = _profile_points(tip, dg) if tip is not None else list(DEFAULT_PROFILE)
+    rpts = _profile_points(root, dg) if root is not None else builtin_profile(curve, 'root')
+    tpts = _profile_points(tip, dg) if tip is not None else builtin_profile(curve, 'tip')
     chain_sig = tuple(
         (len(ch), tuple(round(c, 5) for p in ch[:2] for c in p),
          tuple(round(c, 5) for p in ch[-2:] for c in p))
         for ch in chains)
-    sig = (chain_sig,
+    # 逐链的 radius / tilt（改这两个也要重建）
+    rt_sig = []
+    for ci, ch in enumerate(chains):
+        rr = _radii_along(curve, max(2, len(ch)), ci)
+        tt = _tilts_along(curve, max(2, len(ch)), ci)
+        rt_sig.append((tuple(round(v, 5) for v in rr) if rr else None,
+                       tuple(round(v, 5) for v in tt) if tt else None))
+    bp = (tuple(round(c, 5) for p in builtin_profile(curve, 'root') for c in p),
+          tuple(round(c, 5) for p in builtin_profile(curve, 'tip') for c in p))
+    sig = (chain_sig, tuple(rt_sig), bp,
            len(rpts), tuple(round(c, 5) for p in rpts[:3] for c in p),
            len(tpts), tuple(round(c, 5) for p in tpts[:3] for c in p),
            tuple(pr[k] for k in (P_SCALE, P_RINGS, P_RESAMPLE, P_RS_MODE,
@@ -372,15 +420,15 @@ def rebuild(curve, dg=None, force=False):
     _cache[curve.name] = sig
     root = bpy.data.objects.get(pr[P_ROOT]) if pr[P_ROOT] else None
     tip = bpy.data.objects.get(pr[P_TIP]) if pr[P_TIP] else None
-    rpts = _profile_points(root, dg) if root is not None else list(DEFAULT_PROFILE)
-    tpts = _profile_points(tip, dg) if tip is not None else list(DEFAULT_PROFILE)
+    rpts = _profile_points(root, dg) if root is not None else builtin_profile(curve, 'root')
+    tpts = _profile_points(tip, dg) if tip is not None else builtin_profile(curve, 'tip')
     if len(rpts) < 3:
-        rpts = list(DEFAULT_PROFILE)
+        rpts = builtin_profile(curve, 'root')
     if len(tpts) < 3:
-        tpts = list(DEFAULT_PROFILE)
+        tpts = builtin_profile(curve, 'tip')
     rings = max(3, int(pr[P_RINGS]))
     verts, faces = [], []
-    for pts in chains:
+    for ci, pts in enumerate(chains):
         if len(pts) < 2:
             continue
         # Resample（对齐 C&T）
@@ -391,10 +439,12 @@ def rebuild(curve, dg=None, force=False):
                 length = max(1e-4, float(pr[P_RS_LENGTH]))
                 k = max(2, int(poly_length(pts) / length) + 1)
             pts = resample_polyline(pts, k)
-        radii = _radii_along(curve, len(pts)) if pr[P_RADIUS] else None
+        radii = _radii_along(curve, len(pts), ci) if pr[P_RADIUS] else None
+        tilts = _tilts_along(curve, len(pts), ci)
         v, f = sweep(pts, rpts, tpts, rings,
                      scale=float(pr[P_SCALE]),
                      radii=[r * pr[P_RS_SCALE] for r in radii] if radii else None,
+                     twists=tilts,
                      twist_deg=float(pr[P_TWIST]))
         if not v:
             continue
@@ -429,6 +479,11 @@ def _child_of(curve, pr=None, create=False):
     child[P_MESH_TAG] = curve.name
     cols = curve.users_collection
     (cols[0] if cols else bpy.context.scene.collection).objects.link(child)
+    # 防误删/误选（HairMesh 的 hide_select、HairCurveToolkit 的 parent 绑定）
+    child.hide_select = True                  # 视口里选不中，不会被误操作
+    child.parent = curve                      # 源曲线删掉时子网格跟着走
+    # 不设 matrix_parent_inverse：子网格的局部坐标就在曲线局部空间里，
+    # 于是曲线的缩放/旋转/位移会自然地作用到网格上（与 Curve to Tube 一致）
     curve[P_MESH] = child.name
     return child
 
@@ -471,6 +526,109 @@ def _depsgraph_update(scene, depsgraph):
             _rebuilding[0] = False
     except Exception:
         pass
+
+
+# =============================================================== 内置轮廓编辑
+
+EDITOR_PREFIX = 'HC2_内置轮廓_'
+
+
+def editor_object(curve, which='root'):
+    """取/建这条曲线的内置轮廓编辑对象（隐藏的临时曲线，帧编辑器在上面工作）。
+    which: 'root' / 'tip'。编辑器改完点「应用」写回对象属性。"""
+    name = f'{EDITOR_PREFIX}{which}_{curve.name}'
+    ob = bpy.data.objects.get(name)
+    pts = builtin_profile(curve, which)
+    if ob is None:
+        cu = bpy.data.curves.new(name, 'CURVE')
+        cu.dimensions = '2D'
+        sp = cu.splines.new('POLY')
+        sp.points.add(len(pts) - 1)
+        for i, (x, y) in enumerate(pts):
+            sp.points[i].co = (x, y, 0.0, 1.0)
+        sp.use_cyclic_u = True
+        ob = bpy.data.objects.new(name, cu)
+        bpy.context.scene.collection.objects.link(ob)
+        ob.hide_viewport = True
+        ob.hide_set(True)
+        ob[T2_EDITOR] = curve.name
+        ob[T2_EDITOR_WHICH] = which
+    else:
+        # 已有：同步点列（对象属性可能被外部改过）
+        sp = ob.data.splines[0]
+        if len(sp.points) != len(pts):
+            sp.points.add(len(pts) - len(sp.points)) if len(pts) > len(sp.points) else None
+        for i, (x, y) in enumerate(pts[:len(sp.points)]):
+            sp.points[i].co = (x, y, 0.0, 1.0)
+    return ob
+
+
+def apply_from_editor(curve, which='root'):
+    """把编辑对象的点列写回曲线的内置轮廓属性。"""
+    ob = bpy.data.objects.get(f'{EDITOR_PREFIX}{which}_{curve.name}')
+    if ob is None or not ob.data.splines:
+        return False
+    sp = ob.data.splines[0]
+    pts = [(p.co.x, p.co.y) for p in sp.points]
+    if len(pts) < 3:
+        return False
+    set_builtin_profile(curve, which, pts)
+    _cache.pop(curve.name, None)
+    rebuild(curve, force=True)
+    return True
+
+
+T2_EDITOR = 'hc2_editor_for'
+T2_EDITOR_WHICH = 'hc2_editor_which'
+
+
+class CH_OT_hair2_edit_builtin(bpy.types.Operator):
+    """编辑这条曲线的内置轮廓（根部或梢部）：打开帧编辑器，改完自动写回"""
+    bl_idname = "curve_hair.hair2_edit_builtin"
+    bl_label = "编辑内置轮廓"
+    bl_description = ("在帧编辑器里编辑内置轮廓（无需外部轮廓物体），改完自动应用"
+                      "到这条曲线的所有 spline（多 spline 共用同一轮廓）")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    which: bpy.props.EnumProperty(
+        name='Which', default='ROOT',
+        items=(('ROOT', '根部', ''), ('TIP', '梢部', '')))
+
+    @classmethod
+    def poll(cls, context):
+        return is_tube2(context.active_object)
+
+    def execute(self, context):
+        curve = context.active_object
+        which = 'root' if self.which == 'ROOT' else 'tip'
+        ob = editor_object(curve, which)
+        # 让帧编辑器编辑这个临时对象
+        bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT', profile=ob.name)
+        return {'FINISHED'}
+
+
+class CH_OT_hair2_apply_builtin(bpy.types.Operator):
+    """把内置轮廓编辑对象的改动应用回曲线"""
+    bl_idname = "curve_hair.hair2_apply_builtin"
+    bl_label = "应用内置轮廓"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    which: bpy.props.EnumProperty(
+        name='Which', default='ROOT',
+        items=(('ROOT', '根部', ''), ('TIP', '梢部', '')))
+
+    @classmethod
+    def poll(cls, context):
+        return is_tube2(context.active_object)
+
+    def execute(self, context):
+        curve = context.active_object
+        which = 'root' if self.which == 'ROOT' else 'tip'
+        if apply_from_editor(curve, which):
+            self.report({'INFO'}, "内置轮廓已应用")
+            return {'FINISHED'}
+        self.report({'WARNING'}, "没有可应用的编辑对象")
+        return {'CANCELLED'}
 
 
 # =============================================================== 操作符
@@ -564,7 +722,8 @@ class CH_OT_hair2_rebuild(bpy.types.Operator):
         return {'FINISHED'}
 
 
-classes = (CH_OT_hair2_add, CH_OT_hair2_bake, CH_OT_hair2_rebuild)
+classes = (CH_OT_hair2_add, CH_OT_hair2_bake, CH_OT_hair2_rebuild,
+           CH_OT_hair2_edit_builtin, CH_OT_hair2_apply_builtin)
 
 
 def register():
