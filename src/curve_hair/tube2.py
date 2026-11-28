@@ -269,61 +269,104 @@ def sweep(points, root2d, tip2d, ring_count, scale=1.0,
 
 # =============================================================== Blender 侧
 
-def _walk_chain(adj, start):
-    """从 start 沿边走到端点，返回有序顶点索引。"""
-    order, seen = [start], {start}
-    cur = start
-    while True:
-        nxt = next((v for v in adj.get(cur, ()) if v not in seen), None)
-        if nxt is None:
-            return order
-        order.append(nxt)
-        seen.add(nxt)
-        cur = nxt
+def _sample_bezier(sp):
+    """BEZIER 样条 → 折线点（按 scene 的 resolution_u 细分）。"""
+    res = max(1, getattr(sp, 'resolution_u', 12))
+    bps = sp.bezier_points
+    n = len(bps)
+    if n < 2:
+        return [(p.co.x, p.co.y, p.co.z) for p in bps]
+    out = []
+    segs = n if sp.use_cyclic_u else n - 1
+    for i in range(segs):
+        a = bps[i]
+        b = bps[(i + 1) % n]
+        p0 = a.co
+        p1 = a.handle_right
+        p2 = b.handle_left
+        p3 = b.co
+        for k in range(res):
+            t = k / res
+            u = 1.0 - t
+            x = (u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x)
+            y = (u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y)
+            z = (u * u * u * p0.z + 3 * u * u * t * p1.z + 3 * u * t * t * p2.z + t * t * t * p3.z)
+            out.append((x, y, z))
+    last = bps[0] if sp.use_cyclic_u else bps[n - 1]
+    out.append((last.co.x, last.co.y, last.co.z))
+    return out
 
 
-def _ordered_curve_chains(obj, dg):
-    """沿曲线路径有序的采样点，按 spline 拆分（多 spline / spline 分离合并都支持）。
-    返回 [[(x,y,z), ...], ...]——每个连通分量（=一条 spline）一条链。"""
-    try:
-        ev = obj.evaluated_get(dg)
-        me = ev.to_mesh()
-    except Exception:
+def _sample_nurbs(sp):
+    """NURBS/BSPLINE → 折线点：de Boor 求值（有理样条，含权重）。
+
+    Blender 的 NURBS 默认均匀节点向量；use_endpoint_u 时首尾节点重复 order 次（clamped）。
+    """
+    pts = list(sp.points)
+    n = len(pts)
+    order = max(2, min(int(sp.order_u), n))
+    if n < 2:
+        return [(p.co.x, p.co.y, p.co.z) for p in pts]
+    res = max(1, getattr(sp, 'resolution_u', 12))
+    # 齐次控制点 (wx, wy, wz, w)
+    P = [(p.co.x * (p.co[3] if len(p.co) > 3 else 1.0),
+          p.co.y * (p.co[3] if len(p.co) > 3 else 1.0),
+          p.co.z * (p.co[3] if len(p.co) > 3 else 1.0),
+          (p.co[3] if len(p.co) > 3 else 1.0)) for p in pts]
+    m = n + order                                  # 节点数
+    if sp.use_endpoint_u:
+        knots = [0.0] * order + [float(i) for i in range(1, n - order + 1)] + [float(n - order + 1)] * order
+    else:
+        knots = [float(i) for i in range(m)]
+    u0, u1 = knots[order - 1], knots[n]
+    if u1 - u0 < 1e-9:
+        return [(p.co.x, p.co.y, p.co.z) for p in pts]
+    steps = max(1, res * (n - order + 1))
+    out = []
+    for s in range(steps + 1):
+        u = u0 + (u1 - u0) * (s / steps)
+        u = min(u, knots[n] - 1e-9)
+        k = order - 1
+        while k < n - 1 and u >= knots[k + 1]:
+            k += 1
+        d = [P[j + k - order + 1] for j in range(order)]
+        for r in range(1, order):
+            for j in range(order - 1, r - 1, -1):
+                idx = j + k - order + 1
+                den = knots[idx + order - r] - knots[idx]
+                a = 0.0 if abs(den) < 1e-12 else (u - knots[idx]) / den
+                d[j] = tuple(d[j - 1][q] * (1 - a) + d[j][q] * a for q in range(4))
+        w = d[order - 1][3]
+        if abs(w) < 1e-12:
+            out.append((d[order - 1][0], d[order - 1][1], d[order - 1][2]))
+        else:
+            out.append((d[order - 1][0] / w, d[order - 1][1] / w, d[order - 1][2] / w))
+    return out
+
+
+def _sample_spline(sp):
+    """一条样条 → 折线点（不看修改器）。"""
+    if sp.type == 'POLY':
+        return [(p.co.x, p.co.y, p.co.z) for p in sp.points]
+    if sp.type == 'BEZIER':
+        return _sample_bezier(sp)
+    return _sample_nurbs(sp)
+
+
+def _ordered_curve_chains(obj, dg=None):
+    """每条 spline 的路径点（直接读曲线数据，不受修改器影响）。
+
+    关键：不能用 evaluated mesh——曲线若挂着 Curve to Tube 等修改器，
+    求值结果是网格而不是路径，会解析出错位的短管。
+    返回 [[(x,y,z), ...], ...]（局部坐标，与对象矩阵同一空间）。"""
+    if obj is None or obj.type != 'CURVE':
         return []
-    try:
-        if me is None or not me.vertices:
-            return []
-        adj = {}
-        for e in me.edges:
-            a, b = e.vertices
-            adj.setdefault(a, []).append(b)
-            adj.setdefault(b, []).append(a)
-        # 连通分量（一个 spline = 一条链；曲线闭合时无端点，从任意点起走完一圈）
-        seen, chains = set(), []
-        for v in adj:
-            if v in seen:
-                continue
-            stack, comp = [v], []
-            while stack:
-                cur = stack.pop()
-                if cur in seen:
-                    continue
-                seen.add(cur)
-                comp.append(cur)
-                stack.extend(adj.get(cur, ()))
-            if len(comp) < 2:
-                continue
-            cset = set(comp)
-            start = next((x for x in comp if len([n for n in adj.get(x, ()) if n in cset]) == 1), comp[0])
-            order = _walk_chain(adj, start)
-            chains.append([(me.vertices[i].co.x, me.vertices[i].co.y, me.vertices[i].co.z)
-                           for i in order])
-        return chains
-    finally:
-        try:
-            ev.to_mesh_clear()
-        except Exception:
-            pass
+    chains = []
+    for sp in obj.data.splines:
+        pts = _sample_spline(sp)
+        if len(pts) >= 2:
+            chains.append(pts)
+    return chains
 
 
 def _ordered_curve_points(obj, dg):

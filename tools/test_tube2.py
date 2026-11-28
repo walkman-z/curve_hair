@@ -230,6 +230,34 @@ def main():
     check('子网格不可选（防误删）', ch3.hide_select is True)
     check('子网格父级绑定曲线', ch3.parent is hc3)
 
+    # ===== 曲线挂着修改器时不受影响（关键回归：曾有网格偏移 bug）=====
+    asset = os.path.join(bpy.utils.system_resource('DATAFILES', path='assets'),
+                         'nodes', 'geometry_nodes_essentials.blend')
+    with bpy.data.libraries.load(asset) as (df, dt):
+        dt.node_groups = ['Curve to Tube']
+    gn = dt.node_groups[0]
+
+    hc4 = mk_curve('带修改器', [(5.0, 3.0, i * 0.3) for i in range(5)])
+    mod = hc4.modifiers.new('Tube', 'NODES')
+    mod.node_group = gn
+    bpy.context.view_layer.objects.active = hc4
+
+    # 采样必须是曲线路径（5 点），不是修改器输出的管网格
+    raw = T._sample_spline(hc4.data.splines[0])
+    check('带修改器时仍采样到曲线路径', len(raw) == 5)
+
+    bpy.ops.curve_hair.hair2_add(root='', tip='')
+    ch4 = T._child_of(hc4)
+    check('带修改器也能生成子网格', ch4 is not None)
+    if ch4 is not None:
+        import mathutils
+        rings4 = hc4.get(T.P_RINGS)
+        vs4 = [ch4.matrix_world @ v.co for v in ch4.data.vertices[:rings4]]
+        c4 = sum(vs4, mathutils.Vector((0, 0, 0))) / len(vs4)
+        expect4 = mathutils.Vector((5.0, 3.0, 0.0))
+        check('网格贴合曲线起点（无偏移）', (c4 - expect4).length < 0.01)
+        print(f'  首环中心 {tuple(round(v,2) for v in c4)} vs 预期 {tuple(expect4)}')
+
     # ===== 烘焙 =====
     hair_name = hair.name
     child_name = child.name
