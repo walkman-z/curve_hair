@@ -112,12 +112,12 @@ def main():
             if e.use_seam:
                 seam_cols[col] += 1
         P(f'  实际锐边按列 {dict(sharp_cols)} | 缝合边按列 {dict(seam_cols)}')
-        check(f'{tag} · 锐边整列（列1 = 点1）',
+        check(f'{tag} · 锐边整列（列1 = 点1，正序映射）',
               set(sharp_cols) == {1} and sharp_cols[1] == per_col[1],
               f'{dict(sharp_cols)} vs 列1 应 {per_col[1]} 条')
-        check(f'{tag} · 缝合边整列（列2 = 点0）',
-              set(seam_cols) == {2} and seam_cols[2] == per_col[2],
-              f'{dict(seam_cols)} vs 列2 应 {per_col[2]} 条')
+        check(f'{tag} · 缝合边整列（列0 = 点0，正序映射）',
+              set(seam_cols) == {0} and seam_cols[0] == per_col[0],
+              f'{dict(seam_cols)} vs 列0 应 {per_col[0]} 条')
 
     # 1) 基线
     run('基线（无镜像）', [(0.3, 0.0), (0.28, 0.5), (0.22, 1.0), (0.15, 1.5)])

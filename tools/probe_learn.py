@@ -120,8 +120,8 @@ def main():
     seam, sharp = MK.get_marks(prof)
     P('')
     P('=== 用户标记 seam', sorted(seam), 'sharp', sorted(sharp))
-    sharp_cols = {n - 1 - i for i in sharp}
-    seam_cols = {n - 1 - i for i in seam}
+    sharp_cols = set(sharp)
+    seam_cols = set(seam)
     P('  预期 锐边列:', sorted(sharp_cols), '| 缝合列:', sorted(seam_cols))
     P('  预期边数: 锐边', sum(cols[c] for c in sharp_cols),
       '| 缝合', sum(cols[c] for c in seam_cols))

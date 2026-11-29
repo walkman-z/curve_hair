@@ -90,8 +90,8 @@ def analyze(tag, src, n, vmap_fn, uv_fn):
     ns, nse, hit, total = MK.mark_longitudinal(
         me, None, seam, sharp, MK.profile_points2d(prof))
     P(f'  mark_longitudinal → 锐边 {ns} 缝合 {nse} 命中 {hit}/{total} 列')
-    sharp_cols = {n - 1 - i for i in sharp}
-    seam_cols = {n - 1 - i for i in seam}
+    sharp_cols = set(sharp)
+    seam_cols = set(seam)
     P(f'  预期锐边列 {sorted(sharp_cols)} | 缝合列 {sorted(seam_cols)}')
     if uv:
         sc = collections.Counter()

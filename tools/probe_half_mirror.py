@@ -86,8 +86,8 @@ def main():
             sec[col] += 1
     P('  锐边按列:', dict(sorted(sc.items())))
     P('  缝合按列:', dict(sorted(sec.items())))
-    sharp_cols = {n - 1 - i for i in sharp}
-    seam_cols = {n - 1 - i for i in seam}
+    sharp_cols = set(sharp)
+    seam_cols = set(seam)
     P('  预期 锐边列', sorted(sharp_cols), '缝合列', sorted(seam_cols))
     P('  列正确:', set(sc) == sharp_cols, set(sec) == seam_cols)
     half_ok = (set(sc) == sharp_cols and set(sec) == seam_cols)

@@ -100,8 +100,8 @@ def main():
     v2col = {v: i for i, v in enumerate(vs)}
     check('V 值个数 = N', len(vs) == n, f'{len(vs)} vs {n}')
 
-    sharp_cols = {n - 1 - i for i in sharp}
-    seam_cols = {n - 1 - i for i in seam}
+    sharp_cols = set(sharp)
+    seam_cols = set(seam)
     P('预期 锐边列', sorted(sharp_cols), '| 缝合列', sorted(seam_cols))
 
     act_sharp = collections.Counter()

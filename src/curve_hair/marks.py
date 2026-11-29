@@ -237,6 +237,82 @@ def eval_to_mesh(obj):
         obj.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
 
 
+def detect_col_to_prof(me, n, profile2d, base=0):
+    """用几何自检求出 列号 → 轮廓点号 的真实映射。
+
+    做法（不依赖任何索引顺序假设）：
+      1. 取中间一个环的 n 个顶点（col = 0..n-1）
+      2. 环上顶点两两距离矩阵 D3
+      3. 轮廓点两两距离矩阵 D2
+      4. 枚举 2n 种 循环偏移×方向，拟合全局缩放，D3[i][j] ≈ s·D2[perm[i]][perm[j]]
+
+    注意 perm 的语义：D3 下标是【列号】，D2 下标是【轮廓点号】，
+    所以 perm[col] == prof_idx，即 perm 本身就是 col → prof 映射。
+    （v0.33.0 一开始把它的逆用错了，导致标记又反了一次。）
+
+    距离矩阵对旋转/平移/镜像不变，故能唯一确定对应关系。
+    返回 {col: prof_idx}；样本不足或轮廓高度对称时返回 None，调用方退回默认。
+    """
+    if not profile2d or len(profile2d) != n:
+        return None
+    idx = []
+    for e in me.edges:
+        a, b = e.vertices
+        if abs(a - b) != n:
+            continue
+        if (me.vertices[a].co - me.vertices[b].co).length < 1e-6:
+            continue
+        idx.append((e, min(a, b)))
+    if not idx:
+        return None
+    base = min(m for _e, m in idx)
+    ring_no = sorted({(m - base) // n for _e, m in idx})
+    if not ring_no:
+        return None
+    mid = ring_no[len(ring_no) // 2]
+    start = base + mid * n
+    if start + n > len(me.vertices):
+        return None
+    ring = [me.vertices[start + c].co.copy() for c in range(n)]
+
+    def d3(i, j):
+        return (ring[i] - ring[j]).length
+
+    def d2(i, j):
+        p, q = profile2d[i], profile2d[j]
+        return ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2) ** 0.5
+
+    D3 = [[d3(i, j) for j in range(n)] for i in range(n)]
+    D2 = [[d2(i, j) for j in range(n)] for i in range(n)]
+
+    cands = []
+    for direction in (1, -1):
+        for k in range(n):
+            perm = [(k + direction * i) % n for i in range(n)]
+            num = den = 0.0
+            for i in range(n):
+                for j in range(n):
+                    if i == j:
+                        continue
+                    num += D3[i][j] * D2[perm[i]][perm[j]]
+                    den += D2[perm[i]][perm[j]] ** 2
+            if den <= 0:
+                continue
+            s = num / den
+            err = sum((D3[i][j] - s * D2[perm[i]][perm[j]]) ** 2
+                      for i in range(n) for j in range(n) if i != j)
+            cands.append((err, perm, s))
+    if not cands:
+        return None
+    cands.sort(key=lambda t: t[0])
+    best_err, best_perm, _s = cands[0]
+    # 轮廓高度对称时（近似正多边形），正反序残差一样小，不做判断
+    if len(cands) > 1 and cands[1][0] <= best_err * 1e3 + 1e-18:
+        return None
+    # perm[col] = prof_idx
+    return {i: best_perm[i] for i in range(n)}
+
+
 def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d, v_to_col=None):
     """给轮廓标记点对应的【纵向边列】加锐边/缝合边。
 
@@ -281,12 +357,16 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d, v_to_col=Non
         idx_verts.append((e, min(a, b)))
 
     # ---- 布局是否干净（决定索引法可否直接使用）
+    # 注意：不能要求 idx_verts 严格等于 (环数-1)*n —— Caps=True 时首尾环会被
+    # 封盖结构吃掉一部分纵边（实测 hair.back：7122 顶点=1187 环，理论 7116 条，
+    # 实际只有 7050 条）。只要顶点数是 n 的倍数、且纵边数量在合理范围内，
+    # 索引法的 (min-base)%n 就成立。
     nv = len(me.vertices)
     clean = False
     if idx_verts and nv % n == 0:
         rings = nv // n
-        if len(idx_verts) == (rings - 1) * n:
-            clean = True
+        expect = (rings - 1) * n
+        clean = len(idx_verts) >= expect * 0.9
 
     if not uv_verts and not idx_verts:
         return 0, 0, 0, 0
@@ -326,8 +406,11 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d, v_to_col=Non
 
     n_sharp = n_seam = 0
     hit_cols = set()
+    # 列号 → 轮廓点号：优先用几何自检（轮廓不对称时能唯一确定），
+    # 失败则退回默认正序 col == prof_idx（v0.33.0 实测结论）。
+    col_to_prof = detect_col_to_prof(me, n, profile2d) or {i: i for i in range(n)}
     for col, edges in col_to_edge.items():
-        prof_idx = n - 1 - col
+        prof_idx = col_to_prof.get(col, col)
         # 两类标记独立判断，同一个点可以同时是锐边和缝合边
         if prof_idx in sharp_idx:
             for e in edges:
