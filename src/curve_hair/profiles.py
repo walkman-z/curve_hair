@@ -242,7 +242,7 @@ class CH_OT_edit_curve_profile(bpy.types.Operator):
         # 把"正在为哪条曲线编辑"带进帧编辑器，供实例化轮廓使用
         curve_name = ''
         if curve_obj is not None and curve_obj != prof:
-            _, p2, _k = profile_source(curve_obj)
+            p2, _k = profile_source(curve_obj)
             if p2 == prof:
                 curve_name = curve_obj.name
         bpy.ops.curve_hair.profile_frame_edit(

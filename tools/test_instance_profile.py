@@ -161,6 +161,47 @@ def main():
     check('独享后再实例化不新增对象', len(bpy.data.objects) == n_obj1,
           f'{n_obj1} -> {len(bpy.data.objects)}')
 
+    # ================= edit_curve_profile 的 target_curve 传递 =================
+    # v0.34.1 修复的崩溃点：这里曾把 profile_source 的 2 个返回值解包成 3 个
+    import curve_hair.profiles as PR2
+    c0 = bpy.data.objects.get('curve0')
+    c1 = bpy.data.objects.get('curve1')
+    if c0 is not None and c1 is not None:
+        p0, k0 = PR2.profile_source(c0)
+        check('profile_source 返回 2 值', isinstance(p0, object) and k0 is not None,
+              f'{k0}')
+        # 后台没有 3D 视口，poll 会失败。这里用 ast 静态检查替代运行：
+        # 确认调用点解包数量正确（v0.34.1 崩溃的就是这里）
+        import ast as _ast
+        import inspect
+        src_txt = inspect.getsource(PR2.CH_OT_edit_curve_profile.execute)
+        tree = _ast.parse(src_txt.strip())
+        ok3 = True
+        err3 = ''
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Assign) and isinstance(node.value, _ast.Call):
+                fname = getattr(node.value.func, 'id', None)
+                if fname in ('profile_source', 'selected_curve_profile'):
+                    want = 2 if fname == 'profile_source' else 3
+                    tgt = node.targets[0]
+                    if isinstance(tgt, _ast.Tuple) and len(tgt.elts) != want:
+                        ok3 = False
+                        err3 = (f'{fname} 返回 {want} 值却解包 {len(tgt.elts)} 个'
+                                f' (行 {node.lineno})')
+        check('edit_curve_profile 解包数量正确', ok3, err3 or '通过静态检查')
+        # 帧编辑器开起来了就把 target_curve 带上了
+        from curve_hair import profile_frame as PF
+        op = PF.STATE.get('op')
+        if op is not None:
+            P(f'  帧编辑器已开 | target_curve={getattr(op, "target_curve", None)!r}'
+              f' | prof={op.prof.name}')
+            check('target_curve 已传递到帧编辑器',
+                  getattr(op, 'target_curve', '') == c1.name,
+                  getattr(op, 'target_curve', ''))
+            op._end(None, commit=False)
+        else:
+            P('  注：无 GUI 上下文时帧编辑器不启动（bpy.ops 在后台不 invoke）')
+
     curve_hair.unregister()
     P('')
     P('注：Ctrl+Z 的验证需要 GUI，见 tools/test_instance_undo.py')
