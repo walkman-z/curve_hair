@@ -1,0 +1,37 @@
+色板: PT (0.89, 0.84, 1.0) HOVER (1.0, 0.82, 0.48) SELECTED (1.0, 0.6, 0.18) SEAM (0.2, 0.85, 0.95) SHARP (0.95, 0.2, 0.25)
+PASS 缝合边色 != 锐边色 
+PASS 锐边色与选中色明显不同 最大分量差 0.40
+PASS 锐边色与悬停色明显不同 最大分量差 0.62
+PASS 缝合边色与选中色明显不同 最大分量差 0.80
+PASS 缝合边色与普通点色明显不同 最大分量差 0.69
+PASS 两标记共存色 BOTH 独立于前两者 
+PASS 标记环半径比选中环大（可同时看清） 9.5 > 7.5
+PASS 找到带 C&T 的曲线 NurbsCurve
+轮廓 BézierCurve.001 | N = 3
+PASS 首次转换 FINISHED {'FINISHED'}
+PASS 命名规则 曲线名_mesh NurbsCurve_mesh (期望 NurbsCurve_mesh)
+PASS 对象数 +1 10 -> 11
+PASS 原曲线视口隐藏 hide_get=True
+PASS 原曲线渲染隐藏 hide_render=True
+PASS 网格对象可见 
+PASS 二次转换 FINISHED {'FINISHED'}
+PASS 覆盖：对象没有新增 11 -> 11
+PASS 覆盖：网格数据也没泄漏 5 -> 5
+PASS 覆盖：还是同一个对象 NurbsCurve_mesh vs NurbsCurve_mesh
+PASS 覆盖：名字仍是 _mesh NurbsCurve_mesh
+二次结果: 顶点 183 锐边 60 缝合边 60 环数 61
+PASS 覆盖后标记按新数据生效 锐边整列 60 vs 60
+PASS 覆盖后标记按新数据生效 缝合边整列 60 vs 60
+PASS 二次转换后锐边列已更新 [1]
+PASS 二次转换后缝合边列已更新 [2]
+PASS 二次转换后原曲线仍隐藏 
+同点双标记: 锐边 60 缝合边 60 同时两种 60 环数 61
+PASS 同一点双标记：锐边整列 60 vs 60
+PASS 同一点双标记：缝合边整列 60 vs 60
+PASS 同一点双标记：同一条边两者兼有 60 vs 60
+平滑着色: 182/182 个面 use_smooth=True
+PASS 所有面都是平滑着色 182/182
+PASS 平滑后锐边仍整列 60 vs 60
+PASS 平滑后缝合边仍整列 60 vs 60
+
+RESULT 30 passed, 0 failed

@@ -182,12 +182,13 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d):
         # UV 法会把非纵边也算进来——此时宁可不补，也不能标错。
         trusted = True
         if idx_verts:
+            # 用学习到的 V→列 映射来校验（不能用 round(v*n)，V 不一定均匀）
             agree = total_overlap = 0
             for e, v in uv_verts:
                 if e.index not in edge_col:
                     continue
                 total_overlap += 1
-                if round(v * n) % n == edge_col[e.index]:
+                if v_to_col.get(v) == edge_col[e.index]:
                     agree += 1
             trusted = total_overlap > 0 and agree == total_overlap
         else:
@@ -206,7 +207,7 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d):
                     continue                    # 索引法已覆盖，以它为准
                 col = v_to_col.get(v)
                 if col is None:
-                    # 索引法没给出该 V 的列：按 V = j/n 的规律推算
+                    # 索引法没给出该 V 的列：按 V = j/n 的规律推算（仅均匀分布时成立）
                     col = int(round(v * n)) % n
                 edge_col[e.index] = col
                 uv_only += 1
@@ -254,23 +255,28 @@ def _edge_v(vmap, edge):
     return None if uv is None else round(uv[1], 4)
 
 
-def _uv_vertical_edges(me, vmap, model_dir=None):
+def _uv_vertical_edges(me, vmap, model_dir='auto'):
     """用 UV 找纵向边：两端 V 相同、U 不同。
 
-    不受顶点顺序 / 镜像合并影响（实测镜像 merge 后索引法漏边，UV 仍完整）。
+    不受顶点顺序 / 镜像合并影响（实测 C&T + Mirror(X) 下索引法仍可用，
+    但倒角 + merge 时索引法会漏边，UV 法可以补）。
 
-    封盖边（倒角 use_fill_caps）的 V 也相同、U 也不同，会把非纵边混进来。
-    实测它们的几何特征很干净：真纵边沿曲线方向（dZ=0.5, 截面内 dXY=0），
-    封盖边躺在截面上（dZ=0）。所以再加一条几何一致性判据：
-      边的方向必须在"曲线主方向"上有分量（默认 Z，可用 model_dir 指定）。
+    关于排除倒角封盖边（v0.30.0 修正）：
+      倒角 use_fill_caps 会生成一片"盖子"三角面，它们的顶点 UV 是
+      (U=0/0.5/1.0, V=0.0)，即 V 恒为 0。实测这些边正好 6 条，全部落在
+      V=0 上，而真实纵边的 V 都 > 0（实测 0.333 / 0.667 / 1.0）。
+      所以判据加一条：V 必须 > 0，封盖边自然被排除，不需要猜曲线主方向。
+      （早期用"边必须沿曲线主方向"过滤，方向靠 _dominant_dir 猜，曲线走向
+      不规则时会猜错，把 180 条真纵边全部挡掉——所以那个做法已废弃。）
 
-    没有 UV 时返回空列表。
+    model_dir 保留为兼容参数：None = 完全不过滤；Vector = 额外硬过滤方向。
     """
     if not vmap:
         return []
-    d = model_dir
-    if d is None:
-        d = _dominant_dir(me)
+    hard_dir = None
+    if model_dir is not None and model_dir != 'auto':
+        hard_dir = model_dir
+
     out = []
     for e in me.edges:
         a, b = e.vertices
@@ -282,14 +288,15 @@ def _uv_vertical_edges(me, vmap, model_dir=None):
             continue
         if abs(ua[0] - ub[0]) <= 1e-5:
             continue
-        if d is not None:
+        if ua[1] <= 1e-6:
+            continue                      # V=0 → 倒角封盖边，不是纵边
+        if hard_dir is not None:
             va = me.vertices[a].co
             vb = me.vertices[b].co
             delta = vb - va
             if delta.length < 1e-9:
                 continue
-            # 边方向与主方向的夹角要小（|cos| > 0.7，允许弯曲/倾斜）
-            if abs(delta.normalized().dot(d)) < 0.7:
+            if abs(delta.normalized().dot(hard_dir)) < 0.7:
                 continue
         out.append((e, round(ua[1], 4)))
     return out
