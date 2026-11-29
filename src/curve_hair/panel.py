@@ -351,6 +351,25 @@ class CH_PT_main(bpy.types.Panel):
         else:
             row2.enabled = False
             row2.label(text="选中使用轮廓的曲线可一键编辑其轮廓", icon='INFO')
+        # v0.34.0：该轮廓被多条曲线共享时，复制一份给当前曲线独享
+        row3 = col.row(align=True)
+        if src_prof is not None:
+            from .profiles import curves_using_profile
+            n_users = len(curves_using_profile(src_prof))
+            if n_users > 1:
+                op3 = row3.operator("curve_hair.profile_instance_for_curve",
+                                    text=f"实例化轮廓（被 {n_users} 条曲线共享 → 独享）",
+                                    icon='DUPLICATE')
+                op3.profile = src_prof.name
+                if src_obj is not None:
+                    op3.curve = src_obj.name
+            else:
+                row3.enabled = False
+                row3.label(text=f"「{src_prof.name}」只被 1 条曲线使用，无需实例化",
+                           icon='CHECKMARK')
+        else:
+            row3.enabled = False
+            row3.label(text="轮廓只被一条曲线使用时无需实例化", icon='INFO')
 
     def _draw_hair(self, context, layout):
         # 三种创建方式

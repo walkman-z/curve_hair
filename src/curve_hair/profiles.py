@@ -216,9 +216,12 @@ class CH_OT_edit_curve_profile(bpy.types.Operator):
     def execute(self, context):
         from .items import is_item
         prof = bpy.data.objects.get(self.profile) if self.profile else None
+        curve_obj = context.active_object if (
+            context.active_object is not None
+            and context.active_object.type == 'CURVE') else None
         if prof is None:
             # 未指定就按选中曲线反查
-            _obj, prof, _kind = selected_curve_profile(context)
+            curve_obj, prof, _kind = selected_curve_profile(context)
         if prof is None or prof.type != 'CURVE':
             self.report({'WARNING'}, "没有找到选中曲线使用的轮廓")
             return {'CANCELLED'}
@@ -236,7 +239,170 @@ class CH_OT_edit_curve_profile(bpy.types.Operator):
             prof.select_set(True)
         except RuntimeError:
             pass
-        bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT', profile=prof.name)
+        # 把"正在为哪条曲线编辑"带进帧编辑器，供实例化轮廓使用
+        curve_name = ''
+        if curve_obj is not None and curve_obj != prof:
+            _, p2, _k = profile_source(curve_obj)
+            if p2 == prof:
+                curve_name = curve_obj.name
+        bpy.ops.curve_hair.profile_frame_edit(
+            'INVOKE_DEFAULT', profile=prof.name, target_curve=curve_name)
+        return {'FINISHED'}
+
+
+def curves_using_profile(prof):
+    """所有正在使用该轮廓对象的曲线（倒角物体或 Curve to Tube 的 Profile Object）。"""
+    if prof is None:
+        return []
+    out = []
+    for ob in bpy.data.objects:
+        if ob.type != 'CURVE' or ob is prof:
+            continue
+        p, _kind = profile_source(ob)
+        if p == prof:
+            out.append(ob)
+    return out
+
+
+def set_curve_profile(curve, prof):
+    """把曲线使用的轮廓换成 prof（自动识别倒角 / Curve to Tube 两种来源）。"""
+    old, kind = profile_source(curve)
+    if kind == 'BEVEL':
+        curve.data.bevel_object = prof
+        return True
+    if kind == 'TUBE':
+        for m in curve.modifiers:
+            if m.type != 'NODES' or m.node_group is None:
+                continue
+            try:
+                cur = m.properties.inputs.Socket_3.value
+            except Exception:
+                continue
+            if cur == old:
+                try:
+                    m.properties.inputs.Socket_3.value = prof
+                    return True
+                except Exception:
+                    return False
+    return False
+
+
+def instance_profile(prof, curve):
+    """复制 prof 一份，挂到 curve 上，新对象与原轮廓同集合。
+
+    返回新轮廓对象；不需要复制（只有这条曲线在用）时返回 None。
+    """
+    users = curves_using_profile(prof)
+    if len(users) <= 1:
+        return None
+    # 复制对象【和曲线数据】。注意 bpy Objects.copy() 默认共享 data，
+    # 不显式复制数据的话改新轮廓会连带改原轮廓（实测踩过）。
+    new_prof = prof.copy()
+    if prof.data is not None:
+        new_prof.data = prof.data.copy()
+    new_prof.name = f"{prof.name}.独享"
+    if new_prof.data is not None:
+        new_prof.data.name = new_prof.name
+    # 放到与原轮廓相同的集合里
+    cols = list(prof.users_collection) or [bpy.context.scene.collection]
+    for c in cols:
+        if new_prof.name not in c.objects:
+            try:
+                c.objects.link(new_prof)
+            except Exception:
+                pass
+    # 标记为轮廓项，让它在轮廓面板里也能看到
+    if prof.get('hc_profile'):
+        new_prof['hc_profile'] = 1
+    # 把标记也带过去（hc_marks 存在对象上，copy() 已带；保险起见再同步一次）
+    from . import marks as MK
+    seam, sharp = MK.get_marks(prof)
+    if seam or sharp:
+        MK.set_marks(new_prof, seam, sharp)
+    if not set_curve_profile(curve, new_prof):
+        # 改不动就撤销这个复制
+        data = new_prof.data
+        bpy.data.objects.remove(new_prof, do_unlink=True)
+        if data is not None and data.users == 0:
+            bpy.data.curves.remove(data)
+        return None
+    return new_prof
+
+
+class CH_OT_profile_instance_for_curve(bpy.types.Operator):
+    """把共享的轮廓复制一份给当前曲线独享
+
+    仅在轮廓被多条曲线共享时才真正复制；只有一条曲线用它时不做任何事。
+    新轮廓与原轮廓放在同一集合里，并把当前曲线的 Curve to Tube（或倒角）
+    的轮廓对象换成新的这一个。整个操作只压一步 undo，可 Ctrl+Z 撤销。
+    """
+    bl_idname = "curve_hair.profile_instance_for_curve"
+    bl_label = "实例化轮廓（当前曲线独享）"
+    bl_description = ("该轮廓正被多条曲线共享时，复制一份并只给当前曲线使用；"
+                      "两条曲线以后就能各自编辑轮廓、互不影响")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    profile: bpy.props.StringProperty(default='')
+    curve: bpy.props.StringProperty(default='')
+
+    @classmethod
+    def poll(cls, context):
+        return True
+
+    def execute(self, context):
+        prof = bpy.data.objects.get(self.profile) if self.profile else None
+        curve = bpy.data.objects.get(self.curve) if self.curve else None
+        if prof is None or prof.type != 'CURVE':
+            self.report({'WARNING'}, "没有指定要实例化的轮廓")
+            return {'CANCELLED'}
+        if curve is None:
+            from . import profile_frame as PF
+            op = PF.STATE.get('op')
+            tgt = getattr(op, 'target_curve', '') if op is not None else ''
+            if tgt:
+                curve = bpy.data.objects.get(tgt)
+        if curve is None:
+            curve, _p, _k = selected_curve_profile(context)
+        if curve is None or curve.type != 'CURVE':
+            self.report({'WARNING'}, "没有找到要用该轮廓的曲线")
+            return {'CANCELLED'}
+
+        users = curves_using_profile(prof)
+        if len(users) <= 1:
+            self.report({'INFO'},
+                        f"轮廓「{prof.name}」只被 {len(users)} 条曲线使用，"
+                        f"不需要实例化")
+            return {'CANCELLED'}
+
+        new_prof = instance_profile(prof, curve)
+        if new_prof is None:
+            self.report({'WARNING'}, "实例化失败：无法把新轮廓指定给该曲线")
+            return {'CANCELLED'}
+
+        # 让帧编辑器切到新轮廓上继续编辑（同一次操作，不额外压 undo）
+        from . import profile_frame as PF
+        op = PF.STATE.get('op')
+        if op is not None:
+            op.prof = new_prof
+            op.snap0 = op._snapshot()
+            op.dirty = False
+            op.fit = PF.fit_of(op._splines())
+            op.sel = []
+            op.hover = None
+            op.changed = True
+            op.target_curve = curve.name
+            if context.area is not None:
+                context.area.tag_redraw()
+        else:
+            context.view_layer.objects.active = new_prof
+            try:
+                new_prof.select_set(True)
+            except RuntimeError:
+                pass
+
+        self.report({'INFO'},
+                    f"已为「{curve.name}」复制轮廓 →「{new_prof.name}」"
+                    f"（原轮廓仍被 {len(users) - 1} 条曲线共用）")
         return {'FINISHED'}
 
 
@@ -248,6 +414,7 @@ classes = (
     CH_OT_profile_apply_bevel,
     CH_OT_haircurve_apply_bevel,
     CH_OT_demo_setup,
+    CH_OT_profile_instance_for_curve,
 )
 
 

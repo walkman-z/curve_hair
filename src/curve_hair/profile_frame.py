@@ -78,6 +78,7 @@ KEYS = (
     (('Tab',), '下一 spline'), (('Ctrl+Z',), '撤销'), (('Enter/Esc',), '退出'),
     (('中键拖',), '转视角'), (('滚轮',), '缩放'),
     (('S',), '缝合边标记'), (('R',), '锐边标记'),
+    (('I',), '实例化轮廓（独享）'),
 )
 
 STATE = {'op': None}
@@ -315,6 +316,10 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         name='Profile', default='',
         description='要编辑的轮廓对象名；留空则取轮廓面板的活动项或活动曲线')
 
+    target_curve: bpy.props.StringProperty(
+        name='Target Curve', default='',
+        description='正在为之编辑轮廓的曲线名（实例化轮廓时用；留空则取选中曲线）')
+
     @classmethod
     def poll(cls, context):
         return (context.area is not None and context.area.type == 'VIEW_3D'
@@ -421,6 +426,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         if prev is not None:
             prev._end(None)
         self.prof = prof
+        self.target_curve = self.target_curve or ''
         self.ui = _ui_scale()
         self.clicks = _DoubleClick(self.ui)
         self.sel = []
@@ -638,6 +644,13 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 return {'RUNNING_MODAL'}
             MK.toggle_mark(self.prof, idx, 'seam' if t == 'S' else 'sharp')
             context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+        if t == 'I' and v == 'PRESS' and self.drag is None:
+            # 该轮廓被多条曲线共享时，复制一份给当前曲线独享
+            bpy.ops.curve_hair.profile_instance_for_curve(
+                profile=self.prof.name,
+                curve=getattr(self, 'target_curve', '') or '')
             return {'RUNNING_MODAL'}
 
         if t == 'TAB' and v == 'PRESS' and self.drag is None:
