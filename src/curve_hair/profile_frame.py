@@ -73,11 +73,13 @@ NAV_EVENTS = frozenset({
 
 HEADER = "HairCurve 轮廓帧编辑器"
 KEYS = (
-    (('左键',), '选点/拖动'), (('Shift+左键',), '扩选'), (('拖动中 Shift',), '吸附 0.05'),
+    (('左键',), '选点/拖动'), (('Shift+左键',), '扩选'), (('框选',), '空白处拖动'),
+    (('A',), '全选'), (('G',), '移动'), (('GX/GY',), '轴向移动'),
+    (('S',), '缩放'), (('SX/SY',), '轴向缩放'), (('拖动中 Shift',), '吸附 0.05'),
     (('右键',), '加点'), (('双击',), '删点'), (('X',), '删选中'), (('C',), '闭合/开放'),
     (('Tab',), '下一 spline'), (('Ctrl+Z',), '撤销'), (('Enter/Esc',), '退出'),
-    (('中键拖',), '转视角'), (('滚轮',), '缩放'),
-    (('S',), '缝合边标记'), (('R',), '锐边标记'),
+    (('中键拖',), '转视角'), (('滚轮',), '缩放视图'),
+    (('Shift+S',), '缝合边标记'), (('R',), '锐边标记'),
     (('I',), '实例化轮廓（独享）'),
 )
 
@@ -442,6 +444,13 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         self.active_k = 0
         self._last_w = getattr(context.region, 'width', 0) or 0
         self.fit = fit_of(self._splines())
+        # G/S 变换状态：{'mode': 'MOVE'|'SCALE', 'axis': None|'X'|'Y',
+        #               'start': (mx,my), 'orig': {(k,i): (x,y)},
+        #               'pivot': (x,y), 'numeric': str}
+        self.xform = None
+        self.marquee = None       # 框选起点（视口像素）
+        self._marquee_append = False
+        self._marquee_cur = None
         STATE['op'] = self
         STATE['handle'] = bpy.types.SpaceView3D.draw_handler_add(
             _draw_frames, (), 'WINDOW', 'POST_PIXEL')
@@ -456,6 +465,170 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         except Exception:
             self._end(context, commit=False)
             raise
+
+    # ---- G/S 变换（移动 / 缩放，支持轴向约束与数值输入）
+
+    def _sel_points(self):
+        """当前选中的点 [(k, i), ...]；没有选中时返回空。"""
+        sps = self._splines()
+        return [(k, i) for k, i in self.sel
+                if k < len(sps) and i < len(sps[k].points)]
+
+    def _xform_pivot(self, sel):
+        """缩放中心：选中点的包围盒中心。"""
+        sps = self._splines()
+        xs = [sps[k].points[i].co.x for k, i in sel]
+        ys = [sps[k].points[i].co.y for k, i in sel]
+        return (sum(xs) / len(xs), sum(ys) / len(ys))
+
+    def _xform_begin(self, context, mode, axis=None):
+        sel = self._sel_points()
+        if not sel:
+            self.report({'INFO'}, "先选中控制点（A 全选 / Shift+左键 扩选）")
+            return False
+        sps = self._splines()
+        self.hist.append(self._snapshot())
+        self.xform = {
+            'mode': mode,
+            'axis': axis,
+            'start': None,          # 第一次 MOUSEMOVE 时取
+            'pivot': self._xform_pivot(sel) if mode == 'SCALE' else None,
+            'orig': {(k, i): (sps[k].points[i].co.x, sps[k].points[i].co.y)
+                     for k, i in sel},
+            'numeric': '',
+        }
+        self.changed = True
+        _status(context, f"{'移动' if mode == 'MOVE' else '缩放'}"
+                         f"{' ' + axis if axis else ''}：移动鼠标，"
+                         f"或输入数值后回车；右键/Esc 取消",
+                KEYS)
+        if getattr(context, 'area', None) is not None:
+            context.area.tag_redraw()
+        return True
+
+    def _xform_apply(self, context, event):
+        """按当前鼠标/数值更新点位置。"""
+        xf = self.xform
+        if xf is None:
+            return
+        sps = self._splines()
+        mode, axis, orig = xf['mode'], xf['axis'], xf['orig']
+        k0 = next(iter(orig))[0]
+        box = self._boxes(context)[k0] if k0 < len(self._boxes(context)) else None
+        if box is None:
+            return
+
+        if xf['start'] is None:
+            xf['start'] = (event.mouse_region_x, event.mouse_region_y)
+            return
+        # 鼠标位移（世界坐标）
+        w0x, w0y = frame_to_world(box, *xf['start'], self.fit)
+        w1x, w1y = frame_to_world(box, event.mouse_region_x,
+                                  event.mouse_region_y, self.fit)
+        dx, dy = w1x - w0x, w1y - w0y
+
+        num = xf.get('numeric') or ''
+        is_num = bool(num)
+
+        if mode == 'MOVE':
+            if is_num:
+                try:
+                    val = float(num)
+                except ValueError:
+                    return
+                dx = val if axis == 'X' else 0.0
+                dy = val if axis == 'Y' else 0.0
+                if axis is None:
+                    # 无轴向约束时数值输入按 X 处理（Blender 也是如此）
+                    dx, dy = val, 0.0
+            if axis == 'X':
+                dy = 0.0
+            elif axis == 'Y':
+                dx = 0.0
+            if event.shift and not is_num:
+                dx = round(dx / SNAP_STEP) * SNAP_STEP
+                dy = round(dy / SNAP_STEP) * SNAP_STEP
+            for (k, i), (ox, oy) in orig.items():
+                if k < len(sps) and i < len(sps[k].points):
+                    sps[k].points[i].co = (ox + dx, oy + dy, 0.0, 1.0)
+        else:   # SCALE
+            px, py = xf['pivot']
+            if is_num:
+                try:
+                    f = float(num)
+                except ValueError:
+                    return
+            else:
+                # 用"鼠标到中心的距离"的比值做倍率
+                ax, ay = frame_to_world(box, *xf['start'], self.fit)
+                bx, by = frame_to_world(box, event.mouse_region_x,
+                                        event.mouse_region_y, self.fit)
+                d0 = math.hypot(ax - px, ay - py)
+                d1 = math.hypot(bx - px, by - py)
+                if d0 < 1e-9:
+                    return
+                f = d1 / d0
+            fx = fy = f
+            if axis == 'X':
+                fy = 1.0
+            elif axis == 'Y':
+                fx = 1.0
+            for (k, i), (ox, oy) in orig.items():
+                if k < len(sps) and i < len(sps[k].points):
+                    nx = px + (ox - px) * fx
+                    ny = py + (oy - py) * fy
+                    sps[k].points[i].co = (nx, ny, 0.0, 1.0)
+        if getattr(context, 'area', None) is not None:
+            context.area.tag_redraw()
+
+    def _xform_end(self, context, confirm=True):
+        xf = self.xform
+        if xf is None:
+            return
+        if not confirm:
+            # 取消：还原到变换开始前
+            sps = self._splines()
+            for (k, i), (ox, oy) in xf['orig'].items():
+                if k < len(sps) and i < len(sps[k].points):
+                    sps[k].points[i].co = (ox, oy, 0.0, 1.0)
+        else:
+            if self._any_outside(context):
+                self._refit()
+                self.changed = False
+        self.xform = None
+        _status(context, HEADER, KEYS)
+        if getattr(context, 'area', None) is not None:
+            context.area.tag_redraw()
+
+    def _marquee_commit(self, context, event):
+        """框选结束：把矩形内（视口像素）的控制点加入选中集。"""
+        box_pts = self.marquee
+        append = self._marquee_append
+        self.marquee = None
+        self._marquee_append = False
+        if box_pts is None:
+            return
+        x0, y0 = box_pts
+        x1, y1 = event.mouse_region_x, event.mouse_region_y
+        lx, rx = min(x0, x1), max(x0, x1)
+        ly, ry = min(y0, y1), max(y0, y1)
+        picked = []
+        boxes = self._boxes(context)
+        for k, sp in enumerate(self._splines()):
+            if k >= len(boxes):
+                continue
+            for i, (px, py) in enumerate(spline_pts(sp, boxes[k], self.fit)):
+                if lx <= px <= rx and ly <= py <= ry:
+                    picked.append((k, i))
+        if append:
+            for q in picked:
+                if q not in self.sel:
+                    self.sel.append(q)
+        else:
+            self.sel = picked
+        self.report({'INFO'}, f"框选 {len(picked)} 个点（共选中 {len(self.sel)}）")
+        if context.area is not None:
+            context.area.tag_redraw()
 
     def _hit(self, context, event):
         """光标命中的帧 (k, box)。优先帧内；帧外也认——只要光标附近有该帧的顶点，
@@ -487,6 +660,71 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             return {'PASS_THROUGH'}
         if t not in {'LEFTMOUSE', 'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
             self.clicks.other(event)
+
+        # ---- G/S 变换进行中：优先处理（鼠标/数值/确认/取消）
+        if self.xform is not None:
+            xf = self.xform
+            if t in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
+                self._xform_apply(context, event)
+                return {'RUNNING_MODAL'}
+            if t in {'RIGHTMOUSE', 'ESC'} and v == 'PRESS':
+                self._xform_end(context, confirm=False)
+                return {'RUNNING_MODAL'}
+            if t in {'RET', 'NUMPAD_ENTER'} and v == 'PRESS':
+                self._xform_end(context, confirm=True)
+                return {'RUNNING_MODAL'}
+            if t == 'LEFTMOUSE' and v == 'PRESS':
+                self._xform_end(context, confirm=True)
+                return {'RUNNING_MODAL'}
+            # 轴向约束切换：GX/GY/SX/SY
+            if v == 'PRESS' and t in {'X', 'Y'}:
+                xf['axis'] = None if xf['axis'] == t else t
+                _status(context, f"{'移动' if xf['mode'] == 'MOVE' else '缩放'}"
+                                 f"{' ' + xf['axis'] if xf['axis'] else '（自由）'}："
+                                 f"移动鼠标或输入数值；右键/Esc 取消", KEYS)
+                self._xform_apply(context, event)
+                return {'RUNNING_MODAL'}
+            # 数值输入
+            num_key = None
+            if t in {'ZERO', 'ONE', 'TWO', 'THREE', 'FOUR',
+                     'FIVE', 'SIX', 'SEVEN', 'EIGHT', 'NINE'}:
+                num_key = t[-1] if t != 'ZERO' else '0'
+                # 小键盘数字取末位：ZERO→0, ONE→1 ... NINE→9
+                num_key = {'ZERO': '0', 'ONE': '1', 'TWO': '2', 'THREE': '3',
+                           'FOUR': '4', 'FIVE': '5', 'SIX': '6', 'SEVEN': '7',
+                           'EIGHT': '8', 'NINE': '9'}[t]
+            elif t in {'NUMPAD_0', 'NUMPAD_1', 'NUMPAD_2', 'NUMPAD_3', 'NUMPAD_4',
+                       'NUMPAD_5', 'NUMPAD_6', 'NUMPAD_7', 'NUMPAD_8', 'NUMPAD_9'}:
+                num_key = t[-1]
+            elif t == 'PERIOD':
+                num_key = '.'
+            elif t == 'MINUS':
+                num_key = '-'
+            if num_key is not None:
+                xf['numeric'] = (xf.get('numeric') or '') + num_key
+                self._xform_apply(context, event)
+                return {'RUNNING_MODAL'}
+            if t == 'BACK_SPACE' and v == 'PRESS':
+                xf['numeric'] = (xf.get('numeric') or '')[:-1]
+                self._xform_apply(context, event)
+                return {'RUNNING_MODAL'}
+            return {'RUNNING_MODAL'}
+
+        # ---- 框选进行中
+        if self.marquee is not None:
+            if t in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
+                self._marquee_cur = (event.mouse_region_x, event.mouse_region_y)
+                if context.area is not None:
+                    context.area.tag_redraw()
+                return {'RUNNING_MODAL'}
+            if t == 'LEFTMOUSE' and v == 'RELEASE':
+                self._marquee_commit(context, event)
+                return {'RUNNING_MODAL'}
+            if t in {'RIGHTMOUSE', 'ESC'} and v == 'PRESS':
+                self.marquee = None
+                if context.area is not None:
+                    context.area.tag_redraw()
+                return {'RUNNING_MODAL'}
 
         if t == 'MOUSEMOVE':
             if self.drag is not None:
@@ -525,9 +763,12 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             dbl = self.clicks.press(event)
             h, box = self._hit(context, event)
             if h is None:
-                if self.sel:
+                # 空白处按下 → 开始框选（Shift = 追加）
+                self.marquee = (event.mouse_region_x, event.mouse_region_y)
+                self._marquee_append = bool(event.shift)
+                if not event.shift and self.sel:
                     self.sel = []
-                    context.area.tag_redraw()
+                context.area.tag_redraw()
                 return {'RUNNING_MODAL'}
             k = h
             self.active_k = k
@@ -633,16 +874,50 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             self._commit(context)
             return {'RUNNING_MODAL'}
 
-        if t in {'S', 'R'} and v == 'PRESS' and self.drag is None:
-            # 给选中/悬停的轮廓点切换 缝合边(S) / 锐边(R) 标记
+        if t == 'A' and v == 'PRESS' and self.drag is None and not event.ctrl:
+            # 全选当前 spline 的全部控制点（Ctrl+A 留给 Blender）
+            sps = self._splines()
+            if self.active_k < len(sps):
+                self.sel = [(self.active_k, i) for i in range(len(sps[self.active_k].points))]
+            else:
+                self.sel = []
+            self.report({'INFO'}, f"已全选 {len(self.sel)} 个控制点")
+            context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+        if t == 'G' and v == 'PRESS' and self.drag is None and not event.ctrl:
+            # 移动：G 自由 / GX、GY 轴向（按 X/Y 在变换中切换约束）
+            self._xform_begin(context, 'MOVE')
+            return {'RUNNING_MODAL'}
+
+        if t == 'S' and v == 'PRESS' and self.drag is None and not event.shift \
+                and not event.ctrl:
+            # 缩放：S 自由 / SX、SY 轴向
+            self._xform_begin(context, 'SCALE')
+            return {'RUNNING_MODAL'}
+
+        if t in {'S', 'R'} and v == 'PRESS' and self.drag is None and event.shift:
+            # Shift+S = 缝合边标记；R = 锐边标记
             from . import marks as MK
             idx = [i for kk, i in self.sel if kk == 0]
             if not idx and self.hover is not None and self.hover[1] >= 0:
                 idx = [self.hover[1]]
             if not idx:
-                self.report({'INFO'}, "先点选轮廓点再按 S/R 标记")
+                self.report({'INFO'}, "先点选轮廓点再按 Shift+S（缝合边）/ R（锐边）")
                 return {'RUNNING_MODAL'}
             MK.toggle_mark(self.prof, idx, 'seam' if t == 'S' else 'sharp')
+            context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+        if t == 'R' and v == 'PRESS' and self.drag is None and not event.shift:
+            from . import marks as MK
+            idx = [i for kk, i in self.sel if kk == 0]
+            if not idx and self.hover is not None and self.hover[1] >= 0:
+                idx = [self.hover[1]]
+            if not idx:
+                self.report({'INFO'}, "先点选轮廓点再按 Shift+S（缝合边）/ R（锐边）")
+                return {'RUNNING_MODAL'}
+            MK.toggle_mark(self.prof, idx, 'sharp')
             context.area.tag_redraw()
             return {'RUNNING_MODAL'}
 
@@ -846,6 +1121,26 @@ def _draw_frames():
             blf.draw(0, mark)
         except Exception:
             pass
+
+    # ---- 框选矩形（起点 op.marquee，当前点 op._marquee_cur，都是 region 坐标）
+    try:
+        if op.marquee is not None:
+            import gpu as _gpu
+            from gpu_extras.batch import batch_for_shader as _bfs
+            sh2 = _gpu.shader.from_builtin('UNIFORM_COLOR')
+            _gpu.state.blend_set('ALPHA')
+            x0, y0 = op.marquee
+            x1, y1 = getattr(op, '_marquee_cur', (x0, y0))
+            lx, rx = min(x0, x1), max(x0, x1)
+            ly, ry = min(y0, y1), max(y0, y1)
+            rect = [(lx, ly), (rx, ly), (rx, ry), (lx, ry)]
+            sh2.uniform_float('color', (0.55, 0.75, 1.0, 0.10))
+            _bfs(sh2, 'TRI_FAN', {'pos': rect}).draw(sh2)
+            _polyline(region, [*rect, rect[0]], (0.55, 0.75, 1.0, 0.95),
+                      1.2, smooth=False)
+    except Exception:
+        pass
+
     try:
         gpu.state.blend_set('NONE')
     except Exception:
