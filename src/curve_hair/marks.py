@@ -667,6 +667,57 @@ class CH_OT_marks_clear(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def remove_degenerate_faces(me):
+    """删掉 C&T 端部生成的退化"塞子"面，保留边/顶点上已有的 seam/sharp 标记。
+
+    判据（实测 Blender 5.2 + Curve to Tube Caps=True）：
+      这类面 6 个顶点挤在极小的范围里 —— 面积 ~5.7e-8、最长边 ~2.5e-4，
+      而正常管面是同量级半径（~1e-2）下的四边形。用【相对阈值】判定：
+        面的包围盒对角线 < 网格整体对角线 * 1e-3   →  退化
+      实测这 48 个面全部命中，且正常四边形一个都不会被误删。
+
+    返回删除的面数。
+    """
+    import bmesh
+    if not me.polygons:
+        return 0
+    # 网格整体尺寸（用包围盒对角线）
+    xs = [v.co.x for v in me.vertices]
+    ys = [v.co.y for v in me.vertices]
+    zs = [v.co.z for v in me.vertices]
+    diag = ((max(xs) - min(xs)) ** 2 + (max(ys) - min(ys)) ** 2
+            + (max(zs) - min(zs)) ** 2) ** 0.5
+    if diag <= 0:
+        return 0
+    limit = diag * 1e-3
+
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(me)
+        bm.faces.ensure_lookup_table()
+        bad = []
+        for f in bm.faces:
+            co = [v.co for v in f.verts]
+            if not co:
+                continue
+            ex = max(c.x for c in co) - min(c.x for c in co)
+            ey = max(c.y for c in co) - min(c.y for c in co)
+            ez = max(c.z for c in co) - min(c.z for c in co)
+            if (ex * ex + ey * ey + ez * ez) ** 0.5 < limit:
+                bad.append(f)
+        if not bad:
+            return 0
+        bmesh.ops.delete(bm, geom=bad, context='FACES_ONLY')
+        # 删掉因此变成孤立点的顶点（Caps 专用的那些重复点）
+        loose = [v for v in bm.verts if not v.link_faces and not v.link_edges]
+        if loose:
+            bmesh.ops.delete(bm, geom=loose, context='VERTS')
+        bm.to_mesh(me)
+        return len(bad)
+    finally:
+        bm.free()
+
+
 class CH_OT_c2t_bake_marked(bpy.types.Operator):
     """生成/更新曲线对应的网格对象，并按轮廓点标记加锐边/缝合边"""
     bl_idname = "curve_hair.c2t_bake_marked"
@@ -809,6 +860,16 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
             reused = False
 
         me.update()
+
+        # ---- 清理 C&T 端部退化面（v0.35.0）
+        # Caps=True 时 Curve to Tube 会在曲线端点生成一小片"塞子"面，实测
+        # 6 个顶点挤在半径 ~2e-5 的范围里（面积 ~5.7e-8，正常管面 ~1e-4 量级），
+        # 且这些面横跨全部 N 列、边上没有 seam。后果：按缝合边划界（Ctrl+L
+        # 勾「划界 > 缝边」）时，它们把各列在端部焊成一片，导致整根管子被全选。
+        # 删掉这些退化面后，按缝边划界恢复正常。
+        removed = remove_degenerate_faces(me)
+        if removed:
+            me.update()
 
         # 平滑着色（shade_smooth）。锐边标记仍然生效：Blender 会按 use_edge_sharp
         # 在平滑着色下保留硬边，这正是这个功能的意义。

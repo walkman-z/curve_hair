@@ -1,0 +1,23 @@
+PASS 轮廓被 2 条曲线共享 ['curve0', 'curve1']
+PASS 曲线0 用 sharedProf 
+PASS 曲线1 用 sharedProf 
+PASS 实例化 FINISHED {'FINISHED'}
+PASS 曲线0 的轮廓已换 sharedProf.独享
+PASS 新轮廓名含 .独享 sharedProf.独享
+PASS 曲线1 的轮廓没变（仍是原轮廓） sharedProf
+PASS 对象数 +1 13 -> 14
+PASS 曲线数据 +1（数据已独立） 7 -> 8
+原轮廓集合 {'HC_TestColl'} | 新轮廓集合 {'HC_TestColl'}
+PASS 新轮廓与原轮廓在同一集合 {'HC_TestColl'} vs {'HC_TestColl'}
+PASS 新轮廓被标记为轮廓项 
+PASS 新轮廓几何与原轮廓一致 3 vs 3 点
+PASS 修改新轮廓不影响原轮廓 
+PASS 独享后再实例化 → CANCELLED {'CANCELLED'}
+PASS 独享后再实例化不新增对象 14 -> 14
+PASS profile_source 返回 2 值 TUBE
+PASS edit_curve_profile 解包数量正确 通过静态检查
+  注：无 GUI 上下文时帧编辑器不启动（bpy.ops 在后台不 invoke）
+
+注：Ctrl+Z 的验证需要 GUI，见 tools/test_instance_undo.py
+
+RESULT 17 passed, 0 failed
