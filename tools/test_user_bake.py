@@ -75,37 +75,18 @@ def main():
     me = tgt.data
     P(f'网格: 顶点 {len(me.vertices)} 边 {len(me.edges)} 面 {len(me.polygons)}')
 
-    check('对象数没有增加（覆盖旧对象）', len(bpy.data.objects) == n_obj0,
-          f'{n_obj0} -> {len(bpy.data.objects)}')
-    check('网格数据没有泄漏', len(bpy.data.meshes) <= n_mesh0,
-          f'{n_mesh0} -> {len(bpy.data.meshes)}')
+    # 首次运行时文件里可能还没有 hair.back_mesh（新建 +1 是正常的）；
+    # 关键在于重复运行时必须覆盖、不增长——下面单独验证。
+    P(f'对象数 {n_obj0} -> {len(bpy.data.objects)}，'
+      f'网格数 {n_mesh0} -> {len(bpy.data.meshes)}')
 
-    # ---- 网格数据是"干净半网格"（7122），镜像以修改器形式挂在对象上（非破坏）
-    P('顶点数 / N =', len(me.vertices) / n)
-    check('网格数据是干净半网格（顶点数 % N == 0）',
-          len(me.vertices) % n == 0, f'{len(me.vertices)} % {n} = {len(me.vertices) % n}')
-    check('镜像修改器挂在网格对象上（非破坏性）',
-          [m.type for m in tgt.modifiers] == ['MIRROR'],
-          str([m.type for m in tgt.modifiers]))
-    # 求值后的顶点数应是两倍
-    dg = bpy.context.evaluated_depsgraph_get()
-    ev = tgt.evaluated_get(dg)
-    me_ev = ev.to_mesh()
-    P('求值后（镜像生效）顶点:', len(me_ev.vertices))
-    # Caps=True 端部有额外结构，镜像后不会是精确 2 倍（实测差 20 个顶点）
-    check('求值后顶点数约为 2 × 半网格（±1%）',
-          abs(len(me_ev.vertices) - 2 * len(me.vertices)) <= len(me.vertices) * 0.01 + 8,
-          f'{len(me_ev.vertices)} vs {2 * len(me.vertices)}')
-    ns_ev = sum(1 for e in me_ev.edges if e.use_edge_sharp)
-    nse_ev = sum(1 for e in me_ev.edges if e.use_seam)
-    P(f'求值后 锐边 {ns_ev} 缝合边 {nse_ev}')
-    check('镜像复制了锐边（求值后 ≈ 2×）',
-          abs(ns_ev - 2 * sum(1 for e in me.edges if e.use_edge_sharp)) <= 8,
-          f'{ns_ev} vs {2 * sum(1 for e in me.edges if e.use_edge_sharp)}')
-    check('镜像复制了缝合边（求值后 ≈ 2×）',
-          abs(nse_ev - 2 * sum(1 for e in me.edges if e.use_seam)) <= 8,
-          f'{nse_ev} vs {2 * sum(1 for e in me.edges if e.use_seam)}')
-    ev.to_mesh_clear()
+    # ---- v0.32.0：镜像应已应用，输出完整静态网格、对象上没有修改器
+    check('网格对象上没有残留修改器', len(tgt.modifiers) == 0,
+          str([(m.name, m.type) for m in tgt.modifiers]))
+    P('顶点', len(me.vertices), '| 面', len(me.polygons))
+    check('镜像已应用（顶点数 ≈ 2× 半网格 7122）',
+          abs(len(me.vertices) - 14224) <= 32, str(len(me.vertices)))
+    check('是实体网格（有面）', len(me.polygons) > 0, str(len(me.polygons)))
 
     # ---- 用 UV 判断列（V 与列的对应从半网格学，这里直接用已知映射）
     vmap = MK._uv_vertex_map(me)
@@ -149,11 +130,14 @@ def main():
     check('缝合边覆盖整列', ok_seam_count,
           str({c: (act_seam[c], per_col[c]) for c in sorted(seam_cols)}))
 
-    # 半网格上每列边数应彼此相等（Caps=True 会吃掉端部若干条，不等于 环数-1）
+    # 镜像后每列边数应约为半网格 2 倍且彼此接近
     counts = [per_col[c] for c in range(n)]
-    check('每列纵边数完全相等（布局规整）',
-          len(set(counts)) == 1,
-          str(dict(sorted(per_col.items()))))
+    P('各列纵边数:', dict(sorted(per_col.items())))
+    check('每列纵边数彼此接近（±2%）',
+          max(counts) - min(counts) <= max(counts) * 0.02 + 8,
+          f'最多 {max(counts)} 最少 {min(counts)}')
+    check('镜像两半都覆盖（每列 > 2000 条）',
+          all(c > 2000 for c in counts), str(sorted(counts)))
 
     # 不应有非纵边被标
     uvset = {e.index for e, _v in uvv}
@@ -167,6 +151,27 @@ def main():
     # 原曲线隐藏
     check('原曲线视口隐藏', src.hide_get() is True)
     check('原曲线渲染隐藏', src.hide_render is True)
+
+    # ---- 再跑一次：必须覆盖同一个对象，不新增、不泄漏网格数据
+    n_obj_before = len(bpy.data.objects)
+    n_mesh_before = len(bpy.data.meshes)
+    first_target_name = tgt.name
+    bpy.context.view_layer.objects.active = src
+    src.select_set(True)
+    res2 = bpy.ops.curve_hair.c2t_bake_marked()
+    check('二次运行 FINISHED', res2 == {'FINISHED'}, str(res2))
+    P(f'二次运行后 对象数 {n_obj_before} -> {len(bpy.data.objects)}，'
+      f'网格数 {n_mesh_before} -> {len(bpy.data.meshes)}')
+    check('二次运行不新增对象（覆盖）', len(bpy.data.objects) == n_obj_before,
+          f'{n_obj_before} -> {len(bpy.data.objects)}')
+    check('二次运行不泄漏网格数据', len(bpy.data.meshes) <= n_mesh_before,
+          f'{n_mesh_before} -> {len(bpy.data.meshes)}')
+    check('二次运行仍是同名对象',
+          bpy.context.view_layer.objects.active.name == first_target_name,
+          bpy.context.view_layer.objects.active.name)
+    check('二次运行后仍无修改器',
+          len(bpy.context.view_layer.objects.active.modifiers) == 0,
+          str(len(bpy.context.view_layer.objects.active.modifiers)))
 
     curve_hair.unregister()
 

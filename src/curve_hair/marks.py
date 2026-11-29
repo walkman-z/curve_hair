@@ -666,11 +666,39 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         if seam or sharp:
             ns, nse, hit, total = mark_longitudinal(me, None, seam, sharp, prof2d)
 
+        # ---- 3) 把后续修改器（镜像等）真正应用掉，得到完整网格。
+        #     v0.32.0：之前是把修改器"挂到网格对象上"留待实时求值，但用户要的是
+        #     干净的静态网格（真正的"转为网格"），所以这里在临时对象上求值后
+        #     直接烘焙成网格数据，目标对象上不留任何修改器。
+        if safe_tail:
+            tmp = bpy.data.objects.new('__hc_bake_tmp', me)
+            try:
+                context.scene.collection.objects.link(tmp)
+                tmp.matrix_world = src.matrix_world.copy()
+                for sm in safe_tail:
+                    try:
+                        copy_modifier_settings(sm, tmp)
+                    except Exception:
+                        pass
+                bpy.context.view_layer.update()
+                final = eval_to_mesh(tmp)
+                if final is not None and final.vertices and final.polygons:
+                    bpy.data.meshes.remove(me)
+                    me = final
+                elif final is not None:
+                    bpy.data.meshes.remove(final)
+            except Exception:
+                pass
+            finally:
+                try:
+                    bpy.data.objects.remove(tmp, do_unlink=True)
+                except Exception:
+                    pass
+
         name = f"{src.name}_mesh"
         me.name = name
 
-        # ---- 3) 建/复用网格对象，并把后续修改器（镜像等）按原设置挂上，
-        #     让它们自己把标记复制到另一半（实测 2.00x 完整复制）。
+        # ---- 4) 建/复用网格对象（不带任何修改器）
         old = bpy.data.objects.get(name)
         if old is None:
             old = self._find_prev(src)
@@ -683,10 +711,12 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
             if old_mesh is not None and old_mesh.users == 0:
                 bpy.data.meshes.remove(old_mesh)
             reused = True
-            # 清掉上一轮我们挂的修改器，避免重复
+            # 清掉旧版本遗留在对象上的修改器（v0.31 会挂镜像）
             for m in list(target.modifiers):
-                if m.get(MARK_MOD_TAG):
+                try:
                     target.modifiers.remove(m)
+                except Exception:
+                    pass
         else:
             target = bpy.data.objects.new(name, me)
             target.matrix_world = src.matrix_world.copy()
@@ -695,13 +725,6 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
                 c.objects.link(target)
             reused = False
 
-        for sm in safe_tail:
-            try:
-                nm = copy_modifier_settings(sm, target)
-                nm[MARK_MOD_TAG] = 1
-            except Exception:
-                pass
-
         me.update()
 
         # 平滑着色（shade_smooth）。锐边标记仍然生效：Blender 会按 use_edge_sharp
@@ -709,6 +732,10 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         if me.polygons:
             me.polygons.foreach_set('use_smooth', [True] * len(me.polygons))
             me.update()
+
+        # 应用后续修改器后，统计以最终网格为准（镜像会把标记复制一份）
+        n_sharp_final = sum(1 for e in me.edges if e.use_edge_sharp)
+        n_seam_final = sum(1 for e in me.edges if e.use_seam)
 
         # 原曲线：视口与渲染都隐藏
         src.hide_set(True)
@@ -730,7 +757,7 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
                                      f"没能加边（{len(me.vertices)} 顶点）")
         else:
             self.report({'INFO'}, f"{verb}网格「{target.name}」："
-                                  f"锐边 {ns} 条、缝合边 {nse} 条"
+                                  f"锐边 {n_sharp_final} 条、缝合边 {n_seam_final} 条"
                                   f"（命中 {hit}/{total} 列，{len(me.vertices)} 顶点）")
         return {'FINISHED'}
 
