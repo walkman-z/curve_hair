@@ -170,6 +170,22 @@ def learn_v_to_col(me, n):
     return out
 
 
+def modifier_before_tube(obj):
+    """排在管型修改器【之前】、且会破坏曲线类型的修改器。
+
+    实测 Blender 5.2：Curve to Tube 是几何节点修改器，输入要求 CURVE 几何。
+    若镜像（或其它输出 Mesh 的修改器）排在它前面，求值结果会退化成
+    只有顶点/边的线框（0 个面），管体根本不会生成。返回这些修改器列表。
+    """
+    mods = list(obj.modifiers)
+    c2 = c2t_modifier(obj)
+    if c2 is None or c2 not in mods:
+        return []
+    ci = mods.index(c2)
+    return [m for m in mods[:ci]
+            if m.type in SAFE_TAIL_MODIFIERS and m.show_viewport]
+
+
 def modifier_split(obj):
     """把修改器栈切成 (管型修改器, 之后的修改器)。
 
@@ -614,6 +630,35 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
 
         if me is None or not me.vertices:
             self.report({'WARNING'}, "求值结果没有网格（检查 Curve to Tube / 倒角是否启用）")
+            return {'CANCELLED'}
+
+        # ---- 1b) 检查修改器顺序：管型修改器之前不能有镜像等网格化修改器。
+        #     实测（Blender 5.2）：镜像放在 Curve to Tube 之前，镜像把曲线变成
+        #     Mesh 线条输出，Curve to Tube 拿不到 CURVE 几何 → 求值结果只有
+        #     顶点/边、0 个面（实测 3114 顶点 3095 边 0 面），根本不是管体。
+        #     这是 Blender 几何节点的类型限制，任何烘焙方式都救不回来，
+        #     所以直接拦住并说清楚，免得生成一个空网格还以为生效了。
+        before = modifier_before_tube(src)
+        if before:
+            names = '、'.join(m.name for m in before)
+            for m in before:
+                try:
+                    m.show_viewport = False
+                except Exception:
+                    pass
+            bpy.data.meshes.remove(me)
+            self.report({'ERROR'},
+                        f"修改器顺序有误：「{names}」排在 Curve to Tube 之前。"
+                        f"它会把曲线变成网格，导致 Curve to Tube 无法生成管体。"
+                        f"请把「{names}」移到 Curve to Tube 之后（拖到列表下面）再试。")
+            return {'CANCELLED'}
+
+        # ---- 1c) 求值结果必须是实体管（有面），否则多半是上游修改器把曲线毁了
+        if not me.polygons:
+            bpy.data.meshes.remove(me)
+            self.report({'ERROR'},
+                        "求值结果只有线条、没有面——Curve to Tube 没生成管体。"
+                        "请检查是否有修改器排在它之前把曲线变成了网格。")
             return {'CANCELLED'}
 
         # ---- 2) 在干净半网格上标边
