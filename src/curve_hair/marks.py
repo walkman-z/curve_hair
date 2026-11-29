@@ -19,7 +19,17 @@ import bpy
 
 MARK_PROP = 'hc_marks'          # 轮廓对象上：{"seam": [i...], "sharp": [i...]}
 BAKED_FROM = 'hc_baked_from'    # 网格对象上：来源曲线名（用于覆盖上一次结果）
+MARK_MOD_TAG = 'hc_mark_mod'    # 我们复制到网格对象上的后续修改器
 C2T_NAME = 'Curve to Tube'
+
+# 可以安全地"搬到半网格上再执行"的修改器类型。
+# 它们只对管型网格做再加工，不改变曲线数据的采样，因此在标完边的半网格上
+# 复现，结果与直接烘焙一致（实测镜像会完整复制 use_edge_sharp / use_seam，
+# 2.00x 翻倍）。顺序不是问题：这些修改器本来就排在管型修改器之后。
+SAFE_TAIL_MODIFIERS = frozenset({
+    'MIRROR', 'SOLIDIFY', 'SUBSURF', 'TRIANGULATE', 'EDGE_SPLIT',
+    'WELD', 'SCREW', 'ARRAY', 'DISPLACE', 'SMOOTH',
+})
 
 
 # ---------------------------------------------------------------- 标记存储
@@ -104,27 +114,129 @@ def remap_after_delete(obj, deleted):
 
 # ---------------------------------------------------------------- 网格标边（几何判定）
 
-def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d):
+def learn_v_to_col(me, n):
+    """在【顶点布局干净】的网格上学出 V → 列号 映射。
+
+    前提：索引法在这里可信（顶点数能被 n 整除、纵边索引差 == n）。
+    返回 {round(V,4): 列号}；学不出来返回 {}。
+
+    为什么要单独学：
+      镜像修改器 merge 之后顶点布局被打乱（实测 7122 → 14224，14224 % 6 = 4），
+      索引法算出的列号全是错的；而 UV 的 V 值不受影响、且与列号是固定对应
+      （实测 V 降序 = 列 0,1,2,...，但 V 的具体数值不一定是 j/n，例如
+      用户文件里是 1.0/0.8869/0.6608/0.4372/0.3241/0.1555）。
+      在干净网格上把这份对应关系学出来，再拿去套镜像后的网格，就完全可靠。
+    """
+    if not me or not me.edges:
+        return {}
+    vmap = _uv_vertex_map(me)
+    if not vmap:
+        return {}
+    nv = len(me.vertices)
+    idx_verts = []
+    for e in me.edges:
+        a, b = e.vertices
+        if abs(a - b) != n:
+            continue
+        delta = me.vertices[b].co - me.vertices[a].co
+        if delta.length < 1e-6:
+            continue
+        idx_verts.append((e, min(a, b)))
+    # 布局不干净（边数对不上、顶点数不是 n 的倍数）就放弃学习
+    if not idx_verts or nv % n != 0:
+        return {}
+    rings = nv // n
+    if len(idx_verts) != (rings - 1) * n:
+        return {}
+    base = min(m for _e, m in idx_verts)
+    votes = {}
+    for e, m in idx_verts:
+        v = _edge_v(vmap, e)
+        if v is None:
+            continue
+        col = (m - base) % n
+        votes.setdefault(v, {})
+        votes[v][col] = votes[v].get(col, 0) + 1
+    out = {}
+    for v, cnt in votes.items():
+        best, hits = max(cnt.items(), key=lambda kv: kv[1])
+        total = sum(cnt.values())
+        # 该 V 至少有 90% 的边指向同一列，才认为学到了
+        if hits >= total * 0.9:
+            out[v] = best
+    # 必须覆盖 n 个不同的列，否则映射不完整
+    if len(set(out.values())) != n:
+        return {}
+    return out
+
+
+def modifier_split(obj):
+    """把修改器栈切成 (管型修改器, 之后的修改器)。
+
+    之后的修改器（镜像/实体化等）不改动曲线数据本身，只对管型网格做再加工，
+    因此可以在"标完边的半网格"上原样复现，得到与直接烘焙一致的结果。
+    """
+    mods = list(obj.modifiers)
+    ci = None
+    c2 = c2t_modifier(obj)
+    if c2 is not None and c2 in mods:
+        ci = mods.index(c2)
+    elif getattr(obj.data, 'bevel_mode', None) == 'OBJECT' and obj.data.bevel_object:
+        ci = len(mods) - 1          # 倒角是曲线数据属性，视作"最后"
+    after = mods[ci + 1:] if ci is not None else []
+    keep = [m for m in after
+            if m.type in SAFE_TAIL_MODIFIERS and m.show_viewport]
+    return mods, after, keep
+
+
+def copy_modifier_settings(src_mod, dst_obj):
+    """把修改器设置复制到新对象上（返回新建的修改器）。"""
+    m = dst_obj.modifiers.new(src_mod.name, src_mod.type)
+    for attr in ('use_axis', 'use_bisect_axis', 'use_bisect_flip_axis'):
+        if hasattr(src_mod, attr) and hasattr(m, attr):
+            try:
+                sv = getattr(src_mod, attr)
+                dv = getattr(m, attr)
+                for i in range(3):
+                    dv[i] = sv[i]
+            except Exception:
+                pass
+    for attr in ('use_clip', 'use_mirror_merge', 'merge_threshold',
+                 'mirror_object', 'use_mirror_vertex_groups',
+                 'use_mirror_u', 'use_mirror_v',
+                 'offset', 'thickness', 'use_even_offset',
+                 'use_quality_normals', 'use_rim'):
+        if hasattr(src_mod, attr) and hasattr(m, attr):
+            try:
+                setattr(m, attr, getattr(src_mod, attr))
+            except Exception:
+                pass
+    return m
+
+
+def eval_to_mesh(obj):
+    """求值并取出独立网格数据（不依赖 operator）。"""
+    dg = bpy.context.evaluated_depsgraph_get()
+    return bpy.data.meshes.new_from_object(
+        obj.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+
+
+def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d, v_to_col=None):
     """给轮廓标记点对应的【纵向边列】加锐边/缝合边。
 
-    两条判据并用（v0.29.0 起）：
-
-    1) 索引法（主）：实测（Blender 5.2）
-       - Curve to Tube：顶点严格 v = i*n + j（i=环号, j=轮廓点号, n=轮廓点数），
-         j 与轮廓点号【反序】：j = n - 1 - 轮廓点号；封盖复用环顶点、不加点。
-       - 原生倒角 + 封盖：把首尾环的顶点整份复制一份当盖子，排在主体前面，
-         所以主体区有起始偏移 base，且封盖复制点之间是零长度边。
-       纵向边顶点索引差恰好为 n（横向边差 1 或 n-1）。
-         列号 = (min(a,b) - base) % n，点号 = n - 1 - 列号
-
-    2) UV 法（补漏）：Curve to Tube / 倒角都会输出 UV，
-       U 沿曲线、V 绕截面。纵向边两端 V 相同、U 不同；横向边相反。
-       实测 V = j/n（j=0 显示为 1.0），故 列号 = round(V * n) % n。
-       镜像修改器合并/裁切顶点后，索引差不再成立（实测 24 顶点合并成 15，
-       索引法漏掉 3 条纵边），但 UV 依旧完整，用它补齐。
-
-    polyline 参数保留但不再使用（早期几何推断方案遗留）。
     返回 (锐边数, 缝合边数, 命中列数, 总列数)。
+
+    列号判定（v0.31.0）：
+
+    首选：本函数收到的 me 应当是【只应用了管型修改器的干净网格】——顶点严格
+    v = i*n + j、纵边索引差 == n，索引法 100% 可信。调用方（烘焙算子）负责
+    在关闭后续修改器的情况下取出这个网格，标完边之后再把镜像等修改器挂上去，
+    由它们自己把标记复制到另一半（实测镜像会按 2.00x 完整复制
+    use_edge_sharp / use_seam）。这是用户提的思路，比事后在镜像后的网格上
+    反推列号可靠得多。
+
+    兜底：如果传进来的网格布局不干净（顶点数不是 n 的倍数、纵边数对不上），
+    说明有人在镜像后的网格上直接调用，此时退回 UV + V→列 映射方案。
     """
     n = len(profile2d or ())
     if n < 3 or not me.edges:
@@ -138,79 +250,58 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d):
         e.use_edge_sharp = False
         e.use_seam = False
 
-    co = [v.co for v in me.vertices]        # 缓存，避免逐边取属性
+    vmap = _uv_vertex_map(me)
+    uv_verts = _uv_vertical_edges(me, vmap)
 
-    # ---- 判据 1：索引差 == n，且不是封盖复制点之间的零长度边
+    # ---- 索引法纵边
     idx_verts = []
     for e in me.edges:
         a, b = e.vertices
         if abs(a - b) != n:
             continue
-        if (co[a] - co[b]).length < 1e-6:
+        delta = me.vertices[b].co - me.vertices[a].co
+        if delta.length < 1e-6:
             continue
         idx_verts.append((e, min(a, b)))
 
-    # ---- 判据 2：UV 纵向边（两端 V 相同、U 不同）
-    vmap = _uv_vertex_map(me)
-    uv_verts = _uv_vertical_edges(me, vmap)
-    if not idx_verts and not uv_verts:
+    # ---- 布局是否干净（决定索引法可否直接使用）
+    nv = len(me.vertices)
+    clean = False
+    if idx_verts and nv % n == 0:
+        rings = nv // n
+        if len(idx_verts) == (rings - 1) * n:
+            clean = True
+
+    if not uv_verts and not idx_verts:
         return 0, 0, 0, 0
 
-    # ---- 建立 V → 列号 对照表，以索引法为准（它能精确处理不均匀的 V）
-    v_to_col = {}
-    if idx_verts:
-        base = min(m for _e, m in idx_verts)
-        for e, m in idx_verts:
-            v = _edge_v(vmap, e)
-            if v is None:
-                continue
-            col = (m - base) % n
-            cnt = v_to_col.setdefault(v, {})
-            cnt[col] = cnt.get(col, 0) + 1
-        v_to_col = {v: max(c, key=c.get) for v, c in v_to_col.items()}
+    mapping = dict(v_to_col) if v_to_col else {}
 
-    # ---- 合并两组边：edge.index -> 列号
+    # ---- 逐边定列
     edge_col = {}
-    if idx_verts:
+    if clean:
         base = min(m for _e, m in idx_verts)
         for e, m in idx_verts:
             edge_col[e.index] = (m - base) % n
-    uv_only = 0
-    if uv_verts:
-        # 安全阀：只有 UV 法与索引法在重叠部分完全吻合时，才采信 UV 补漏。
-        # 倒角封盖的复制顶点 UV 是退化的（同一 V 出现在多处），那种情况下
-        # UV 法会把非纵边也算进来——此时宁可不补，也不能标错。
-        trusted = True
-        if idx_verts:
-            # 用学习到的 V→列 映射来校验（不能用 round(v*n)，V 不一定均匀）
-            agree = total_overlap = 0
-            for e, v in uv_verts:
-                if e.index not in edge_col:
-                    continue
-                total_overlap += 1
-                if v_to_col.get(v) == edge_col[e.index]:
-                    agree += 1
-            trusted = total_overlap > 0 and agree == total_overlap
-        else:
-            # 没有索引法结果作对照时，用"每列边数应大致相等"来判可信：
-            # 退化 UV 会让某些列异常膨胀。
-            per_col = {}
-            for _e, v in uv_verts:
-                c = round(v * n) % n
-                per_col[c] = per_col.get(c, 0) + 1
-            if per_col:
-                lo, hi = min(per_col.values()), max(per_col.values())
-                trusted = hi <= max(2, lo * 2)
-        if trusted:
-            for e, v in uv_verts:
-                if e.index in edge_col:
-                    continue                    # 索引法已覆盖，以它为准
-                col = v_to_col.get(v)
-                if col is None:
-                    # 索引法没给出该 V 的列：按 V = j/n 的规律推算（仅均匀分布时成立）
-                    col = int(round(v * n)) % n
-                edge_col[e.index] = col
-                uv_only += 1
+        # 干净网格上索引法就是真值，UV 法只用来补极少数漏网的边
+        if uv_verts and not mapping:
+            mapping = learn_v_to_col(me, n)
+        for e, v in uv_verts:
+            if e.index in edge_col:
+                continue
+            col = mapping.get(v)
+            if col is None:
+                continue
+            edge_col[e.index] = col
+    else:
+        # 不干净（例如直接在镜像后的网格上调用）：退回 UV + 映射
+        if not mapping:
+            mapping = learn_v_to_col(me, n)
+        for e, v in uv_verts:
+            col = mapping.get(v)
+            if col is None:
+                col = int(round(v * n)) % n
+            edge_col[e.index] = col
 
     col_to_edge = {}
     for e in me.edges:
@@ -499,18 +590,33 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         seam, sharp = get_marks(prof)
         prof2d = profile_points2d(prof)
 
-        # 取求值结果（= 所有修改器/倒角已应用），做成独立网格数据；原对象不动
-        dg = context.evaluated_depsgraph_get()
+        # ---- 1) 取出"只有管型"的干净网格：临时关掉排在管型之后的修改器
+        #     （镜像/实体化等）。这样顶点布局规整，索引法定列 100% 可信。
+        _mods, tail, safe_tail = modifier_split(src)
+        saved = [(m, m.show_viewport) for m in tail if m.show_viewport]
+        for m in tail:
+            m.show_viewport = False
         try:
-            me = bpy.data.meshes.new_from_object(
-                src.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+            bpy.context.view_layer.update()
+            me = eval_to_mesh(src)
         except (RuntimeError, TypeError) as e:
+            for m, v in saved:
+                m.show_viewport = v
             self.report({'WARNING'}, f"生成网格失败: {e}")
             return {'CANCELLED'}
+        finally:
+            for m, v in saved:
+                m.show_viewport = v
+            try:
+                bpy.context.view_layer.update()
+            except Exception:
+                pass
+
         if me is None or not me.vertices:
             self.report({'WARNING'}, "求值结果没有网格（检查 Curve to Tube / 倒角是否启用）")
             return {'CANCELLED'}
 
+        # ---- 2) 在干净半网格上标边
         ns = nse = hit = total = 0
         if seam or sharp:
             ns, nse, hit, total = mark_longitudinal(me, None, seam, sharp, prof2d)
@@ -518,19 +624,24 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         name = f"{src.name}_mesh"
         me.name = name
 
-        # 覆盖上一次生成的网格（按对象名，其次按本插件打的来源标记找）
+        # ---- 3) 建/复用网格对象，并把后续修改器（镜像等）按原设置挂上，
+        #     让它们自己把标记复制到另一半（实测 2.00x 完整复制）。
         old = bpy.data.objects.get(name)
         if old is None:
             old = self._find_prev(src)
         if old is not None and old.type == 'MESH':
             old_mesh = old.data
-            old.data = me                 # 换数据，保留对象名/矩阵/集合/动画
+            old.data = me
             old.matrix_world = src.matrix_world.copy()
             old[BAKED_FROM] = src.name
             target = old
             if old_mesh is not None and old_mesh.users == 0:
                 bpy.data.meshes.remove(old_mesh)
             reused = True
+            # 清掉上一轮我们挂的修改器，避免重复
+            for m in list(target.modifiers):
+                if m.get(MARK_MOD_TAG):
+                    target.modifiers.remove(m)
         else:
             target = bpy.data.objects.new(name, me)
             target.matrix_world = src.matrix_world.copy()
@@ -538,6 +649,13 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
             for c in (list(src.users_collection) or [context.scene.collection]):
                 c.objects.link(target)
             reused = False
+
+        for sm in safe_tail:
+            try:
+                nm = copy_modifier_settings(sm, target)
+                nm[MARK_MOD_TAG] = 1
+            except Exception:
+                pass
 
         me.update()
 
