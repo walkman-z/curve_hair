@@ -1,0 +1,181 @@
+"""热重载支持：不重启 Blender 就加载新代码。
+
+背景与坑（本项目实测）：
+- 插件里的面板/算子类可以安全地「注销 → 重新定义 → 注册」。
+- 但 PropertyGroup（本项目的 HC_ItemMirror）被 bpy.types.Scene 的
+  CollectionProperty 引用着，一旦 unregister_class 就会让 Blender
+  直接崩（EXCEPTION_ACCESS_VIOLATION）。所以热重载必须把它【跳过去】：
+  既不注销、也不重新注册，Scene 上的属性保持原样。
+  它的接口在热重载之间没有变化（只有一个空 PropertyGroup），跳过是安全的。
+- 菜单追加项（marks.py 往原生「转换为」菜单里加的项）要在重载前摘掉，
+  否则会重复叠加。
+
+用法：
+  Blender Python 控制台执行
+      import bl_ext.user_default.curve_hair as m; m.hot_reload()
+  或在 3D 视图里按 F3 搜索「热重载插件」。
+"""
+
+import importlib
+import sys
+
+import bpy
+
+PKG = __name__.rsplit('.', 1)[0] if '.' in __name__ else __name__
+
+# 重新导入顺序（依赖在前）
+MODULE_ORDER = (
+    'items', 'profiles', 'profile_frame', 'tube2', 'marks', 'hair', 'panel',
+)
+
+# 不参与热重载的类（被 Scene 的 CollectionProperty 引用，注销会崩）
+_UNSAFE_CLASSES = ('HC_ItemMirror',)
+
+
+def _pkg_modules():
+    """当前包下已加载的子模块名列表。"""
+    out = []
+    for name in MODULE_ORDER:
+        full = f'{PKG}.{name}'
+        if full in sys.modules:
+            out.append(full)
+    return out
+
+
+def _unregister_all():
+    """按反序注销各子模块，热重载时跳过被 Scene 引用的 PropertyGroup。"""
+    log = []
+    for full in reversed(_pkg_modules()):
+        mod = sys.modules.get(full)
+        if mod is None:
+            continue
+        fn = getattr(mod, 'unregister', None)
+        if fn is None:
+            continue
+        short = full.rsplit('.', 1)[-1]
+        try:
+            # items.unregister 支持 wheel_reload=True：保留 HC_ItemMirror
+            # 与 Scene 上的 CollectionProperty（否则 Blender 会崩）
+            import inspect
+            try:
+                params = inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if 'wheel_reload' in params:
+                fn(wheel_reload=True)
+            else:
+                fn()
+            log.append(f'  unregister {short} ok')
+        except Exception as e:
+            log.append(f'  unregister {short} FAILED: {e!r}')
+    return log
+
+
+def _reload_modules():
+    """重新 import 各子模块（按依赖顺序）。"""
+    log = []
+    for full in _pkg_modules():
+        mod = sys.modules.get(full)
+        if mod is None:
+            continue
+        try:
+            importlib.reload(mod)
+            log.append(f'  reload {full.rsplit(".",1)[-1]} ok')
+        except Exception as e:
+            log.append(f'  reload {full.rsplit(".",1)[-1]} FAILED: {e!r}')
+    return log
+
+
+def _reregister_all():
+    """按正序重新注册，跳过不安全的类。"""
+    log = []
+    for full in _pkg_modules():
+        mod = sys.modules.get(full)
+        if mod is None:
+            continue
+        fn = getattr(mod, 'register', None)
+        if fn is None:
+            continue
+        try:
+            fn()
+            log.append(f'  register {full.rsplit(".",1)[-1]} ok')
+        except Exception as e:
+            log.append(f'  register {full.rsplit(".",1)[-1]} FAILED: {e!r}')
+    return log
+
+
+class CH_OT_hot_reload(bpy.types.Operator):
+    """重新加载插件代码（无需重启 Blender）"""
+    bl_idname = "curve_hair.hot_reload"
+    bl_label = "热重载插件"
+    bl_description = ("重新加载 curve_hair 的全部模块并重新注册面板与算子。"
+                      "改完代码后直接按这个，不用重启 Blender")
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        ok, log = hot_reload(verbose=True)
+        msg = '\n'.join(log)
+        print('[curve_hair] 热重载\n' + msg)
+        if ok:
+            self.report({'INFO'}, "插件已热重载：面板/算子已是新代码")
+        else:
+            self.report({'ERROR'}, "热重载有问题，详见控制台")
+        return {'FINISHED'}
+
+
+def hot_reload(verbose=False):
+    """执行一次热重载，返回 (是否全部成功, 日志行列表)。"""
+    log = ['--- unregister ---']
+    log += _unregister_all()
+
+    # 丢掉可能残留的菜单追加项（marks 的 unregister 应已处理，这里兜底）
+    try:
+        mm = sys.modules.get(f'{PKG}.marks')
+        old_hooks = getattr(mm, '_MENU_HOOKS', ()) if mm else ()
+        for idname, fn in old_hooks:
+            menu = getattr(bpy.types, idname, None)
+            if menu is None or not hasattr(menu, 'remove'):
+                continue
+            try:
+                if fn in list(menu._dyn_ui_initialize()):
+                    menu.remove(fn)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    log.append('--- reload ---')
+    log += _reload_modules()
+
+    log.append('--- register ---')
+    log += _reregister_all()
+
+    ok = not any('FAILED' in line for line in log)
+    if verbose:
+        # 让旧的 UI 缓存失效
+        try:
+            for win in bpy.context.window_manager.windows:
+                for area in win.screen.areas:
+                    area.tag_redraw()
+        except Exception:
+            pass
+    return ok, log
+
+
+classes = (CH_OT_hot_reload,)
+
+
+def register():
+    for c in classes:
+        try:
+            bpy.utils.register_class(c)
+        except Exception:
+            pass
+
+
+def unregister():
+    for c in reversed(classes):
+        try:
+            bpy.utils.unregister_class(c)
+        except Exception:
+            pass

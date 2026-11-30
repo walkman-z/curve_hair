@@ -346,7 +346,12 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d, v_to_col=Non
     uv_verts = _uv_vertical_edges(me, vmap)
 
     # ---- 索引法纵边
-    idx_verts = []
+    # 判据：索引差 == n、两端 V 相同、长度不是"极短"。
+    # 关于长度：C&T 的 Caps 在端部会生成极短的封盖边（实测 ~2e-5，
+    # 而正常纵边与轮廓半径同量级）。这类边的索引差也可能等于 n，
+    # 若不剔除会被误标成横/纵向标记（实测 3 点轮廓 + 镜像时误标 6 条）。
+    # 注意 V==0 是【合法】的纵边值（3 点轮廓的第三条纵边就是 V=0）。
+    lengths = []
     for e in me.edges:
         a, b = e.vertices
         if abs(a - b) != n:
@@ -354,6 +359,37 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d, v_to_col=Non
         delta = me.vertices[b].co - me.vertices[a].co
         if delta.length < 1e-6:
             continue
+        uva = vmap.get(a)
+        uvb = vmap.get(b)
+        if uva is not None and uvb is not None:
+            if abs(uva[1] - uvb[1]) >= 1e-3:
+                continue
+        lengths.append(delta.length)
+    # 极短阈值：用【网格整体尺度】的千分之一。
+    # 实测封盖边 ~2e-5，而网格对角线 ~1.2，比值 ~1.6e-5，远小于 1e-3；
+    # 而 merge 合并处产生的正常纵边虽然偏短，仍远大于这个阈值
+    # （用中位长度百分比会误杀 merge 边的实测教训）。
+    short_limit = 0.0
+    if lengths:
+        xs = [v.co.x for v in me.vertices]
+        ys = [v.co.y for v in me.vertices]
+        zs = [v.co.z for v in me.vertices]
+        diag = ((max(xs) - min(xs)) ** 2 + (max(ys) - min(ys)) ** 2
+                + (max(zs) - min(zs)) ** 2) ** 0.5
+        short_limit = diag * 1e-3
+    idx_verts = []
+    for e in me.edges:
+        a, b = e.vertices
+        if abs(a - b) != n:
+            continue
+        delta = me.vertices[b].co - me.vertices[a].co
+        if delta.length < max(1e-6, short_limit):
+            continue
+        uva = vmap.get(a)
+        uvb = vmap.get(b)
+        if uva is not None and uvb is not None:
+            if abs(uva[1] - uvb[1]) >= 1e-3:
+                continue
         idx_verts.append((e, min(a, b)))
 
     # ---- 布局是否干净（决定索引法可否直接使用）
@@ -366,7 +402,16 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d, v_to_col=Non
     if idx_verts and nv % n == 0:
         rings = nv // n
         expect = (rings - 1) * n
-        clean = len(idx_verts) >= expect * 0.9
+        # 镜像会把一条管拆成两段：实际纵边数约为 expect 的一半（实测 24 顶点、
+        # expect=21、实际 12）。Caps 还会再吃掉端部几条。所以只要纵边数和
+        # 「环数"对得上量级"」就算干净 —— 判据太严会误判成不干净，转去走
+        # learn_v_to_col（镜像网格上学不出映射）→ round(V*n) 算错列。
+        clean = len(idx_verts) >= expect * 0.4
+        if clean:
+            # 再验一次：列号应均匀覆盖 n 列（镜像/分段后仍成立）
+            base0 = min(m for _e, m in idx_verts)
+            cols = {(m - base0) % n for _e, m in idx_verts}
+            clean = len(cols) >= max(2, n // 2)
 
     if not uv_verts and not idx_verts:
         return 0, 0, 0, 0
@@ -379,13 +424,29 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d, v_to_col=Non
         base = min(m for _e, m in idx_verts)
         for e, m in idx_verts:
             edge_col[e.index] = (m - base) % n
-        # 干净网格上索引法就是真值，UV 法只用来补极少数漏网的边
-        if uv_verts and not mapping:
-            mapping = learn_v_to_col(me, n)
+        # 用索引法【已确定的边】反推 V → 列号，再用它给 UV 边补漏。
+        # 这一步很关键：镜像 merge 会改动部分顶点的索引差，
+        # 使索引法漏掉若干真纵边（实测 15 条 UV 纵边只找到 9 条）；
+        # 而这些边的 V 值与已确定边是同一套（每个 V 唯一对应一列）。
+        v_col_votes = {}
+        for e, m in idx_verts:
+            v = _edge_v(vmap, e)
+            if v is None:
+                continue
+            col = (m - base) % n
+            d = v_col_votes.setdefault(v, {})
+            d[col] = d.get(col, 0) + 1
+        v2col_local = {}
+        for v, votes in v_col_votes.items():
+            best, cnt = max(votes.items(), key=lambda kv: kv[1])
+            if cnt >= sum(votes.values()) * 0.9:
+                v2col_local[v] = best
         for e, v in uv_verts:
             if e.index in edge_col:
                 continue
             col = mapping.get(v)
+            if col is None:
+                col = v2col_local.get(v)
             if col is None:
                 continue
             edge_col[e.index] = col
@@ -478,8 +539,9 @@ def _uv_vertical_edges(me, vmap, model_dir='auto'):
             continue
         if abs(ua[0] - ub[0]) <= 1e-5:
             continue
-        if ua[1] <= 1e-6:
-            continue                      # V=0 → 倒角封盖边，不是纵边
+        # 注意：不能靠 V==0 排除封盖边 —— 真纵边的 V 也可能正好是 0
+        # （3 点轮廓时 V=0 就是第三条真纵边）。封盖边的特征是【长度极短】
+        # （实测 ~2e-5，正常纵边是同量级长度），下面用相对长度阈值剔除。
         if hard_dir is not None:
             va = me.vertices[a].co
             vb = me.vertices[b].co

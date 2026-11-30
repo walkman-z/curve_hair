@@ -567,22 +567,44 @@ class HC_ItemMirror(bpy.types.PropertyGroup):
 def register():
     for c in classes:
         bpy.utils.register_class(c)
-    bpy.utils.register_class(HC_ItemMirror)
+    # 热重载时 HC_ItemMirror 已注册、且被 Scene 的 CollectionProperty 引用，
+    # 重复注册会让引用失效（Blender 会崩），所以只在缺失时注册/挂属性。
+    if not getattr(bpy.types, '_hc_mirror_registered', False):
+        bpy.utils.register_class(HC_ItemMirror)
+        bpy.types._hc_mirror_registered = True
     for ptype in TYPE_SPECS:
-        setattr(bpy.types.Scene, mirror_prop(ptype),
-                bpy.props.CollectionProperty(type=HC_ItemMirror))
-        setattr(bpy.types.Scene, index_prop(ptype),
-                bpy.props.IntProperty(default=-1))
+        key = mirror_prop(ptype)
+        if not hasattr(bpy.types.Scene, key):
+            setattr(bpy.types.Scene, key,
+                    bpy.props.CollectionProperty(type=HC_ItemMirror))
+        ikey = index_prop(ptype)
+        if not hasattr(bpy.types.Scene, ikey):
+            setattr(bpy.types.Scene, ikey, bpy.props.IntProperty(default=-1))
     if on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(on_depsgraph_update)
 
 
-def unregister():
+def unregister(wheel_reload=False):
+    """注销本模块。
+
+    wheel_reload=True（热重载）时必须保留 Scene 上的 CollectionProperty
+    以及它引用的 HC_ItemMirror —— 注销会让 Blender 崩溃，而且会话里的
+    选择/分组数据也会丢。只有真正禁用插件时才彻底清掉。
+    """
     if on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(on_depsgraph_update)
-    for ptype in TYPE_SPECS:
-        delattr(bpy.types.Scene, mirror_prop(ptype))
-        delattr(bpy.types.Scene, index_prop(ptype))
-    bpy.utils.unregister_class(HC_ItemMirror)
+    if not wheel_reload:
+        for ptype in TYPE_SPECS:
+            try:
+                delattr(bpy.types.Scene, mirror_prop(ptype))
+                delattr(bpy.types.Scene, index_prop(ptype))
+            except Exception:
+                pass
+        if getattr(bpy.types, '_hc_mirror_registered', False):
+            try:
+                bpy.utils.unregister_class(HC_ItemMirror)
+            except Exception:
+                pass
+            bpy.types._hc_mirror_registered = False
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

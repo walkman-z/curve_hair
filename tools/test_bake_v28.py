@@ -33,6 +33,51 @@ def check(name, cond, extra=''):
         P('FAIL', name, extra)
 
 
+def ensure_c2t_scene():
+    """测试文件里没有 C&T 曲线时，自己造一条（3 点轮廓 + Curve to Tube）。"""
+    import os
+    import bpy
+    from curve_hair import marks as MK
+    for ob in bpy.data.objects:
+        if ob.type == 'CURVE' and MK.c2t_modifier(ob) is not None:
+            return ob
+    sc = bpy.context.scene
+    pc = bpy.data.curves.new('t_prof', 'CURVE')
+    pc.dimensions = '2D'
+    sp = pc.splines.new('POLY')
+    sp.points.add(2)
+    for i, (x, y) in enumerate(((-0.1, 0.1), (0.1, 0.1), (0.0, -0.1))):
+        sp.points[i].co = (x, y, 0, 1)
+    sp.use_cyclic_u = True
+    prof = bpy.data.objects.new('t_prof', pc)
+    sc.collection.objects.link(prof)
+
+    hc = bpy.data.curves.new('t_hair', 'CURVE')
+    hc.dimensions = '3D'
+    hs = hc.splines.new('POLY')
+    hs.points.add(3)
+    for i, z in enumerate((0.0, 0.5, 1.0, 1.5)):
+        hs.points[i].co = (0.3, 0, z, 1)
+    hair = bpy.data.objects.new('t_hair', hc)
+    sc.collection.objects.link(hair)
+
+    path = os.path.join(bpy.utils.system_resource('DATAFILES'),
+                        'assets', 'nodes', 'geometry_nodes_essentials.blend')
+    name = None
+    with bpy.data.libraries.load(path, link=False) as (src, dst):
+        names = [n for n in src.node_groups if 'Curve to Tube' in n]
+        if names:
+            name = names[0]
+            dst.node_groups = [name]
+    ng = bpy.data.node_groups.get(name)
+    mod = hair.modifiers.new('Curve to Tube', 'NODES')
+    mod.node_group = ng
+    mod.properties.inputs.Socket_4.value = 'Custom'
+    mod.properties.inputs.Socket_26.value = 'Object'
+    mod.properties.inputs.Socket_3.value = prof
+    return hair
+
+
 def main():
     import bpy
     import curve_hair
@@ -64,6 +109,9 @@ def main():
         if ob.type == 'CURVE' and MK.c2t_modifier(ob) is not None:
             src = ob
             break
+    if src is None:
+        P('（测试文件里没有 C&T 曲线，自建一条）')
+        src = ensure_c2t_scene()
     check('找到带 C&T 的曲线', src is not None, src.name if src else '')
     if src is None:
         return

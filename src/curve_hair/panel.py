@@ -220,6 +220,10 @@ class CH_PT_main(bpy.types.Panel):
 
         getattr(self, "_draw_" + tab)(context, layout)
 
+        # v0.37.0：热重载（改完代码不用重启 Blender）
+        layout.separator()
+        layout.operator("curve_hair.hot_reload", text="热重载插件", icon='FILE_REFRESH')
+
     # ---- 通用区（分组 + 列表） ----
 
     def _draw_common(self, context, layout, ptype, with_add=True):
