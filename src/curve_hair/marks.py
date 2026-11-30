@@ -22,6 +22,17 @@ BAKED_FROM = 'hc_baked_from'    # 网格对象上：来源曲线名（用于覆�
 MARK_MOD_TAG = 'hc_mark_mod'    # 我们复制到网格对象上的后续修改器
 C2T_NAME = 'Curve to Tube'
 
+# Socket_N → 官方 Curve to Tube 资产里的显示名（Blender 升级后编号可能变，
+# 用它做兜底查找）。实测 Blender 5.2 的编号见注释。
+SOCKET_FALLBACK = {
+    'Socket_2': 'Profile Resolution',     # 5.2 实测
+    'Socket_3': 'Profile Object',
+    'Socket_4': 'Profile Mode',
+    'Socket_26': 'Profile Input',
+    'Socket_36': 'Resample',
+    'Socket_39': 'Caps',
+}
+
 # 可以安全地"搬到半网格上再执行"的修改器类型。
 # 它们只对管型网格做再加工，不改变曲线数据的采样，因此在标完边的半网格上
 # 复现，结果与直接烘焙一致（实测镜像会完整复制 use_edge_sharp / use_seam，
@@ -619,11 +630,60 @@ def c2t_modifier(obj):
     return None
 
 
+def _find_socket_key(mod, key):
+    """把 'Socket_3' 解析成实际可用的 socket 标识。
+
+    Blender 的几何节点修改器用 Socket_N 作为输入标识，N 取决于节点组里
+    输入的顺序 —— 如果 Blender 升级后官方 Curve to Tube 资产增删了输入，
+    N 就会变。这里做一层兜底：按【显示名】找同名/近似名的 socket。
+    找不到就返回 None（调用方用默认值）。
+    """
+    ng = getattr(mod, 'node_group', None)
+    if ng is None:
+        return None
+    want = SOCKET_FALLBACK.get(key)
+    try:
+        items = list(ng.interface.items_tree)
+    except Exception:
+        items = []
+    if want:
+        for it in items:
+            if getattr(it, 'item_type', '') != 'SOCKET':
+                continue
+            if getattr(it, 'in_out', '') != 'INPUT':
+                continue
+            name = (getattr(it, 'name', '') or '').strip().lower()
+            if name == want.lower():
+                return getattr(it, 'identifier', None)
+    # 再退一步：名字包含关键词
+    if want:
+        for it in items:
+            if getattr(it, 'item_type', '') != 'SOCKET':
+                continue
+            if getattr(it, 'in_out', '') != 'INPUT':
+                continue
+            name = (getattr(it, 'name', '') or '').lower()
+            if want.lower() in name:
+                return getattr(it, 'identifier', None)
+    return None
+
+
 def _input(mod, key, default=None):
+    """读几何节点修改器的某个输入值。
+
+    先用 Socket_N（官方资产的当前编号），失败则按显示名兜底。
+    """
     try:
         return getattr(mod.properties.inputs, key).value
     except Exception:
-        return default
+        pass
+    alt = _find_socket_key(mod, key)
+    if alt:
+        try:
+            return getattr(mod.properties.inputs, alt).value
+        except Exception:
+            pass
+    return default
 
 
 def profile_object_of(mod):
