@@ -168,13 +168,27 @@ def main():
           f'{n_seam} vs {rings - 1}')
 
     # 验证标记位置真的换了：第二次是 sharp={1}, seam={0}
-    #   列号 = 点号（正序，v0.33.0 修正）→ 锐边列 1，缝合边列 0
-    sharp_cols = {min(e.vertices[0], e.vertices[1]) % n
-                  for e in me.edges if e.use_edge_sharp}
-    seam_cols = {min(e.vertices[0], e.vertices[1]) % n
-                 for e in me.edges if e.use_seam}
-    check('二次转换后锐边列已更新', sharp_cols == {1}, str(sorted(sharp_cols)))
-    check('二次转换后缝合边列已更新', seam_cols == {0}, str(sorted(seam_cols)))
+    # v0.38.0：用 UV 的 V 值判断（这是与轮廓点号的真实对应，不再依赖顶点索引）
+    from curve_hair import marks as _MK
+    vmap2 = _MK._uv_vertex_map(me)
+    v2p = _MK.solve_v_to_prof(me, prof2d, vmap2)
+    P(f'V→轮廓点映射: {v2p}')
+    sharp_pts = set()
+    seam_pts = set()
+    for e in me.edges:
+        uv = vmap2.get(e.vertices[0])
+        if uv is None:
+            continue
+        v = round(uv[1], 4)
+        pi = (v2p or {}).get(v)
+        if pi is None:
+            continue
+        if e.use_edge_sharp:
+            sharp_pts.add(pi)
+        if e.use_seam:
+            seam_pts.add(pi)
+    check('二次转换后锐边落在 p1', sharp_pts == {1}, str(sorted(sharp_pts)))
+    check('二次转换后缝合边落在 p0', seam_pts == {0}, str(sorted(seam_pts)))
 
     # 原曲线仍然隐藏
     check('二次转换后原曲线仍隐藏', src.hide_get() is True and src.hide_render is True)

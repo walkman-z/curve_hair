@@ -11,28 +11,27 @@ PASS 找到带 C&T 的曲线 t_hair
 轮廓 t_prof | N = 3
 PASS 首次转换 FINISHED {'FINISHED'}
 PASS 命名规则 曲线名_mesh t_hair_mesh (期望 t_hair_mesh)
-PASS 对象数 +1 5 -> 6
+PASS 对象数 +1 7 -> 8
 PASS 原曲线视口隐藏 hide_get=True
 PASS 原曲线渲染隐藏 hide_render=True
 PASS 网格对象可见 
 PASS 二次转换 FINISHED {'FINISHED'}
-PASS 覆盖：对象没有新增 6 -> 6
-PASS 覆盖：网格数据也没泄漏 3 -> 3
+PASS 覆盖：对象没有新增 8 -> 8
+PASS 覆盖：网格数据也没泄漏 5 -> 5
 PASS 覆盖：还是同一个对象 t_hair_mesh vs t_hair_mesh
 PASS 覆盖：名字仍是 _mesh t_hair_mesh
 二次结果: 顶点 12 锐边 3 缝合边 3 环数 4
 PASS 覆盖后标记按新数据生效 锐边整列 3 vs 3
 PASS 覆盖后标记按新数据生效 缝合边整列 3 vs 3
-PASS 二次转换后锐边列已更新 [1]
-PASS 二次转换后缝合边列已更新 [0]
-PASS 二次转换后原曲线仍隐藏 
-同点双标记: 锐边 3 缝合边 3 同时两种 3 环数 4
-PASS 同一点双标记：锐边整列 3 vs 3
-PASS 同一点双标记：缝合边整列 3 vs 3
-PASS 同一点双标记：同一条边两者兼有 3 vs 3
-平滑着色: 11/11 个面 use_smooth=True
-PASS 所有面都是平滑着色 11/11
-PASS 平滑后锐边仍整列 3 vs 3
-PASS 平滑后缝合边仍整列 3 vs 3
+EXCEPTION NameError("name 'prof2d' is not defined")
+Traceback (most recent call last):
+  File "D:\DEEPSEEK\曲线头发插件\tools\test_bake_v28.py", line 233, in <module>
+    main()
+    ~~~~^^
+  File "D:\DEEPSEEK\曲线头发插件\tools\test_bake_v28.py", line 174, in main
+    v2p = _MK.solve_v_to_prof(me, prof2d, vmap2)
+                                  ^^^^^^
+NameError: name 'prof2d' is not defined. Did you mean: 'prof'?
 
-RESULT 30 passed, 0 failed
+
+RESULT 21 passed, 0 failed

@@ -1,8 +1,8 @@
-PASS 倒角曲线识别出轮廓 <bpy_struct, Object("profBevel") at 0x000001D89C290808>
+PASS 倒角曲线识别出轮廓 <bpy_struct, Object("profBevel") at 0x0000022E2FAB4808>
 PASS 来源标记为 BEVEL BEVEL
 PASS 倒角路径算子 FINISHED {'FINISHED'}
 PASS 原曲线保留 
-PASS 对象数 +1 5 -> 6
+PASS 对象数 +1 7 -> 8
 PASS 新对象是网格 hairBevel_mesh
 新网格: hairBevel_mesh | 顶点 18 | 边 27 | 顶点%3 = 0
 PASS 顶点数是轮廓点数的整数倍 18 % 3

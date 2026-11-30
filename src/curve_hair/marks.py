@@ -237,80 +237,108 @@ def eval_to_mesh(obj):
         obj.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
 
 
-def detect_col_to_prof(me, n, profile2d, base=0):
-    """用几何自检求出 列号 → 轮廓点号 的真实映射。
+def solve_v_to_prof(me, prof2d, vmap=None):
+    """求出 UV 的 V 值 → 轮廓点号 的真实映射（完整 2D 形状匹配）。
 
-    做法（不依赖任何索引顺序假设）：
-      1. 取中间一个环的 n 个顶点（col = 0..n-1）
-      2. 环上顶点两两距离矩阵 D3
-      3. 轮廓点两两距离矩阵 D2
-      4. 枚举 2n 种 循环偏移×方向，拟合全局缩放，D3[i][j] ≈ s·D2[perm[i]][perm[j]]
+    为什么需要它（v0.38.0 实测结论）：
+      C&T 输出的 UV 里 V 是绕截面参数，但【V 的起点由 C&T 内部决定，不是恒定
+      的 j/n】。实测：
+        3 点轮廓：V 降序 → p2, p1, p0（倒序）
+        4 点轮廓：V 降序 → p0, p1, p2, p3（正序）
+        5/6 点轮廓：V 降序 → p0..pn（正序）
+      所以任何"固定公式"（包括 col==prof_idx、n-1-col、round(V*n)）都会在
+      某类轮廓上错位。唯一可靠的办法是拿实际几何去比对轮廓形状。
 
-    注意 perm 的语义：D3 下标是【列号】，D2 下标是【轮廓点号】，
-    所以 perm[col] == prof_idx，即 perm 本身就是 col → prof 映射。
-    （v0.33.0 一开始把它的逆用错了，导致标记又反了一次。）
+    做法：
+      1. 按 V 分组，取每组代表顶点的 3D 位置（投影到截面平面）
+      2. 与轮廓点做 2n 种（循环偏移 × 方向）的相似变换拟合（缩放 + 旋转 +
+         可选反射），取残差最小者
+      3. 残差归一化后仍较大时返回 None（调用方应放弃标记而不是标错）
 
-    距离矩阵对旋转/平移/镜像不变，故能唯一确定对应关系。
-    返回 {col: prof_idx}；样本不足或轮廓高度对称时返回 None，调用方退回默认。
+    返回 {round(V,4): prof_idx}；无法可靠判定时返回 None。
     """
-    if not profile2d or len(profile2d) != n:
+    if not prof2d:
         return None
-    idx = []
-    for e in me.edges:
-        a, b = e.vertices
-        if abs(a - b) != n:
-            continue
-        if (me.vertices[a].co - me.vertices[b].co).length < 1e-6:
-            continue
-        idx.append((e, min(a, b)))
-    if not idx:
+    if vmap is None:
+        vmap = _uv_vertex_map(me)
+    if not vmap:
         return None
-    base = min(m for _e, m in idx)
-    ring_no = sorted({(m - base) // n for _e, m in idx})
-    if not ring_no:
+    n = len(prof2d)
+    uvv = _uv_vertical_edges(me, vmap)
+    if not uvv:
         return None
-    mid = ring_no[len(ring_no) // 2]
-    start = base + mid * n
-    if start + n > len(me.vertices):
+    groups = {}
+    for e, v in uvv:
+        groups.setdefault(v, []).append(e)
+    if len(groups) != n:
         return None
-    ring = [me.vertices[start + c].co.copy() for c in range(n)]
+    vs = sorted(groups, reverse=True)
+    # 每组取索引最小的顶点（保证落在同一环上）
+    ring = {}
+    for v in vs:
+        idxs = [min(e.vertices) for e in groups[v]]
+        ring[v] = me.vertices[min(idxs)].co.copy()
 
-    def d3(i, j):
-        return (ring[i] - ring[j]).length
+    # 投影到截面平面：截面法线 = 曲线切线方向。
+    # 用环上"同一个 V 的相邻两点"的连线求切线（这就是纵向边方向，最可靠），
+    # 比 PCA 稳（PCA 在弯曲处求出的主轴会偏）。
+    import mathutils
+    axis = None
+    for v in vs:
+        es = sorted(groups[v], key=lambda e: min(e.vertices))
+        if len(es) >= 2:
+            a = min(es[0].vertices)
+            b = min(es[1].vertices)
+            d = me.vertices[b].co - me.vertices[a].co
+            if d.length > 1e-9:
+                axis = d.normalized()
+                break
+    if axis is None:
+        return None
 
-    def d2(i, j):
-        p, q = profile2d[i], profile2d[j]
-        return ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2) ** 0.5
+    # 在以 axis 为法线的平面内建 2D 基
+    pts3 = [ring[v] for v in vs]
+    c3 = sum(pts3, pts3[0] * 0.0) / len(pts3)
+    ref = mathutils.Vector((1.0, 0.0, 0.0))
+    if abs(ref.dot(axis)) > 0.9:
+        ref = mathutils.Vector((0.0, 1.0, 0.0))
+    e1 = (ref - axis * ref.dot(axis)).normalized()
+    e2 = axis.cross(e1).normalized()
+    R = [((p3 - c3).dot(e1), (p3 - c3).dot(e2)) for p3 in pts3]
 
-    D3 = [[d3(i, j) for j in range(n)] for i in range(n)]
-    D2 = [[d2(i, j) for j in range(n)] for i in range(n)]
+    px = sum(p[0] for p in prof2d) / n
+    py = sum(p[1] for p in prof2d) / n
+    P = [(p[0] - px, p[1] - py) for p in prof2d]
 
-    cands = []
+    best = None
     for direction in (1, -1):
         for k in range(n):
             perm = [(k + direction * i) % n for i in range(n)]
             num = den = 0.0
             for i in range(n):
-                for j in range(n):
-                    if i == j:
-                        continue
-                    num += D3[i][j] * D2[perm[i]][perm[j]]
-                    den += D2[perm[i]][perm[j]] ** 2
+                ax, ay = R[i]
+                bx, by = P[perm[i]]
+                num += ax * bx + ay * by
+                den += bx * bx + by * by
             if den <= 0:
                 continue
             s = num / den
-            err = sum((D3[i][j] - s * D2[perm[i]][perm[j]]) ** 2
-                      for i in range(n) for j in range(n) if i != j)
-            cands.append((err, perm, s))
-    if not cands:
+            err = sum((R[i][0] - s * P[perm[i]][0]) ** 2
+                      + (R[i][1] - s * P[perm[i]][1]) ** 2
+                      for i in range(n))
+            if best is None or err < best[0]:
+                best = (err, perm)
+    if best is None:
         return None
-    cands.sort(key=lambda t: t[0])
-    best_err, best_perm, _s = cands[0]
-    # 轮廓高度对称时（近似正多边形），正反序残差一样小，不做判断
-    if len(cands) > 1 and cands[1][0] <= best_err * 1e3 + 1e-18:
+    err, perm = best
+    scale = sum(x * x + y * y for x, y in R)
+    if scale <= 0:
         return None
-    # perm[col] = prof_idx
-    return {i: best_perm[i] for i in range(n)}
+    rel = err / scale
+    # 相对残差太大说明匹配失败（正常情况下实测在 1e-13 ~ 1e-9 量级）
+    if rel > 1e-3:
+        return None
+    return {vs[i]: perm[i] for i in range(n)}
 
 
 def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d, v_to_col=None):
@@ -460,19 +488,42 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d, v_to_col=Non
                 col = int(round(v * n)) % n
             edge_col[e.index] = col
 
+    # ---- 定列：优先用 V 直接映射到轮廓点号（v0.38.0 起）
+    # V 的起点由 C&T 内部决定、并不恒等于 j/n（3 点轮廓是倒序、4/5/6 点是正序），
+    # 所以不能靠任何固定公式。solve_v_to_prof 用"环上实测形状 vs 轮廓形状"的
+    # 相似变换拟合求出真实映射（实测残差 1e-13 ~ 1e-11）。
+    v_to_prof = solve_v_to_prof(me, profile2d, vmap)
+    n_sharp = n_seam = 0
+    hit_cols = set()
+
+    if v_to_prof:
+        # 首选路径：按 UV 的 V 分组，每组整列一起标注
+        groups = {}
+        for e, v in uv_verts:
+            groups.setdefault(v, []).append(e)
+        for v, edges in groups.items():
+            prof_idx = v_to_prof.get(v)
+            if prof_idx is None:
+                continue
+            if prof_idx in sharp_idx:
+                for e in edges:
+                    e.use_edge_sharp = True
+                    n_sharp += 1
+                hit_cols.add(prof_idx)
+            if prof_idx in seam_idx:
+                for e in edges:
+                    e.use_seam = True
+                    n_seam += 1
+                hit_cols.add(prof_idx)
+        return n_sharp, n_seam, len(hit_cols), n
+
+    # 兜底：UV 不可用或形状匹配失败时，退回索引法（列号当点号用）
     col_to_edge = {}
     for e in me.edges:
         if e.index in edge_col:
             col_to_edge.setdefault(edge_col[e.index], []).append(e)
-
-    n_sharp = n_seam = 0
-    hit_cols = set()
-    # 列号 → 轮廓点号：优先用几何自检（轮廓不对称时能唯一确定），
-    # 失败则退回默认正序 col == prof_idx（v0.33.0 实测结论）。
-    col_to_prof = detect_col_to_prof(me, n, profile2d) or {i: i for i in range(n)}
     for col, edges in col_to_edge.items():
-        prof_idx = col_to_prof.get(col, col)
-        # 两类标记独立判断，同一个点可以同时是锐边和缝合边
+        prof_idx = col
         if prof_idx in sharp_idx:
             for e in edges:
                 e.use_edge_sharp = True
@@ -512,15 +563,13 @@ def _uv_vertical_edges(me, vmap, model_dir='auto'):
     不受顶点顺序 / 镜像合并影响（实测 C&T + Mirror(X) 下索引法仍可用，
     但倒角 + merge 时索引法会漏边，UV 法可以补）。
 
-    关于排除倒角封盖边（v0.30.0 修正）：
-      倒角 use_fill_caps 会生成一片"盖子"三角面，它们的顶点 UV 是
-      (U=0/0.5/1.0, V=0.0)，即 V 恒为 0。实测这些边正好 6 条，全部落在
-      V=0 上，而真实纵边的 V 都 > 0（实测 0.333 / 0.667 / 1.0）。
-      所以判据加一条：V 必须 > 0，封盖边自然被排除，不需要猜曲线主方向。
-      （早期用"边必须沿曲线主方向"过滤，方向靠 _dominant_dir 猜，曲线走向
-      不规则时会猜错，把 180 条真纵边全部挡掉——所以那个做法已废弃。）
+    判据：两端 V 相同（相差 < 1e-3）、U 不同（相差 > 1e-5）。
 
-    model_dir 保留为兼容参数：None = 完全不过滤；Vector = 额外硬过滤方向。
+    注意【不能】用 V == 0 来排除封盖边 —— 3 点轮廓时 V=0 恰好是第三条真纵边。
+    封盖退化边由 mark_longitudinal 里的"相对长度阈值"剔除（详见那里的注释）。
+
+    model_dir 是遗留的兼容参数（当前无人传非默认值）：
+      'auto'（默认）/ None = 不按方向过滤；Vector = 额外按曲线方向硬过滤。
     """
     if not vmap:
         return []
@@ -552,38 +601,6 @@ def _uv_vertical_edges(me, vmap, model_dir='auto'):
                 continue
         out.append((e, round(ua[1], 4)))
     return out
-
-
-def _dominant_dir(me):
-    """网格沿曲线的主方向：用最长的若干条边的平均方向估计。
-
-    不能用全部边平均——横向边数量多且方向互相抵消，会污染结果（实测镜像后
-    会偏成斜向，导致纵边被误判为非纵边）。纵向边通常是最长的一批，取长的。
-    """
-    edges = []
-    for e in me.edges:
-        a, b = e.vertices
-        delta = me.vertices[b].co - me.vertices[a].co
-        ln = delta.length
-        if ln < 1e-6:
-            continue
-        edges.append((ln, delta / ln))
-    if not edges:
-        return None
-    # 取最长的 20%（至少 3 条）作为"主方向样本"
-    edges.sort(key=lambda t: -t[0])
-    take = max(3, len(edges) // 5)
-    acc = None
-    for _ln, n in edges[:take]:
-        if acc is None:
-            acc = n.copy()
-        elif acc.dot(n) > 0:
-            acc += n
-        else:
-            acc -= n
-    if acc is None or acc.length < 1e-6:
-        return None
-    return acc.normalized()
 
 
 # ---------------------------------------------------------------- Curve to Tube 参数

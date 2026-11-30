@@ -1,0 +1,22 @@
+PASS 热重载算子已注册 
+PASS 包级 hot_reload 函数存在 
+Scene 属性存在: {'hc_profile_items': True, 'hc_hair_items': True, 'hc_haircurve_items': True, 'hc_profile_index': True, 'hc_hair_index': True, 'hc_haircurve_index': True}
+PASS 注册后 Scene 有全部属性 {'hc_profile_items': True, 'hc_hair_items': True, 'hc_haircurve_items': True, 'hc_profile_index': True, 'hc_hair_index': True, 'hc_haircurve_index': True}
+hc_profile_items 条目数: 1
+--- 第 1 次热重载: 成功
+PASS 第 1 次热重载无失败项 []
+--- 第 2 次热重载: 成功
+PASS 第 2 次热重载无失败项 []
+--- 第 3 次热重载: 成功
+PASS 第 3 次热重载无失败项 []
+PASS 重载后算子仍在 
+PASS 重载后 bake 算子仍在 
+PASS 重载后主面板仍在 
+PASS 重载后 Scene 属性未丢 {'hc_profile_items': True, 'hc_hair_items': True, 'hc_haircurve_items': True, 'hc_profile_index': True, 'hc_hair_index': True, 'hc_haircurve_index': True}
+PASS 重载后 Scene 属性对象还是同一个引用 
+  重载后 hc_profile_items 条目数: 1
+PASS 重载后用户数据没丢 1 vs 1
+  原生转换为菜单里 menu_convert 出现 1 次
+PASS 菜单 hook 没有重复叠加 1 次
+
+RESULT 13 passed, 0 failed

@@ -71,6 +71,13 @@ NAV_EVENTS = frozenset({
     'NUMPAD_MINUS', 'NUMPAD_PLUS', 'NUMPAD_SLASH', 'NUMPAD_ASTERIX', 'HOME', 'NDOF_MOTION',
 })
 
+# 小键盘数字键：变换输入数值时要用，其余时候放行给视图导航
+_NUMPAD_NUMERIC = frozenset({
+    'NUMPAD_0', 'NUMPAD_1', 'NUMPAD_2', 'NUMPAD_3', 'NUMPAD_4',
+    'NUMPAD_5', 'NUMPAD_6', 'NUMPAD_7', 'NUMPAD_8', 'NUMPAD_9',
+    'NUMPAD_PERIOD', 'NUMPAD_MINUS',
+})
+
 HEADER = "HairCurve 轮廓帧编辑器"
 KEYS = (
     (('左键',), '选点/拖动'), (('Shift+左键',), '扩选'), (('框选',), '空白处拖动'),
@@ -357,6 +364,35 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 if not (x0 - 1 <= px <= x0 + w + 1 and y0 - 1 <= py <= y0 + h + 1):
                     return True
         return False
+
+    def _marks_ok_for_remap(self):
+        """标记按【第 0 条 spline 的点索引】存，所以只有编辑第 0 条 spline
+        且当前轮廓对象是真正的轮廓（不是 tube2 的临时编辑对象）时才重映射。"""
+        if self.prof is None:
+            return False
+        if getattr(self, 'active_k', 0) != 0:
+            return False
+        # tube2 的内置轮廓编辑器用临时对象，标记存储在别处
+        try:
+            if self.prof.get('hc2_editor_for'):
+                return False
+        except Exception:
+            return False
+        return True
+
+    def _remap_marks_insert(self, at_index):
+        """在第 at_index 个点之后插入了一个点 → 标记索引重映射。"""
+        if at_index < 0 or not self._marks_ok_for_remap():
+            return
+        from . import marks as MK
+        MK.remap_after_insert(self.prof, at_index)
+
+    def _remap_marks_delete(self, deleted):
+        """删除了若干点 → 标记索引重映射（去掉被删的，其后前移）。"""
+        if not deleted or not self._marks_ok_for_remap():
+            return
+        from . import marks as MK
+        MK.remap_after_delete(self.prof, deleted)
 
     def _snapshot(self):
         return [(k, [(p.co.x, p.co.y) for p in sp.points], sp.use_cyclic_u)
@@ -653,11 +689,16 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
     def _modal(self, context, event):
         t, v = event.type, event.value
         if t in NAV_EVENTS:
-            # 视角导航交给 Blender（中键旋转、滚轮缩放、小键盘视角）
-            if self.drag is not None and t == 'MIDDLEMOUSE':
-                self.drag = None; self.moving = False    # 拖动中点中键：先结束拖动，避免错位
-                self.clicks.dragged()
-            return {'PASS_THROUGH'}
+            # G/S 变换进行中：小键盘数字要用于数值输入，不能放行给视图导航
+            # （否则 GX 后敲小键盘 0.1 无效 —— 实测踩过）
+            if self.xform is not None and t in _NUMPAD_NUMERIC:
+                pass          # 落到下面 xform 分支处理
+            else:
+                # 视角导航交给 Blender（中键旋转、滚轮缩放、小键盘视角）
+                if self.drag is not None and t == 'MIDDLEMOUSE':
+                    self.drag = None; self.moving = False    # 拖动中点中键：先结束拖动，避免错位
+                    self.clicks.dragged()
+                return {'PASS_THROUGH'}
         if t not in {'LEFTMOUSE', 'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
             self.clicks.other(event)
 
@@ -782,6 +823,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 self.hist.append(self._snapshot())
                 world = [(p.co.x, p.co.y) for j, p in enumerate(sps[k].points) if j != i]
                 write_spline(sps[k], world, cyclic=sps[k].use_cyclic_u)
+                self._remap_marks_delete([i])
                 self.sel = [q for q in self.sel if q != (k, i)]
                 self.changed = True
                 self._refit()
@@ -836,6 +878,8 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             world = [(p.co.x, p.co.y) for p in sps[k].points]
             world.insert(at + 1, (wx, wy))
             write_spline(sps[k], world, cyclic=sps[k].use_cyclic_u)
+            # 标记是按点索引存的，插点后其后索引都要 +1（否则标记错位）
+            self._remap_marks_insert(at)
             self.changed = True
             self._refit()
             self._commit(context)
@@ -860,6 +904,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                     continue
                 world = [(p.co.x, p.co.y) for j, p in enumerate(sps[k].points) if j not in ids]
                 write_spline(sps[k], world, cyclic=sps[k].use_cyclic_u)
+                self._remap_marks_delete(sorted(ids))
             self.sel = []
             self.changed = True
             self._refit()
@@ -952,17 +997,20 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         """结束会话：commit=True 且有改动 → 压【一步】undo（整次编辑一次撤销）；
         commit=False（异常）→ 还原到会话起点。
         结束时调用 STATE['on_end'] 钩子（内置轮廓用它"写回 + 删临时对象"）。"""
+        # 顺序很重要：先跑 on_end 钩子（内置轮廓会"写回 + 删临时对象"，
+        # 这会改动真实数据结构），再压 undo —— 否则撤销会回到"hook 还没执行"
+        # 的状态，丢掉 hook 的改动（v0.38.0 修正）。
+        hook = STATE.pop('on_end', None)
+        if hook is not None:
+            try:
+                hook(context, commit)
+            except Exception:
+                pass
         if commit and getattr(self, 'dirty', False):
             self._push_undo(context)
         elif not commit:
             try:
                 self._restore_raw(getattr(self, 'snap0', None))
-            except Exception:
-                pass
-        hook = STATE.pop('on_end', None)
-        if hook is not None:
-            try:
-                hook(context, commit)
             except Exception:
                 pass
         STATE['op'] = None
