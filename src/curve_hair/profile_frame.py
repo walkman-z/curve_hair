@@ -50,6 +50,15 @@ SEAM = (0.20, 0.85, 0.95, 1.0)      # 青蓝 = 缝合边
 SHARP = (0.95, 0.20, 0.25, 1.0)     # 纯红 = 锐边
 BOTH = (0.70, 1.0, 0.35, 1.0)       # 黄绿 = 两种都标了（异常数据兜底）
 CENTRE = (0.79, 0.72, 1.0, 1.0)
+# 多条 spline 叠在同一帧里时的配色（按顺序循环取）
+SPLINE_COLORS = (
+    (0.73, 0.64, 1.0, 1.0),     # 紫
+    (0.42, 0.85, 0.62, 1.0),    # 绿
+    (0.95, 0.72, 0.35, 1.0),    # 橙
+    (0.40, 0.78, 0.95, 1.0),    # 蓝
+    (0.92, 0.55, 0.75, 1.0),    # 粉
+    (0.80, 0.90, 0.40, 1.0),    # 黄绿
+)
 SEL_RING = (1.0, 1.0, 1.0, 1.0)
 LABEL = (0.80, 0.80, 0.80, 1.0)
 
@@ -121,13 +130,16 @@ def fit_of(splines):
 
 
 def frames_layout(region_w, n, ui):
-    """n 个帧在视口底部居中：[(x0, y_top, w, h)]"""
+    """帧在视口底部居中。
+
+    v0.39.2：不管有多少条 spline，都只用【一个】帧框 —— 它们属于同一个轮廓，
+    叠在同一窗口里显示（与 Blender 曲线编辑一致：多条 spline 共用视图）。
+    返回固定长度 1 的列表，调用方按 boxes[0] 统一取框。
+    """
     w, h = FRAME_W * ui, FRAME_H * ui
-    g = GAP_PX * ui
-    total = n * w + (n - 1) * g
-    x = (region_w - total) / 2.0
+    x = (region_w - w) / 2.0
     y_top = MARGIN_PX * ui + h
-    return [(x + k * (w + g), y_top, w, h) for k in range(n)]
+    return [(x, y_top, w, h)]
 
 
 def _scale_of(box, fit):
@@ -355,13 +367,10 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
 
     def _any_outside(self, context):
         """是否有顶点落在帧框之外（松手时用来决定要不要重新取景）"""
-        boxes = self._boxes(context)
-        sps = self._splines()
-        for k, box in enumerate(boxes):
-            if k >= len(sps):
-                continue
-            x0, y0, w, h = box
-            for (px, py) in spline_pts(sps[k], box, self.fit):
+        box = self._boxes(context)[0]
+        x0, y0, w, h = box
+        for sp in self._splines():
+            for (px, py) in spline_pts(sp, box, self.fit):
                 if not (x0 - 1 <= px <= x0 + w + 1 and y0 - 1 <= py <= y0 + h + 1):
                     return True
         return False
@@ -595,10 +604,10 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             return
         sps = self._splines()
         mode, axis, orig = xf['mode'], xf['axis'], xf['orig']
-        k0 = next(iter(orig))[0]
-        box = self._boxes(context)[k0] if k0 < len(self._boxes(context)) else None
-        if box is None:
+        boxes = self._boxes(context)
+        if not boxes:
             return
+        box = boxes[0]
 
         if xf['start'] is None:
             xf['start'] = (event.mouse_region_x, event.mouse_region_y)
@@ -695,11 +704,9 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         lx, rx = min(x0, x1), max(x0, x1)
         ly, ry = min(y0, y1), max(y0, y1)
         picked = []
-        boxes = self._boxes(context)
+        box = self._boxes(context)[0]
         for k, sp in enumerate(self._splines()):
-            if k >= len(boxes):
-                continue
-            for i, (px, py) in enumerate(spline_pts(sp, boxes[k], self.fit)):
+            for i, (px, py) in enumerate(spline_pts(sp, box, self.fit)):
                 if lx <= px <= rx and ly <= py <= ry:
                     picked.append((k, i))
         if append:
@@ -713,24 +720,30 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             context.area.tag_redraw()
 
     def _hit(self, context, event):
-        """光标命中的帧 (k, box)。优先帧内；帧外也认——只要光标附近有该帧的顶点，
-        这样拖出小窗口范围的点仍然能选中和继续拖。"""
+        """光标命中的 spline 索引 + 帧框。
+
+        v0.39.2 起所有 spline 共用【同一个】帧框，所以返回值第一项是
+        「最近的那条 spline 的索引」，不再是框索引。
+        帧内 → 取光标最近的 spline；帧外 → 附近有顶点也算命中
+        （这样拖到框外的点仍然能选中和继续拖）。
+        """
         mx, my = event.mouse_region_x, event.mouse_region_y
-        boxes = self._boxes(context)
-        for k, box in enumerate(boxes):
-            if _in_frame(box, mx, my):
-                return k, box
-        # 帧外：附近有顶点也算命中（点在窗口外时仍可拾取）
-        best, best_d = None, PICK_PX * self.ui * 2.0
+        box = self._boxes(context)[0]
         sps = self._splines()
-        for k, box in enumerate(boxes):
-            if k >= len(sps):
-                continue
-            for (px, py) in spline_pts(sps[k], box, self.fit):
+        if not sps:
+            return None, None
+        inside = _in_frame(box, mx, my)
+        limit = PICK_PX * self.ui * (2.0 if inside else 1.0)
+        best_k, best_d = None, limit
+        for k, sp in enumerate(sps):
+            for (px, py) in spline_pts(sp, box, self.fit):
                 d = math.hypot(px - mx, py - my)
                 if d < best_d:
-                    best, best_d = (k, box), d
-        return best if best is not None else (None, None)
+                    best_k, best_d = k, d
+        # 离所有点都远 → 未命中（返回 None 让调用方走"空白处框选"分支）
+        if best_k is None:
+            return None, None
+        return best_k, box
 
     def _modal(self, context, event):
         t, v = event.type, event.value
@@ -823,7 +836,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                         return {'RUNNING_MODAL'}
                     self.moving = True
                     self.clicks.dragged()
-                box = self._boxes(context)[k]
+                box = self._boxes(context)[0]
                 wx, wy = frame_to_world(box, event.mouse_region_x, event.mouse_region_y, self.fit)
                 if event.shift:
                     wx = round(wx / SNAP_STEP) * SNAP_STEP
@@ -1141,57 +1154,75 @@ def _draw_frames():
     ui = op.ui
     lw = ui                                  # 线宽随 UI 缩放
     sh = gpu.shader.from_builtin('UNIFORM_COLOR')
-    boxes = frames_layout(region.width, len(sps), ui)
+    # v0.39.2：所有 spline 叠在【同一个】帧框里（它们属于同一个轮廓）
+    box = frames_layout(region.width, 1, ui)[0]
     fit = op.fit
-    for k, box in enumerate(boxes):
-        sp = sps[k]
-        x0, y0, w, h = box
-        rect = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)]
+    x0, y0, w, h = box
+    rect = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)]
+
+    # ---- 底：背景 / 边框 / 网格 / 中心点（只画一次）
+    try:
+        gpu.state.blend_set('ALPHA')
+        sh.uniform_float('color', BG)
+        batch_for_shader(sh, 'TRI_FAN', {'pos': rect}).draw(sh)
+        _polyline(region, [*rect, rect[0]], BORDER, GRID_PX * lw, smooth=False)
+        for f in (-1.0, -0.5, 0.0, 0.5, 1.0):
+            gx, _ = world_to_frame(box, fit[0] + f * fit[2], fit[1], fit)
+            _, gy = world_to_frame(box, fit[0], fit[1] + f * fit[2], fit)
+            _polyline(region, [(gx, y0), (gx, y0 + h)],
+                      AXIS if abs(f) < 1e-9 else GRID, GRID_PX * lw, 'LINES',
+                      smooth=False)
+            _polyline(region, [(x0, gy), (x0 + w, gy)],
+                      AXIS if abs(f) < 1e-9 else GRID, GRID_PX * lw, 'LINES',
+                      smooth=False)
+        cx, cy = world_to_frame(box, fit[0], fit[1], fit)
+        _dot(sh, batch_for_shader, cx, cy, 2.5 * lw, CENTRE)
+    except Exception:
+        pass
+
+    # ---- 各 spline 叠加绘制在同一个框里
+    from . import marks as MK
+    _sm, _sp = MK.get_marks(op.prof)
+    all_marks = [(_sm, _sp) if k == 0 else (set(), set())
+                 for k in range(len(sps))]
+    for k, sp in enumerate(sps):
         try:
             gpu.state.blend_set('ALPHA')
-            # 背景
-            sh.uniform_float('color', BG)
-            batch_for_shader(sh, 'TRI_FAN', {'pos': rect}).draw(sh)
-            # 边框（沿像素：关抗锯齿）
-            _polyline(region, [*rect, rect[0]], BORDER, GRID_PX * lw, smooth=False)
-            # 网格：以轮廓包围盒为基准的 4 格
-            for f in (-1.0, -0.5, 0.0, 0.5, 1.0):
-                gx, _ = world_to_frame(box, fit[0] + f * fit[2], fit[1], fit)
-                _, gy = world_to_frame(box, fit[0], fit[1] + f * fit[2], fit)
-                _polyline(region, [(gx, y0), (gx, y0 + h)],
-                          AXIS if abs(f) < 1e-9 else GRID, GRID_PX * lw, 'LINES', smooth=False)
-                _polyline(region, [(x0, gy), (x0 + w, gy)],
-                          AXIS if abs(f) < 1e-9 else GRID, GRID_PX * lw, 'LINES', smooth=False)
             pts = spline_pts(sp, box, fit)
-            # 填充 + 轮廓
+            # 多 spline 时用不同色调区分（单 spline 时用默认紫色）
+            if len(sps) > 1:
+                line_col = SPLINE_COLORS[k % len(SPLINE_COLORS)]
+                fill_col = (line_col[0], line_col[1], line_col[2], 0.18)
+            else:
+                line_col, fill_col = LINE, FILL
             if len(pts) >= 3:
                 try:
                     from mathutils.geometry import tessellate_polygon
                     tris = tessellate_polygon([[(p[0], p[1], 0.0) for p in pts]])
-                    sh.uniform_float('color', FILL)
-                    batch_for_shader(sh, 'TRIS', {'pos': [pts[i] for tr in tris for i in tr]}).draw(sh)
+                    sh.uniform_float('color', fill_col)
+                    batch_for_shader(sh, 'TRIS',
+                                     {'pos': [pts[i] for tr in tris for i in tr]}).draw(sh)
                 except Exception:
                     pass
                 loop = [*pts, pts[0]] if sp.use_cyclic_u else pts
-                _polyline(region, loop, LINE, OUTLINE_PX * lw)
+                _polyline(region, loop, line_col, OUTLINE_PX * lw)
             elif len(pts) >= 2:
-                _polyline(region, pts, LINE, OUTLINE_PX * lw)
-            # 中心标记（曲线经过处）
-            cx, cy = world_to_frame(box, fit[0], fit[1], fit)
-            _dot(sh, batch_for_shader, cx, cy, 2.5 * lw, CENTRE)
-            # 顶点
-            # 轮廓点上的锐边/缝合边标记（取当前轮廓对象的标记）
-            from . import marks as MK
-            seam_i, sharp_i = MK.get_marks(op.prof) if k == 0 else (set(), set())
+                _polyline(region, pts, line_col, OUTLINE_PX * lw)
+            elif len(pts) == 1:
+                _dot(sh, batch_for_shader, pts[0][0], pts[0][1], 3.0 * lw, line_col)
+
+            # 顶点 + 标记（标记只作用于第 0 条 spline）
+            seam_i, sharp_i = all_marks[k]
             for i, (px, py) in enumerate(pts):
                 on_sel = (k, i) in op.sel
                 on_hover = op.hover == (k, i)
-                on_drag = op.drag is not None and op.drag[0] == k and op.drag[1] == i
+                on_drag = (op.drag is not None and op.drag[0] == k
+                           and op.drag[1] == i)
                 if on_sel:
-                    _polyline(region, _ring(px, py, SEL_RING_PX * lw), SEL_RING, RING_PX * lw)
-                col = DRAG if on_drag else SELECTED if on_sel else HOVER if on_hover else PT
-                # 标记点：缝合边=青蓝空心环，锐边=纯红实心，两者都标=黄绿实心+青蓝环
-                # （两类各画各的，不再互相覆盖；形状也不同，一眼可分）
+                    _polyline(region, _ring(px, py, SEL_RING_PX * lw), SEL_RING,
+                              RING_PX * lw)
+                col = (DRAG if on_drag else SELECTED if on_sel
+                       else HOVER if on_hover else PT)
                 is_seam = i in seam_i
                 is_sharp = i in sharp_i
                 if is_seam and is_sharp:
@@ -1203,23 +1234,32 @@ def _draw_frames():
                 _dot(sh, batch_for_shader, px, py,
                      (5.5 if (on_drag or on_hover or on_sel) else 4.5) * lw, col)
                 if is_seam:
-                    _polyline(region, _ring(px, py, MARK_RING_PX * lw), SEAM, RING_PX * lw)
+                    _polyline(region, _ring(px, py, MARK_RING_PX * lw), SEAM,
+                              RING_PX * lw)
                 if is_sharp:
-                    # 锐边：再加一个方框，和缝合边的圆环区分
                     r = MARK_RING_PX * lw
                     _polyline(region, [(px - r, py - r), (px + r, py - r),
-                                       (px + r, py + r), (px - r, py + r), (px - r, py - r)],
-                              SHARP, RING_PX * lw)
-            # 帧头标签
-            blf.size(0, int(11 * ui))
-            blf.color(0, *LABEL)
+                                       (px + r, py + r), (px - r, py + r),
+                                       (px - r, py - r)], SHARP, RING_PX * lw)
+        except Exception:
+            pass
+
+    # ---- 帧头标签（一条 spline 一行，从下往上排）
+    try:
+        blf.size(0, int(11 * ui))
+        for k, sp in enumerate(sps):
+            if len(sps) > 1:
+                c = SPLINE_COLORS[k % len(SPLINE_COLORS)]
+                blf.color(0, c[0], c[1], c[2], 1.0)
+            else:
+                blf.color(0, *LABEL)
             mark = f"Spline {k + 1} · {'闭合' if sp.use_cyclic_u else '开放'}"
             if k == op.active_k:
                 mark = '▶ ' + mark
-            blf.position(0, x0, y0 + h + 6 * ui, 0)
+            blf.position(0, x0, y0 + h + 6 * ui + k * 13 * ui, 0)
             blf.draw(0, mark)
-        except Exception:
-            pass
+    except Exception:
+        pass
 
     # ---- 框选矩形（起点 op.marquee，当前点 op._marquee_cur，都是 region 坐标）
     try:
