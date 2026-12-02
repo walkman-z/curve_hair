@@ -1,7 +1,7 @@
 PASS 找到 hair.back 
 N=8 seam=[2, 4] sharp=[0, 2, 4, 6]
 修改器: [('Curve to Tube', 'NODES'), ('镜像', 'MIRROR')]
-源曲线隐藏: 视口 True 渲染 True
+源曲线隐藏: 视口 False 渲染 True
 运行前 hair.back_mesh: 不存在 | 对象数 234 | 网格数 143
 PASS 算子 FINISHED {'FINISHED'}
 PASS 生成对象名 曲线名_mesh hair.back_mesh

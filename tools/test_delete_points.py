@@ -83,6 +83,10 @@ def make_op(bpy, PF, splines):
     op._remap_marks_delete = lambda ids: None
     op._remove_spline = lambda k: (
         PF.CH_OT_profile_frame_edit._remove_spline(op, k))
+    op._apply_snapshot = lambda snap: (
+        PF.CH_OT_profile_frame_edit._apply_snapshot(op, snap))
+    op._restore = lambda snap, ctx: (
+        PF.CH_OT_profile_frame_edit._restore(op, snap, ctx))
     return op, ob
 
 
@@ -190,6 +194,43 @@ def main():
     P(f'\n[8] _remove_spline 后: {counts(ob)}')
     check('_remove_spline 能删掉 1 点 spline', len(ob.data.splines) == 1,
           str(counts(ob)))
+
+    # ============ 9) 删掉 spline 后撤销能恢复
+    op, ob = make_op(bpy, PF, [base5, [(0.0, 0.5), (0.1, 0.5)]])
+    snap = PF.CH_OT_profile_frame_edit._snapshot(op)
+    PF.CH_OT_profile_frame_edit._remove_spline(op, 1)
+    P(f'[9] 删 s1 后: {counts(ob)}')
+    check('删后只剩 1 条', len(ob.data.splines) == 1, str(counts(ob)))
+    PF.CH_OT_profile_frame_edit._restore(op, snap, None)
+    P(f'    撤销后: {counts(ob)}')
+    check('撤销恢复被删的 spline', counts(ob) == [5, 2], str(counts(ob)))
+
+    # ============ 10) 删点后撤销能恢复点数
+    op, ob = make_op(bpy, PF, [base5])
+    snap2 = PF.CH_OT_profile_frame_edit._snapshot(op)
+    op.sel = [(0, 0), (0, 1)]
+    press_x(op, ctx)
+    P(f'[10] 删 2 点后: {counts(ob)}')
+    check('删点生效', counts(ob) == [3], str(counts(ob)))
+    PF.CH_OT_profile_frame_edit._restore(op, snap2, None)
+    P(f'     撤销后: {counts(ob)}')
+    check('撤销恢复点数', counts(ob) == [5], str(counts(ob)))
+
+    # ============ 11) C 键在 active_k 越界时不崩
+    op, ob = make_op(bpy, PF, [base5])
+    op.active_k = 5          # 故意越界
+    try:
+        ev = SimpleNamespace(type='C', value='PRESS', shift=False, ctrl=False,
+                             alt=False, oskey=False,
+                             mouse_region_x=0, mouse_region_y=0)
+        PF.CH_OT_profile_frame_edit._modal(op, ctx, ev)
+        ok_c = True
+        err_c = ''
+    except Exception as e:
+        ok_c = False
+        err_c = repr(e)
+    P(f'[11] active_k=5 按 C: {"不崩溃" if ok_c else err_c}')
+    check('active_k 越界时按 C 不崩溃', ok_c, err_c)
 
     curve_hair.unregister()
 

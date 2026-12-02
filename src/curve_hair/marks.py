@@ -683,13 +683,22 @@ def profile_object_of(mod):
 
 
 def profile_points2d(profile_ob):
-    """轮廓对象的全部点（2D），按样条顺序。"""
+    """轮廓对象的全部点（2D），按样条顺序。
+
+    v0.39.5：改为遍历【所有】 spline。
+    旧版只读 splines[0]，但 Curve to Tube 会把轮廓的所有 spline 都拿来当
+    截面（实测：2 条 spline 共 6 点 → C&T 每环 6 个顶点），
+    点数和实际不符会让 solve_v_to_prof 的 n 对不上而失败，标记整体失效。
+    """
     if profile_ob is None or profile_ob.type != 'CURVE' or not profile_ob.data.splines:
         return []
-    sp = profile_ob.data.splines[0]
-    if sp.type == 'BEZIER':
-        return [(bp.co.x, bp.co.y) for bp in sp.bezier_points]
-    return [(p.co.x, p.co.y) for p in sp.points]
+    out = []
+    for sp in profile_ob.data.splines:
+        if sp.type == 'BEZIER':
+            out.extend((bp.co.x, bp.co.y) for bp in sp.bezier_points)
+        else:
+            out.extend((p.co.x, p.co.y) for p in sp.points)
+    return out
 
 
 def profile_point_count(profile_ob):
@@ -934,6 +943,18 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
                 learned_v2p = solve_v_to_prof(me, prof2d, _uv_vertex_map(me))
             except Exception:
                 learned_v2p = None
+            # 多 spline 轮廓：C&T 会把所有 spline 的点合成一个截面，
+            # 但 UV 的 V 组数会比总点数少（实测 2 条 spline 共 6 点 → 5 组），
+            # 此时无法确定点与列的对应关系，宁可明确报错也不标错。
+            if learned_v2p is None and prof is not None                     and len(prof.data.splines) > 1:
+                if me is not None:
+                    bpy.data.meshes.remove(me)
+                self.report({'ERROR'},
+                            f"轮廓「{prof.name}」有 {len(prof.data.splines)} 条样条。"
+                            f"Curve to Tube 会把它们合并成一个截面，但 UV 的 V 参数"
+                            f"无法与各点一一对应，标记会不准确。"
+                            f"请把轮廓合并成单条样条（选中这些点后按 F）再试。")
+                return {'CANCELLED'}
 
         # ---- 2) 在干净半网格上标边
         ns = nse = hit = total = 0

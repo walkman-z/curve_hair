@@ -473,22 +473,45 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         return [(k, [(p.co.x, p.co.y) for p in sp.points], sp.use_cyclic_u)
                 for k, sp in enumerate(self._splines())]
 
-    def _restore_raw(self, snap):
+    def _apply_snapshot(self, snap):
+        """把快照写回曲线。
+
+        v0.39.5：以前只覆盖【已存在】的 spline，如果快照里的 spline 比当前多
+        （例如删掉一条 spline 后撤销），多出来的那几条会被静默丢掉。
+        现在按快照的条数重建：数目或多点时走全清重建。
+        """
         if not snap:
             return
-        for k, pts, cyc in snap:
-            sps = self._splines()
-            if k < len(sps):
-                write_spline(sps[k], pts, cyclic=cyc)
+        cu = self.prof.data
+        need_rebuild = len(snap) != len(cu.splines)
+        if not need_rebuild:
+            for k, pts, _cyc in snap:
+                if len(pts) != len(cu.splines[k].points):
+                    need_rebuild = True
+                    break
+        if need_rebuild:
+            cu.splines.clear()
+            for pts, cyc in [(p, c) for _k, p, c in snap]:
+                sp = cu.splines.new('POLY')
+                sp.points.add(max(0, len(pts) - 1))
+                for j, (x, y) in enumerate(pts):
+                    sp.points[j].co = (x, y, 0.0, 1.0)
+                sp.use_cyclic_u = cyc
+        else:
+            for k, pts, cyc in snap:
+                write_spline(cu.splines[k], pts, cyclic=cyc)
         self._refit()
 
+    def _restore_raw(self, snap):
+        self._apply_snapshot(snap)
+
     def _restore(self, snap, context):
-        for k, pts, cyc in snap:
-            sps = self._splines()
-            if k < len(sps):
-                write_spline(sps[k], pts, cyclic=cyc)
-        self.sel = [(k, i) for k, i in self.sel if k < len(self._splines())]
-        self._refit()
+        self._apply_snapshot(snap)
+        n_sp = len(self._splines())
+        self.sel = [(k, i) for k, i in self.sel
+                    if k < n_sp and i < len(self._splines()[k].points)]
+        if self.active_k >= n_sp:
+            self.active_k = max(0, n_sp - 1)
         self._commit(context)
 
     def _commit(self, context):
@@ -1039,7 +1062,8 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             self.hist.append(self._snapshot())
             sps = self._splines()
             if sps:
-                sps[self.active_k].use_cyclic_u = not sps[self.active_k].use_cyclic_u
+                k = self.active_k if 0 <= self.active_k < len(sps) else 0
+                sps[k].use_cyclic_u = not sps[k].use_cyclic_u
             self._commit(context)
             return {'RUNNING_MODAL'}
 
