@@ -404,6 +404,26 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         from . import marks as MK
         MK.remap_after_delete(self.prof, deleted)
 
+    def _remove_spline(self, k):
+        """删掉第 k 条 spline（Blender 5.2 没有逐条删除 API，走全清重建）。"""
+        cu = self.prof.data
+        snap = []
+        for i, sp in enumerate(cu.splines):
+            if i == k:
+                continue
+            snap.append(([(p.co.x, p.co.y) for p in sp.points], sp.use_cyclic_u))
+        cu.splines.clear()
+        for pts, cyc in snap:
+            s2 = cu.splines.new('POLY')
+            s2.points.add(max(0, len(pts) - 1))
+            for j, (x, y) in enumerate(pts):
+                s2.points[j].co = (x, y, 0.0, 1.0)
+            s2.use_cyclic_u = cyc
+        self.sel = [(kk, i) for kk, i in self.sel if kk != k]
+        self.sel = [(kk - 1 if kk > k else kk, i) for kk, i in self.sel]
+        if self.active_k >= len(cu.splines):
+            self.active_k = max(0, len(cu.splines) - 1)
+
     def _duplicate_selected(self, context):
         """Shift+D：把选中的控制点复制成【一条新的独立 spline】。
 
@@ -902,8 +922,16 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             i = nearest(pts, event.mouse_region_x, event.mouse_region_y, self.ui)
             if dbl and i >= 0:
                 sps = self._splines()
-                if len(sps[k].points) <= MIN_POINTS:
-                    self.report({'WARNING'}, "轮廓每条样条至少保留 3 个点")
+                remain = len(sps[k].points) - 1
+                if k == 0 and remain < MIN_POINTS:
+                    self.report({'WARNING'},
+                                f"主轮廓至少保留 {MIN_POINTS} 个点")
+                    return {'RUNNING_MODAL'}
+                if remain < 1:
+                    self._remove_spline(k)
+                    self.changed = True
+                    self._refit()
+                    self._commit(context)
                     return {'RUNNING_MODAL'}
                 self.hist.append(self._snapshot())
                 world = [(p.co.x, p.co.y) for j, p in enumerate(sps[k].points) if j != i]
@@ -985,10 +1013,20 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             for k, i in targets:
                 per_k.setdefault(k, set()).add(i)
             for k, ids in per_k.items():
-                if len(sps[k].points) - len(ids) < MIN_POINTS:
-                    self.report({'WARNING'}, "轮廓每条样条至少保留 3 个点")
+                remain = len(sps[k].points) - len(ids)
+                # 主轮廓（第 0 条）是实际参与扫掠的那条，必须 >=3 点；
+                # 其余 spline（例如 Shift+D 复制出来的 1-2 点）允许删到 0，
+                # 删空则整条移除。旧版一律要求 3 点，导致复制的少点 spline
+                # 永远删不掉（用户反馈的问题）。
+                if k == 0 and remain < MIN_POINTS:
+                    self.report({'WARNING'},
+                                f"主轮廓至少保留 {MIN_POINTS} 个点（当前只剩 {remain}）")
                     continue
-                world = [(p.co.x, p.co.y) for j, p in enumerate(sps[k].points) if j not in ids]
+                if remain < 1:
+                    self._remove_spline(k)
+                    continue
+                world = [(p.co.x, p.co.y) for j, p in enumerate(sps[k].points)
+                         if j not in ids]
                 write_spline(sps[k], world, cyclic=sps[k].use_cyclic_u)
                 self._remap_marks_delete(sorted(ids))
             self.sel = []
