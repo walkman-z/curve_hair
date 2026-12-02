@@ -83,7 +83,8 @@ KEYS = (
     (('左键',), '选点/拖动'), (('Shift+左键',), '扩选'), (('框选',), '空白处拖动'),
     (('A',), '全选'), (('G',), '移动'), (('GX/GY',), '轴向移动'),
     (('S',), '缩放'), (('SX/SY',), '轴向缩放'), (('拖动中 Shift',), '吸附 0.05'),
-    (('右键',), '加点'), (('双击',), '删点'), (('X',), '删选中'), (('C',), '闭合/开放'),
+    (('右键',), '加点'), (('双击',), '删点'), (('X',), '删选中'),
+    (('Shift+D',), '复制选中点'), (('C',), '闭合/开放'),
     (('Tab',), '下一 spline'), (('Ctrl+Z',), '撤销'), (('Enter/Esc',), '退出'),
     (('中键拖',), '转视角'), (('滚轮',), '缩放视图'),
     (('Shift+S',), '缝合边标记'), (('R',), '锐边标记'),
@@ -393,6 +394,58 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             return
         from . import marks as MK
         MK.remap_after_delete(self.prof, deleted)
+
+    def _remap_marks_duplicate(self, added):
+        """Shift+D 复制点后的标记重映射。added = [(旧索引, 新索引), ...]"""
+        if not added or not self._marks_ok_for_remap():
+            return
+        from . import marks as MK
+        MK.remap_after_duplicate(self.prof, added)
+
+    def _duplicate_selected(self, context):
+        """Shift+D：复制选中的控制点，新点成为选区，并进入移动状态。
+
+        与 Blender 曲线编辑的 Shift+D 行为一致：
+          1) 复制选中点，插在各自原点的下一个位置
+          2) 选区切换到刚复制出来的点
+          3) 立即进入移动（鼠标一动就拖动，右键/Esc 取消）
+        每复制一个点，其后所有点的索引都要 +1，标记也要跟着重映射。
+        """
+        sps = self._splines()
+        k = self.active_k
+        if k >= len(sps):
+            return False
+        sp = sps[k]
+        sel_idx = sorted({i for kk, i in self.sel if kk == k})
+        if not sel_idx:
+            self.report({'INFO'}, "先选中要复制的控制点（A 全选 / 框选 / Shift+左键）")
+            return False
+
+        self.hist.append(self._snapshot())
+        world = [(p.co.x, p.co.y) for p in sp.points]
+        # 从后往前插，避免前面的插入把后面的索引顶偏
+        new_sel = []
+        added = []           # [(旧索引, 新索引)]
+        for i in reversed(sel_idx):
+            pos = i + 1
+            world.insert(pos, world[i])
+            added.append((i, pos))
+        # 正序重算最终索引：插入完成后，原点 i 的新位置 = i + (插在 i 之前的个数)
+        added.sort(key=lambda t: t[1])
+        final = []
+        for old, _pos in added:
+            shift = sum(1 for o, _p in added if o < old)
+            final.append((old, old + shift + 1))
+        write_spline(sp, world, cyclic=sp.use_cyclic_u)
+        self._remap_marks_duplicate(final)
+
+        self.sel = [(k, new_i) for _old, new_i in final]
+        self.changed = True
+        self._refit()
+        self._commit(context)
+        # 立即进入移动状态，和 Blender 一致
+        self._xform_begin(context, 'MOVE')
+        return True
 
     def _snapshot(self):
         return [(k, [(p.co.x, p.co.y) for p in sp.points], sp.use_cyclic_u)
@@ -928,6 +981,11 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 self.sel = []
             self.report({'INFO'}, f"已全选 {len(self.sel)} 个控制点")
             context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+        if t == 'D' and v == 'PRESS' and self.drag is None and event.shift:
+            # Shift+D：复制选中控制点（新点成为选区并进入移动，同 Blender）
+            self._duplicate_selected(context)
             return {'RUNNING_MODAL'}
 
         if t == 'G' and v == 'PRESS' and self.drag is None and not event.ctrl:

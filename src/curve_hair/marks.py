@@ -121,6 +121,33 @@ def remap_after_delete(obj, deleted):
               {x for x in (shift(i) for i in sharp) if x is not None})
 
 
+def remap_after_duplicate(obj, added):
+    """Shift+D 复制点后的标记重映射。
+
+    added = [(旧索引, 新索引), ...] —— 复制出的点插在哪、来自哪个原点。
+    复制出的新点继承原点的标记（与 Blender 曲线复制点的行为一致）。
+    """
+    seam, sharp = get_marks(obj)
+    if not seam and not sharp:
+        return
+    olds = [old for old, _new in added]
+
+    def remap(i):
+        """旧索引 → 新索引：每个插在它【之前】的复制点都把它顶后一位。
+        注意要比较【旧】索引（复制点插在原点之后，不会顶动原点本身）。"""
+        return i + sum(1 for o in olds if o < i)
+
+    new_seam = {remap(i) for i in seam}
+    new_sharp = {remap(i) for i in sharp}
+    # 复制点继承原点标记
+    for old, new in added:
+        if old in seam:
+            new_seam.add(new)
+        if old in sharp:
+            new_sharp.add(new)
+    set_marks(obj, new_seam, new_sharp)
+
+
 # ---------------------------------------------------------------- 曲线采样（转换前）
 
 # ---------------------------------------------------------------- 网格标边（几何判定）
@@ -284,42 +311,24 @@ def solve_v_to_prof(me, prof2d, vmap=None):
     if len(groups) != n:
         return None
     vs = sorted(groups, reverse=True)
-    # 每组取索引最小的顶点（保证落在同一环上）
+    # 每组取【中间环】的顶点当代表。
+    # 不能取索引最小的 —— C&T 的输出里索引最小的是端部封盖环，那些点挤在
+    # 极小的范围里（实测 2e-5），拿来和轮廓形状比较必然匹配失败（踩过）。
+    # 同一 V 组内的顶点按索引排序即按环号递增，取中位即可落在管体中部。
     ring = {}
     for v in vs:
-        idxs = [min(e.vertices) for e in groups[v]]
-        ring[v] = me.vertices[min(idxs)].co.copy()
+        idxs = sorted({min(e.vertices) for e in groups[v]})
+        ring[v] = me.vertices[idxs[len(idxs) // 2]].co.copy()
 
-    # 投影到截面平面：截面法线 = 曲线切线方向。
-    # 用环上"同一个 V 的相邻两点"的连线求切线（这就是纵向边方向，最可靠），
-    # 比 PCA 稳（PCA 在弯曲处求出的主轴会偏）。
-    import mathutils
-    axis = None
-    for v in vs:
-        es = sorted(groups[v], key=lambda e: min(e.vertices))
-        if len(es) >= 2:
-            a = min(es[0].vertices)
-            b = min(es[1].vertices)
-            d = me.vertices[b].co - me.vertices[a].co
-            if d.length > 1e-9:
-                axis = d.normalized()
-                break
-    if axis is None:
-        return None
-
-    # 在以 axis 为法线的平面内建 2D 基
+    # ---- 匹配：用【距离矩阵】而不是投影后的 2D 坐标
+    # 距离矩阵对旋转、平移、截面朝向完全不敏感，是这类匹配最稳的做法。
+    # 早先版本把点投影到拟合平面上再比 2D 坐标，曲线弯曲/代表点跨环时
+    # 投影会失真，导致残差超标误判失败（实测踩过）。
     pts3 = [ring[v] for v in vs]
-    c3 = sum(pts3, pts3[0] * 0.0) / len(pts3)
-    ref = mathutils.Vector((1.0, 0.0, 0.0))
-    if abs(ref.dot(axis)) > 0.9:
-        ref = mathutils.Vector((0.0, 1.0, 0.0))
-    e1 = (ref - axis * ref.dot(axis)).normalized()
-    e2 = axis.cross(e1).normalized()
-    R = [((p3 - c3).dot(e1), (p3 - c3).dot(e2)) for p3 in pts3]
-
-    px = sum(p[0] for p in prof2d) / n
-    py = sum(p[1] for p in prof2d) / n
-    P = [(p[0] - px, p[1] - py) for p in prof2d]
+    D3 = [[(pts3[i] - pts3[j]).length for j in range(n)] for i in range(n)]
+    P = [(p[0], p[1]) for p in prof2d]
+    D2 = [[math.hypot(P[i][0] - P[j][0], P[i][1] - P[j][1]) for j in range(n)]
+          for i in range(n)]
 
     best = None
     for direction in (1, -1):
@@ -327,32 +336,33 @@ def solve_v_to_prof(me, prof2d, vmap=None):
             perm = [(k + direction * i) % n for i in range(n)]
             num = den = 0.0
             for i in range(n):
-                ax, ay = R[i]
-                bx, by = P[perm[i]]
-                num += ax * bx + ay * by
-                den += bx * bx + by * by
+                for j in range(n):
+                    if i == j:
+                        continue
+                    num += D3[i][j] * D2[perm[i]][perm[j]]
+                    den += D2[perm[i]][perm[j]] ** 2
             if den <= 0:
                 continue
             s = num / den
-            err = sum((R[i][0] - s * P[perm[i]][0]) ** 2
-                      + (R[i][1] - s * P[perm[i]][1]) ** 2
-                      for i in range(n))
+            err = sum((D3[i][j] - s * D2[perm[i]][perm[j]]) ** 2
+                      for i in range(n) for j in range(n) if i != j)
             if best is None or err < best[0]:
-                best = (err, perm)
+                best = (err, perm, s)
     if best is None:
         return None
-    err, perm = best
-    scale = sum(x * x + y * y for x, y in R)
-    if scale <= 0:
+    err, perm, scale = best
+    norm = sum(D3[i][j] ** 2 for i in range(n) for j in range(n) if i != j)
+    if norm <= 0:
         return None
-    rel = err / scale
-    # 相对残差太大说明匹配失败（正常情况下实测在 1e-13 ~ 1e-9 量级）
-    if rel > 1e-3:
+    rel = err / norm
+    # 相对残差太大说明匹配失败（正常实测在 1e-10 量级以下）
+    if rel > 1e-4:
         return None
     return {vs[i]: perm[i] for i in range(n)}
 
 
-def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d, v_to_col=None):
+def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d,
+                      v_to_col=None, v_to_prof=None):
     """给轮廓标记点对应的【纵向边列】加锐边/缝合边。
 
     返回 (锐边数, 缝合边数, 命中列数, 总列数)。
@@ -501,17 +511,25 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d, v_to_col=Non
 
     # ---- 定列：优先用 V 直接映射到轮廓点号（v0.38.0 起）
     # V 的起点由 C&T 内部决定、并不恒等于 j/n（3 点轮廓是倒序、4/5/6 点是正序），
-    # 所以不能靠任何固定公式。solve_v_to_prof 用"环上实测形状 vs 轮廓形状"的
-    # 相似变换拟合求出真实映射（实测残差 1e-13 ~ 1e-11）。
-    v_to_prof = solve_v_to_prof(me, profile2d, vmap)
+    # 所以不能靠任何固定公式。优先用调用方在【干净网格】上学好的映射
+    # （细分修改器会插值出新的 V 值，那种网格上无法直接学），
+    # 否则现场用"环上实测形状 vs 轮廓形状"的距离矩阵拟合求。
+    if not v_to_prof:
+        v_to_prof = solve_v_to_prof(me, profile2d, vmap)
     n_sharp = n_seam = 0
     hit_cols = set()
 
     if v_to_prof:
-        # 首选路径：按 UV 的 V 分组，每组整列一起标注
+        # 首选路径：按 UV 的 V 分组，每组整列一起标注。
+        # 细分修改器会插值出新的 V 值（实测 6 个 → 35~72 个），这些新值不在
+        # 映射表里，按"最近的已知 V"归类（同一列被细分出来的点仍属该列）。
+        known_vs = sorted(v_to_prof)
         groups = {}
         for e, v in uv_verts:
-            groups.setdefault(v, []).append(e)
+            key = v
+            if v not in v_to_prof:
+                key = min(known_vs, key=lambda b: abs(b - v))
+            groups.setdefault(key, []).append(e)
         for v, edges in groups.items():
             prof_idx = v_to_prof.get(v)
             if prof_idx is None:
@@ -934,10 +952,21 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
                         "请检查是否有修改器排在它之前把曲线变成了网格。")
             return {'CANCELLED'}
 
+        # ---- 1d) 在【干净半网格】上学好 V → 轮廓点 映射。
+        # 后续修改器（镜像/细分等）会改动顶点布局、细分还会插值出新的 V 值，
+        # 在那种网格上无法直接学。这里学一次，标记时传下去复用。
+        learned_v2p = None
+        if seam or sharp:
+            try:
+                learned_v2p = solve_v_to_prof(me, prof2d, _uv_vertex_map(me))
+            except Exception:
+                learned_v2p = None
+
         # ---- 2) 在干净半网格上标边
         ns = nse = hit = total = 0
         if seam or sharp:
-            ns, nse, hit, total = mark_longitudinal(me, None, seam, sharp, prof2d)
+            ns, nse, hit, total = mark_longitudinal(
+                me, None, seam, sharp, prof2d, v_to_prof=learned_v2p)
 
         # ---- 3) 把后续修改器（镜像等）真正应用掉，得到完整网格。
         #     v0.32.0：之前是把修改器"挂到网格对象上"留待实时求值，但用户要的是

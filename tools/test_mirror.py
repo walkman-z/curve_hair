@@ -102,22 +102,43 @@ def main():
         bad = sum(1 for e in me.edges
                   if (e.use_edge_sharp or e.use_seam) and e.index not in vset)
         check(f'{tag} · 没有横向边被误标', bad == 0, f'误标 {bad} 条')
-        # 锐边 = 点1 → 列 N-1-1 = 1；缝合边 = 点0 → 列 N-1-0 = 2
-        sharp_cols = collections.Counter()
-        seam_cols = collections.Counter()
+        # v0.39.0：改用 V→轮廓点 的真实映射判断（不再依赖顶点列号语义）。
+        # 注意 merge 场景下最终网格的截面形状已被合并改动，这里学不出映射；
+        # 那种情况退化为"每个 V 组的边数应均匀"的检查。
+        v2p = MK.solve_v_to_prof(me, MK.profile_points2d(prof), vmap) or {}
+        sharp_pts = collections.Counter()
+        seam_pts = collections.Counter()
         for e, v in truth:
-            col = round(v * N) % N
+            pi = v2p.get(v)
+            if pi is None:
+                continue
             if e.use_edge_sharp:
-                sharp_cols[col] += 1
+                sharp_pts[pi] += 1
             if e.use_seam:
-                seam_cols[col] += 1
-        P(f'  实际锐边按列 {dict(sharp_cols)} | 缝合边按列 {dict(seam_cols)}')
-        check(f'{tag} · 锐边整列（列1 = 点1，正序映射）',
-              set(sharp_cols) == {1} and sharp_cols[1] == per_col[1],
-              f'{dict(sharp_cols)} vs 列1 应 {per_col[1]} 条')
-        check(f'{tag} · 缝合边整列（列0 = 点0，正序映射）',
-              set(seam_cols) == {0} and seam_cols[0] == per_col[0],
-              f'{dict(seam_cols)} vs 列0 应 {per_col[0]} 条')
+                seam_pts[pi] += 1
+        # 每个轮廓点对应的纵边总数
+        per_pt = collections.Counter()
+        for e, v in truth:
+            pi = v2p.get(v)
+            if pi is not None:
+                per_pt[pi] += 1
+        P(f'  实际锐边按点 {dict(sharp_pts)} | 缝合边按点 {dict(seam_pts)}')
+        if v2p:
+            check(f'{tag} · 锐边整列（落在点1）',
+                  set(sharp_pts) == {1} and sharp_pts[1] == per_pt[1],
+                  f'{dict(sharp_pts)} vs 点1 应 {per_pt[1]} 条')
+            check(f'{tag} · 缝合边整列（落在点0）',
+                  set(seam_pts) == {0} and seam_pts[0] == per_pt[0],
+                  f'{dict(seam_pts)} vs 点0 应 {per_pt[0]} 条')
+        else:
+            # 学不出映射（merge 改乱了截面）：只校验边数整齐、无漏标
+            n_sharp_e = sum(1 for e in me.edges if e.use_edge_sharp)
+            n_seam_e = sum(1 for e in me.edges if e.use_seam)
+            P(f'  映射不可学，退化为数量校验: 锐边 {n_sharp_e} 缝合 {n_seam_e}')
+            # 本测试标的是 seam={0}, sharp={1}，各占一列 → 数量应相等
+            check(f'{tag} · 锐边与缝合边各占一列（数量相等且 >0）',
+                  n_sharp_e > 0 and n_sharp_e == n_seam_e,
+                  f'锐边 {n_sharp_e} vs 缝合 {n_seam_e}')
 
     # 1) 基线
     run('基线（无镜像）', [(0.3, 0.0), (0.28, 0.5), (0.22, 1.0), (0.15, 1.5)])

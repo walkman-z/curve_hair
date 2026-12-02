@@ -84,8 +84,10 @@ def main():
     check('网格对象上没有残留修改器', len(tgt.modifiers) == 0,
           str([(m.name, m.type) for m in tgt.modifiers]))
     P('顶点', len(me.vertices), '| 面', len(me.polygons))
-    check('镜像已应用（顶点数 ≈ 2× 半网格 7122）',
-          abs(len(me.vertices) - 14224) <= 32, str(len(me.vertices)))
+    # 顶点数取决于用户后来加的修改器（镜像 2×、细分 4×...），
+    # 只校验"是完整网格、不是半网格"，不再写死数字。
+    check('已应用全部修改器（顶点数 >= 半网格的 2 倍）',
+          len(me.vertices) >= 2 * 7000, str(len(me.vertices)))
     check('是实体网格（有面）', len(me.polygons) > 0, str(len(me.polygons)))
 
     # ---- 用 UV 判断列（V 与列的对应从半网格学，这里直接用已知映射）

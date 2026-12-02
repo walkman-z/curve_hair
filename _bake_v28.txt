@@ -11,13 +11,13 @@ PASS 找到带 C&T 的曲线 t_hair
 轮廓 t_prof | N = 3
 PASS 首次转换 FINISHED {'FINISHED'}
 PASS 命名规则 曲线名_mesh t_hair_mesh (期望 t_hair_mesh)
-PASS 对象数 +1 7 -> 8
+PASS 对象数 +1 8 -> 9
 PASS 原曲线视口隐藏 hide_get=True
 PASS 原曲线渲染隐藏 hide_render=True
 PASS 网格对象可见 
 PASS 二次转换 FINISHED {'FINISHED'}
-PASS 覆盖：对象没有新增 8 -> 8
-PASS 覆盖：网格数据也没泄漏 5 -> 5
+PASS 覆盖：对象没有新增 9 -> 9
+PASS 覆盖：网格数据也没泄漏 6 -> 6
 PASS 覆盖：还是同一个对象 t_hair_mesh vs t_hair_mesh
 PASS 覆盖：名字仍是 _mesh t_hair_mesh
 二次结果: 顶点 12 锐边 3 缝合边 3 环数 4
