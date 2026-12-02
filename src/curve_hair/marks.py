@@ -121,33 +121,6 @@ def remap_after_delete(obj, deleted):
               {x for x in (shift(i) for i in sharp) if x is not None})
 
 
-def remap_after_duplicate(obj, added):
-    """Shift+D 复制点后的标记重映射。
-
-    added = [(旧索引, 新索引), ...] —— 复制出的点插在哪、来自哪个原点。
-    复制出的新点继承原点的标记（与 Blender 曲线复制点的行为一致）。
-    """
-    seam, sharp = get_marks(obj)
-    if not seam and not sharp:
-        return
-    olds = [old for old, _new in added]
-
-    def remap(i):
-        """旧索引 → 新索引：每个插在它【之前】的复制点都把它顶后一位。
-        注意要比较【旧】索引（复制点插在原点之后，不会顶动原点本身）。"""
-        return i + sum(1 for o in olds if o < i)
-
-    new_seam = {remap(i) for i in seam}
-    new_sharp = {remap(i) for i in sharp}
-    # 复制点继承原点标记
-    for old, new in added:
-        if old in seam:
-            new_seam.add(new)
-        if old in sharp:
-            new_sharp.add(new)
-    set_marks(obj, new_seam, new_sharp)
-
-
 # ---------------------------------------------------------------- 曲线采样（转换前）
 
 # ---------------------------------------------------------------- 网格标边（几何判定）

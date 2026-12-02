@@ -1,12 +1,16 @@
-"""v0.39.0 Shift+D 复制轮廓控制点验证。
+"""v0.39.1 Shift+D 复制轮廓控制点验证（复制成独立 spline）。
 
-验证与 Blender 曲线编辑一致的语义：
-  1) 复制选中点，插在各自原点之后
-  2) 复制出的点成为新选区
-  3) 复制完成后立即进入移动状态
-  4) 原点的标记保留，复制点继承原点的标记
-  5) 其后所有点的索引正确后移（标记不错位）
-  6) 未选中点不受影响
+实测 Blender 5.2 曲线编辑的 Shift+D（curve.duplicate）：
+  原 spline 一点不动，选中的点被复制成【一条新的独立 spline】。
+  实测：6 点 spline 选 2 点复制 → 仍是 6 点 + 新增 2 点 spline。
+
+验证：
+  1) 原 spline 点数/坐标完全不变（不粘连）
+  2) 新增一条 spline，只含选中的点（顺序与原索引升序一致）
+  3) 新 spline 成为活动 spline，选区落在它上面
+  4) 复制整条 spline 时保留闭合状态；复制部分点时不闭合
+  5) 无选中时不复制
+  6) 原 spline 的标记不受影响（点号没变）
 
 blender -b --factory-startup -P tools/test_dup_points.py
 """
@@ -37,14 +41,14 @@ def check(name, cond, extra=''):
         P('FAIL', name, extra)
 
 
-def make_op(bpy, PF, pts):
+def make_op(bpy, PF, pts, cyclic=True):
     c = bpy.data.curves.new('dupProf', 'CURVE')
     c.dimensions = '2D'
     sp = c.splines.new('POLY')
     sp.points.add(len(pts) - 1)
     for i, (x, y) in enumerate(pts):
         sp.points[i].co = (x, y, 0, 1)
-    sp.use_cyclic_u = True
+    sp.use_cyclic_u = cyclic
     ob = bpy.data.objects.new('dupProf', c)
     bpy.context.scene.collection.objects.link(ob)
 
@@ -66,21 +70,19 @@ def make_op(bpy, PF, pts):
     op._last_w = 800
     op.target_curve = ''
     op._splines = lambda: list(ob.data.splines)
-    op._boxes = lambda ctx: PF.frames_layout(800, 1, 1.0)
+    op._boxes = lambda ctx: PF.frames_layout(800, max(1, len(ob.data.splines)), 1.0)
     op._snapshot = lambda: [(k, [(p.co.x, p.co.y) for p in s.points], s.use_cyclic_u)
                             for k, s in enumerate(ob.data.splines)]
     op._refit = lambda: None
     op._commit = lambda ctx: None
-    op._marks_ok_for_remap = lambda: PF.CH_OT_profile_frame_edit._marks_ok_for_remap(op)
-    op._remap_marks_duplicate = lambda added: (
-        PF.CH_OT_profile_frame_edit._remap_marks_duplicate(op, added))
     op._xform_begin = lambda ctx, mode, axis=None: True
     op.report = lambda *a, **k: None
     return op, ob
 
 
-def pts_of(ob):
-    return [(round(p.co.x, 4), round(p.co.y, 4)) for p in ob.data.splines[0].points]
+def spline_pts(ob, k):
+    return [(round(p.co.x, 4), round(p.co.y, 4))
+            for p in ob.data.splines[k].points]
 
 
 def main():
@@ -94,66 +96,74 @@ def main():
     base = [(0.10, 0.00), (0.05, 0.12), (-0.10, 0.06),
             (-0.10, -0.08), (0.06, -0.11)]
 
-    # ================= 1) 复制单个点
+    # ================= 1) 复制部分点 → 新 spline，原 spline 不动
+    import bpy as _bpy
+    for o in list(_bpy.data.objects):
+        if o.name.startswith('dupProf'):
+            _bpy.data.objects.remove(o, do_unlink=True)
+
     op, ob = make_op(bpy, PF, base)
     MK.set_marks(ob, {1}, {3})
-    P(f'初始 {len(pts_of(ob))} 点: {pts_of(ob)}')
-    P(f'初始标记 seam={sorted(MK.get_marks(ob)[0])} sharp={sorted(MK.get_marks(ob)[1])}')
+    P(f'初始: 1 条 spline, {len(spline_pts(ob, 0))} 点 {spline_pts(ob, 0)}')
+    P(f'标记: seam={sorted(MK.get_marks(ob)[0])} sharp={sorted(MK.get_marks(ob)[1])}')
 
-    op.sel = [(0, 2)]          # 选中第 2 点
-    ok_run = PF.CH_OT_profile_frame_edit._duplicate_selected(op, ctx)
-    check('复制返回成功', ok_run is True, str(ok_run))
-    now = pts_of(ob)
-    P(f'\n复制 p2 后 {len(now)} 点: {now}')
-    check('点数 +1', len(now) == 6, str(len(now)))
-    check('新点在原点之后（索引3位置）', now[3] == base[2],
-          f'{now[3]} vs {base[2]}')
-    check('原点仍在索引2', now[2] == base[2], str(now[2]))
-    check('其它点坐标未变',
-          now[0] == base[0] and now[1] == base[1] and now[4] == base[3] and now[5] == base[4],
-          str(now))
-    check('选区切到新点', op.sel == [(0, 2)] or op.sel == [(0, 3)],
-          str(op.sel))
+    op.sel = [(0, 2), (0, 3)]      # 选中间两个点
+    r = PF.CH_OT_profile_frame_edit._duplicate_selected(op, ctx)
+    check('复制返回成功', r is True, str(r))
 
-    # ================= 2) 复制后标记正确迁移（sharp 原索引3 → 4）
+    n_sp = len(ob.data.splines)
+    P(f'\n复制后: {n_sp} 条 spline')
+    for k in range(n_sp):
+        P(f'  s{k}: {len(spline_pts(ob, k))} 点 cyc={ob.data.splines[k].use_cyclic_u}'
+          f' {spline_pts(ob, k)}')
+
+    check('新增一条 spline（共 2 条）', n_sp == 2, str(n_sp))
+    check('原 spline 点数不变（不粘连）',
+          len(spline_pts(ob, 0)) == 5, str(len(spline_pts(ob, 0))))
+    check('原 spline 坐标完全不变', spline_pts(ob, 0) == base, str(spline_pts(ob, 0)))
+    check('新 spline 只含选中的点（2 个）',
+          len(spline_pts(ob, 1)) == 2, str(len(spline_pts(ob, 1))))
+    check('新 spline 点内容 = 原索引 2,3 的坐标',
+          spline_pts(ob, 1) == [base[2], base[3]], str(spline_pts(ob, 1)))
+    check('新 spline 未闭合（复制的不是整条）',
+          ob.data.splines[1].use_cyclic_u is False)
+    check('活动 spline 切到新的', op.active_k == 1, str(op.active_k))
+    check('选区落在新 spline 上',
+          sorted(op.sel) == [(1, 0), (1, 1)], str(op.sel))
+
+    # ================= 2) 原 spline 的标记不受影响
     seam, sharp = MK.get_marks(ob)
     P(f'\n复制后标记 seam={sorted(seam)} sharp={sorted(sharp)}')
-    check('seam 仍在索引1', seam == {1}, str(sorted(seam)))
-    check('sharp 索引后移为 4', sharp == {4}, str(sorted(sharp)))
-    check('sharp 指向的坐标没变', now[4] == base[3], f'{now[4]} vs {base[3]}')
+    check('原标记完全不变（点号没动）', seam == {1} and sharp == {3},
+          f'seam={sorted(seam)} sharp={sorted(sharp)}')
 
-    # ================= 3) 复制带标记的点 → 新点继承标记
-    op, ob = make_op(bpy, PF, base)
-    MK.set_marks(ob, {1}, {3})
-    op.sel = [(0, 3)]          # 复制有 sharp 标记的点
+    # ================= 3) 复制整条 spline → 保留闭合
+    op, ob = make_op(bpy, PF, base, cyclic=True)
+    op.sel = [(0, i) for i in range(5)]
     PF.CH_OT_profile_frame_edit._duplicate_selected(op, ctx)
-    seam, sharp = MK.get_marks(ob)
-    P(f'\n复制带 sharp 的点后: seam={sorted(seam)} sharp={sorted(sharp)}')
-    check('原点标记保留', 3 in sharp, str(sorted(sharp)))
-    check('复制点继承 sharp 标记', 4 in sharp, str(sorted(sharp)))
+    P(f'\n复制整条后: {len(ob.data.splines)} 条 spline')
+    P(f'  s1: {len(spline_pts(ob,1))} 点 cyc={ob.data.splines[1].use_cyclic_u}')
+    check('复制整条 → 新 spline 保留闭合',
+          ob.data.splines[1].use_cyclic_u is True)
+    check('复制整条 → 点数一致', len(spline_pts(ob, 1)) == 5)
 
-    # ================= 4) 多选复制
-    op, ob = make_op(bpy, PF, base)
-    MK.set_marks(ob, {0, 2}, {1, 4})
-    op.sel = [(0, 1), (0, 3)]
-    PF.CH_OT_profile_frame_edit._duplicate_selected(op, ctx)
-    now = pts_of(ob)
-    P(f'\n多选复制 p1,p3 后 {len(now)} 点: {now}')
-    check('点数 +2', len(now) == 7, str(len(now)))
-    seam, sharp = MK.get_marks(ob)
-    P(f'标记 seam={sorted(seam)} sharp={sorted(sharp)}')
-    # p0 应仍在 0；p2 在 p1 插入后变成 3；p4 在两次插入后变成 6
-    check('seam{p0,p2} 迁移为 {0,3}', seam == {0, 3}, str(sorted(seam)))
-    # p1(sharp) 原位1，复制点2 继承；p4(sharp) → 6
-    check('sharp 覆盖原点与复制点', {1, 2}.issubset(sharp) and 6 in sharp,
-          str(sorted(sharp)))
-
-    # ================= 5) 无选中时不复制
+    # ================= 4) 无选中不复制
     op, ob = make_op(bpy, PF, base)
     op.sel = []
     r = PF.CH_OT_profile_frame_edit._duplicate_selected(op, ctx)
     check('无选中 → 返回 False', r is False, str(r))
-    check('无选中 → 点数不变', len(pts_of(ob)) == 5, str(len(pts_of(ob))))
+    check('无选中 → spline 数不变', len(ob.data.splines) == 1,
+          str(len(ob.data.splines)))
+
+    # ================= 5) 复制单个点
+    op, ob = make_op(bpy, PF, base)
+    op.sel = [(0, 1)]
+    PF.CH_OT_profile_frame_edit._duplicate_selected(op, ctx)
+    P(f'\n复制单点后: {len(ob.data.splines)} 条, s1={spline_pts(ob,1)}')
+    check('复制单点 → 新 spline 有 1 点',
+          len(spline_pts(ob, 1)) == 1, str(len(spline_pts(ob, 1))))
+    check('复制单点 → 坐标正确', spline_pts(ob, 1) == [base[1]],
+          str(spline_pts(ob, 1)))
 
     curve_hair.unregister()
 

@@ -395,21 +395,17 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         from . import marks as MK
         MK.remap_after_delete(self.prof, deleted)
 
-    def _remap_marks_duplicate(self, added):
-        """Shift+D 复制点后的标记重映射。added = [(旧索引, 新索引), ...]"""
-        if not added or not self._marks_ok_for_remap():
-            return
-        from . import marks as MK
-        MK.remap_after_duplicate(self.prof, added)
-
     def _duplicate_selected(self, context):
-        """Shift+D：复制选中的控制点，新点成为选区，并进入移动状态。
+        """Shift+D：把选中的控制点复制成【一条新的独立 spline】。
 
-        与 Blender 曲线编辑的 Shift+D 行为一致：
-          1) 复制选中点，插在各自原点的下一个位置
-          2) 选区切换到刚复制出来的点
-          3) 立即进入移动（鼠标一动就拖动，右键/Esc 取消）
-        每复制一个点，其后所有点的索引都要 +1，标记也要跟着重映射。
+        实测 Blender 5.2 曲线编辑的 Shift+D 行为（curve.duplicate）：
+          原 spline 一点不动，选中的点被复制成一条新 spline
+          （实测：6 点 spline 选 2 点复制 → 仍是 6 点 + 新增 2 点 spline）。
+        新 spline 成为选区，并立即进入移动状态（鼠标一动就拖动）。
+
+        标记：原 spline 的点号不变，所以原标记保持；新 spline 的点位于
+        第 0 条 spline 之后，标记存储只覆盖第 0 条 spline，
+        所以新 spline 不参与标记（与"标记只作用于主轮廓"的现有约定一致）。
         """
         sps = self._splines()
         k = self.active_k
@@ -418,28 +414,25 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         sp = sps[k]
         sel_idx = sorted({i for kk, i in self.sel if kk == k})
         if not sel_idx:
-            self.report({'INFO'}, "先选中要复制的控制点（A 全选 / 框选 / Shift+左键）")
+            self.report({'INFO'},
+                        "先选中要复制的控制点（A 全选 / 框选 / Shift+左键）")
             return False
 
         self.hist.append(self._snapshot())
-        world = [(p.co.x, p.co.y) for p in sp.points]
-        # 从后往前插，避免前面的插入把后面的索引顶偏
-        new_sel = []
-        added = []           # [(旧索引, 新索引)]
-        for i in reversed(sel_idx):
-            pos = i + 1
-            world.insert(pos, world[i])
-            added.append((i, pos))
-        # 正序重算最终索引：插入完成后，原点 i 的新位置 = i + (插在 i 之前的个数)
-        added.sort(key=lambda t: t[1])
-        final = []
-        for old, _pos in added:
-            shift = sum(1 for o, _p in added if o < old)
-            final.append((old, old + shift + 1))
-        write_spline(sp, world, cyclic=sp.use_cyclic_u)
-        self._remap_marks_duplicate(final)
+        pts = [(sp.points[i].co.x, sp.points[i].co.y) for i in sel_idx]
 
-        self.sel = [(k, new_i) for _old, new_i in final]
+        # 建一条新 spline（追加在末尾，行为同 curve.duplicate）
+        cu = self.prof.data
+        new_sp = cu.splines.new('POLY')
+        new_sp.points.add(max(0, len(pts) - 1))
+        for j, (x, y) in enumerate(pts):
+            new_sp.points[j].co = (x, y, 0.0, 1.0)
+        # 复制闭合状态（与 Blender 一致：复制的点集若为整条则保留闭合）
+        new_sp.use_cyclic_u = bool(sp.use_cyclic_u and len(sel_idx) == len(sp.points))
+
+        new_k = len(cu.splines) - 1
+        self.active_k = new_k
+        self.sel = [(new_k, j) for j in range(len(pts))]
         self.changed = True
         self._refit()
         self._commit(context)
