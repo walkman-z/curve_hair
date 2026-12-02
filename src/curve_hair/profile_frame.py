@@ -719,13 +719,16 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         if context.area is not None:
             context.area.tag_redraw()
 
-    def _hit(self, context, event):
+    def _hit(self, context, event, loose=False):
         """光标命中的 spline 索引 + 帧框。
 
         v0.39.2 起所有 spline 共用【同一个】帧框，所以返回值第一项是
         「最近的那条 spline 的索引」，不再是框索引。
-        帧内 → 取光标最近的 spline；帧外 → 附近有顶点也算命中
-        （这样拖到框外的点仍然能选中和继续拖）。
+
+        loose=False（选点/拖动）：必须离某个顶点足够近才算命中，
+            否则返回 None，让调用方走"空白处框选"。
+        loose=True（右键加点）：只要光标在帧框内就算命中，返回最近的 spline
+            —— 加点本来就该挂在最近的边上，不要求点中顶点。
         """
         mx, my = event.mouse_region_x, event.mouse_region_y
         box = self._boxes(context)[0]
@@ -733,6 +736,30 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         if not sps:
             return None, None
         inside = _in_frame(box, mx, my)
+
+        if loose:
+            if not inside:
+                return None, None
+            # 帧内 → 优先挂到【活动 spline】上（用户正在编辑的那条），
+            # 除非光标明显更靠近另一条。这与 Blender 的直觉一致：
+            # 新复制出来的 spline 是活动的，接着右键加点应该加在它上面。
+            act = self.active_k if 0 <= self.active_k < len(sps) else 0
+            best_k, best_d = act, None
+            for (px, py) in spline_pts(sps[act], box, self.fit):
+                d = math.hypot(px - mx, py - my)
+                if best_d is None or d < best_d:
+                    best_d = d
+            # 找全局最近的一条；只有比活动 spline 近很多（1/3 以内）才切换
+            for k, sp in enumerate(sps):
+                if k == act:
+                    continue
+                for (px, py) in spline_pts(sp, box, self.fit):
+                    d = math.hypot(px - mx, py - my)
+                    if best_d is not None and d < best_d * 0.33:
+                        best_k, best_d = k, d
+            return best_k, box
+
+        # 严格模式：必须靠近某个顶点
         limit = PICK_PX * self.ui * (2.0 if inside else 1.0)
         best_k, best_d = None, limit
         for k, sp in enumerate(sps):
@@ -740,7 +767,6 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 d = math.hypot(px - mx, py - my)
                 if d < best_d:
                     best_k, best_d = k, d
-        # 离所有点都远 → 未命中（返回 None 让调用方走"空白处框选"分支）
         if best_k is None:
             return None, None
         return best_k, box
@@ -921,7 +947,8 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             return {'RUNNING_MODAL'}
 
         if t == 'RIGHTMOUSE' and v == 'PRESS' and self.drag is None:
-            h, box = self._hit(context, event)
+            # 加点：只要在帧内就命中，挂到最近的 spline 上（不要求点中顶点）
+            h, box = self._hit(context, event, loose=True)
             if h is None:
                 return {'RUNNING_MODAL'}
             k = h
