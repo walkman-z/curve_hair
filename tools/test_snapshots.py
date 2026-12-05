@@ -310,6 +310,44 @@ def main():
     check('快照可列出', len(snaps) == 2, str(len(snaps)))
     check('快照元信息可解析', all(m.get('ok') for _s, m in snaps))
 
+    # ============ 9) 恢复前自动备份
+    for t in list(bpy.data.texts):
+        if t.name.startswith(SN.TEXT_PREFIX):
+            bpy.data.texts.remove(t)
+    a = bpy.data.objects.get('snapA')
+    if a is not None:
+        a.data.resolution_u = 7   # 标记当前状态
+    n_before = len(SN.list_snapshots())
+    txt_old, _st = SN.capture(note='要恢复的目标')
+
+    # 改一下当前状态，让它和快照不同
+    if a is not None:
+        a.data.resolution_u = 33
+    cur_res = a.data.resolution_u if a else None
+
+    res = bpy.ops.curve_hair.snapshot_restore('EXEC_DEFAULT',
+                                             name=txt_old.name)
+    check('恢复算子 FINISHED', res == {'FINISHED'}, str(res))
+
+    snaps = SN.list_snapshots()
+    P(f'恢复后快照数: {len(snaps)}（恢复前 {n_before}）')
+    check('自动备份已生成', len(snaps) >= n_before + 1, f'{len(snaps)} vs {n_before}+1')
+    auto = [s for s, m in snaps if '自动备份' in (m.get('note') or '')]
+    P(f'  自动备份快照: {[s.name for s in auto]}')
+    check('备份带「自动备份」标记', len(auto) >= 1, str(len(auto)))
+
+    # 从自动备份能回退到恢复前的状态
+    if auto:
+        a2 = bpy.data.objects.get('snapA')
+        restored_res = a2.data.resolution_u if a2 else None
+        P(f'  从目标快照恢复后 resolution = {restored_res}（目标快照里应是 7）')
+        SN.restore(auto[0])
+        a3 = bpy.data.objects.get('snapA')
+        back_res = a3.data.resolution_u if a3 else None
+        P(f'  从自动备份回退后 resolution = {back_res}（应回到 {cur_res}）')
+        check('能从自动备份回退', back_res == cur_res,
+              f'{back_res} vs {cur_res}')
+
     curve_hair.unregister()
 
 

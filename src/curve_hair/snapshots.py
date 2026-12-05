@@ -784,11 +784,15 @@ class CH_OT_snapshot_restore(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     name: bpy.props.StringProperty(default='')
+    include_meshes: bpy.props.BoolProperty(
+        name='备份含网格', default=False,
+        description='恢复前的自动备份是否包含网格顶点')
 
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(
             self, event, title='恢复快照',
-            message=f'从「{self.name}」恢复？\n当前同名的曲线会被覆盖',
+            message=(f'从「{self.name}」恢复？' + chr(10) +
+                     '当前状态会自动备份成一个新快照，可随时回退'),
             confirm_text='恢复')
 
     def execute(self, context):
@@ -796,18 +800,36 @@ class CH_OT_snapshot_restore(bpy.types.Operator):
         if txt is None:
             self.report({'WARNING'}, '快照不存在')
             return {'CANCELLED'}
+
+        # ---- 恢复前自动备份（v0.44.1）
+        # 恢复不可逆：先把当前状态拍一个快照，万一恢复错了还能回退。
+        backup_name = ''
+        try:
+            if any(o.type == 'CURVE' for o in bpy.data.objects):
+                btxt, _bs = capture(
+                    include_meshes=self.include_meshes,
+                    note=f'恢复前自动备份 来自 {self.name}')
+                backup_name = btxt.name
+        except Exception as e:
+            self.report({'WARNING'}, f'自动备份失败（继续恢复）：{e}')
+
         try:
             stats = restore(txt)
         except Exception as e:
             self.report({'ERROR'}, f'恢复失败：{e}')
             return {'CANCELLED'}
+
         msg = f'已恢复 {stats["curves"]} 条曲线'
         if stats['meshes']:
             msg += f'、{stats["meshes"]} 个网格'
+        if stats.get('groups'):
+            msg += f'、{stats["groups"]} 项分组归属'
         if stats['created']:
             msg += f'（新建 {stats["created"]} 个）'
         if stats['missing']:
             msg += f'，{stats["missing"]} 项失败'
+        if backup_name:
+            msg += f' ｜ 恢复前状态已备份为 {backup_name}'
         self.report({'INFO'}, msg)
         return {'FINISHED'}
 
