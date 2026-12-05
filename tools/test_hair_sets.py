@@ -240,10 +240,13 @@ def main():
     loose = make_curve('hair.loose')
     HS.tag_object(loose, HS.T_CURVE)
     check('散落曲线不属于任何分组', HS.group_of_object(loose) is None)
+    # v0.53.1：散落对象（不在分组里）不受视图模式影响
     HS.apply_view_mode('MESH')
-    check('MESH 模式下散落曲线被隐藏', loose.hide_viewport is True)
+    check('散落曲线不受 MESH 模式影响', loose.hide_viewport is False,
+          str(loose.hide_viewport))
     HS.apply_view_mode('CURVE')
-    check('CURVE 模式下散落曲线显示', loose.hide_viewport is False)
+    check('散落曲线不受 CURVE 模式影响', loose.hide_viewport is False,
+          str(loose.hide_viewport))
 
     # ============ 11) 隐藏的组不被视图模式强制显示
     HS.ensure_group('隐藏测试')
@@ -430,12 +433,73 @@ def main():
     check('object_type 按类型回退为 mesh',
           HS.object_type(old_mesh) == HS.T_MESH,
           str(HS.object_type(old_mesh)))
+    # v0.53.1：不在分组里的对象【不受】视图模式影响（只处理插件管理的）
     HS.apply_view_mode('MESH')
-    check('老网格在只看网格时可见',
+    check('不在分组的老网格不受只看网格影响',
           old_mesh.hide_viewport is False, str(old_mesh.hide_viewport))
     HS.apply_view_mode('CURVE')
-    check('老网格在只看曲线时隐藏',
-          old_mesh.hide_viewport is True, str(old_mesh.hide_viewport))
+    check('不在分组的老网格不受只看曲线影响（不隐藏）',
+          old_mesh.hide_viewport is False, str(old_mesh.hide_viewport))
+
+    # ============ 19) 视图模式绝不能碰用户自己的网格/曲线
+    # 造用户自己的模型（在插件分组之外）
+    user_mesh = bpy.data.objects.new('user_body',
+                                     bpy.data.meshes.new('user_body'))
+    sc.collection.objects.link(user_mesh)
+    user_curve_c = bpy.data.curves.new('user_curve', 'CURVE')
+    user_curve_c.dimensions = '3D'
+    _sp = user_curve_c.splines.new('POLY')
+    _sp.points.add(1)
+    user_curve = bpy.data.objects.new('user_curve', user_curve_c)
+    sc.collection.objects.link(user_curve)
+    P(f'用户的网格 {user_mesh.name}: 分组={HS.group_of_object(user_mesh)}')
+    P(f'用户的曲线 {user_curve.name}: 分组={HS.group_of_object(user_curve)}')
+
+    HS.ensure_group('插件组')
+    pc9 = make_curve('plugin.curve')
+    pm9 = bpy.data.meshes.new('plugin.mesh')
+    pm9.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+                    [(0, 1), (1, 2), (2, 0)], [])
+    pm9.update()
+    pmesh = bpy.data.objects.new('plugin.mesh', pm9)
+    sc.collection.objects.link(pmesh)
+    HS.move_object_to_group(pc9, '插件组')
+    HS.move_object_to_group(pmesh, '插件组')
+    HS.tag_object(pc9, HS.T_CURVE, '插件组')
+    HS.tag_object(pmesh, HS.T_MESH, '插件组')
+
+    # 只看网格
+    HS.apply_view_mode('MESH')
+    P(f'只看网格后:')
+    P(f'  插件网格 visible={pmesh.hide_viewport is False}')
+    P(f'  插件曲线 hidden={pc9.hide_viewport is True}')
+    P(f'  用户网格 hide_viewport={user_mesh.hide_viewport} '
+      f'hide_get={user_mesh.hide_get()}')
+    P(f'  用户曲线 hide_viewport={user_curve.hide_viewport}')
+
+    check('插件网格显示', pmesh.hide_viewport is False)
+    check('插件曲线隐藏', pc9.hide_viewport is True)
+    check('用户网格不受影响', user_mesh.hide_viewport is False
+          and user_mesh.hide_get() is False,
+          f'hide_viewport={user_mesh.hide_viewport} hide_get={user_mesh.hide_get()}')
+    check('用户曲线不受影响', user_curve.hide_viewport is False,
+          str(user_curve.hide_viewport))
+
+    # 只看曲线
+    HS.apply_view_mode('CURVE')
+    check('只看曲线：插件曲线显示', pc9.hide_viewport is False)
+    check('只看曲线：插件网格隐藏', pmesh.hide_viewport is True)
+    check('只看曲线：用户网格仍不受影响',
+          user_mesh.hide_viewport is False and user_mesh.hide_get() is False)
+    check('只看曲线：用户曲线仍不受影响',
+          user_curve.hide_viewport is False)
+
+    # 全部
+    HS.apply_view_mode('BOTH')
+    check('全部：插件都显示', pmesh.hide_viewport is False
+          and pc9.hide_viewport is False)
+    check('全部：用户对象仍不受影响',
+          user_mesh.hide_viewport is False and user_curve.hide_viewport is False)
 
     curve_hair.unregister()
 

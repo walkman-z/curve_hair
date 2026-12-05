@@ -344,19 +344,21 @@ def group_visible(group_name):
 
 
 def set_visible_by_type(kind, on, only_in_group=None):
-    """按对象类型批量显隐（用于「只看网格 / 只看曲线」）。
+    """按对象类型批量显隐（「只看网格 / 只看曲线」）。
 
-    v0.43.1：同时处理【不在任何分组里】的对象（例如刚建还没归组的曲线），
-    否则它们不会跟随视图模式切换。隐藏的分组整体跳过（尊重组眼睛）。
+    v0.53.1：严格限定在【插件管理的分组集合】内 —— 绝不碰场景里其它
+    网格/曲线（用户的模型、衣服、身体等）。之前的实现会遍历整个场景，
+    把不相干的东西也一起隐藏了，这是错的。
+
+    only_in_group: 只处理指定分组；None = 所有分组。
+    隐藏的分组整体跳过（尊重组眼睛）。
     """
     n = 0
     if only_in_group is not None:
         g = get_group(only_in_group)
         targets = [g] if g is not None else []
-        include_loose = False
     else:
         targets = group_collections()
-        include_loose = True
 
     for g in targets:
         if g is None:
@@ -364,21 +366,11 @@ def set_visible_by_type(kind, on, only_in_group=None):
         if not group_visible(g.get(GROUP_TAG) or short_name(g)):
             continue        # 分组本身是隐藏的，不动
         for ob in g.objects:
+            if ob.get(TYPE_TAG) == T_PROFILE:
+                continue        # 轮廓恒定隐藏，不参与视图模式
             if object_type(ob) == kind:
                 _set_visible(ob, on)
                 n += 1
-
-    if include_loose:
-        # 散落在根集合/场景里、没进分组的同类型对象
-        for ob in bpy.data.objects:
-            if object_type(ob) != kind:
-                continue
-            if group_of_object(ob) is not None:
-                continue        # 已在分组里，上面处理过
-            if ob.get(TYPE_TAG) == T_PROFILE:
-                continue        # 轮廓恒定隐藏，不受视图模式影响
-            _set_visible(ob, on)
-            n += 1
     return n
 
 
@@ -400,10 +392,12 @@ def apply_view_mode(mode):
     else:
         set_visible_by_type(T_CURVE, True)
         set_visible_by_type(T_MESH, True)
-    # 轮廓恒定隐藏
+    # 轮廓恒定隐藏（只是确保一下，正常情况已经是隐藏的）
     pc = profiles_collection(create=False)
     if pc is not None:
-        _hide_collection_objects(pc)
+        for ob in pc.objects:
+            if not ob.hide_get() and not ob.hide_viewport:
+                _set_visible(ob, False)
 
 
 # ---------------------------------------------------------------- 迁移
