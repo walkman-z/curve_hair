@@ -11,7 +11,7 @@ PASS 速度（< 1s） 1 ms
   已删除 snapB 和两个分组
 
 恢复: 0.0 ms | {'curves': 2, 'meshes': 0, 'created': 1, 'missing': 0, 'groups': 2}
-PASS 恢复速度（< 1s） 1 ms
+PASS 恢复速度（< 1s） 0 ms
 PASS 恢复了 2 条曲线 {'curves': 2, 'meshes': 0, 'created': 1, 'missing': 0, 'groups': 2}
 PASS 重建了删除的曲线 1
 PASS snapA 存在 

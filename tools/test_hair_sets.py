@@ -301,6 +301,50 @@ def main():
     res = bpy.ops.curve_hair.migrate_selected('EXEC_DEFAULT', group='混合组')
     check('只选轮廓时收纳被拒绝', res == {'CANCELLED'}, str(res))
 
+    # ============ 15) 收纳时解绑原集合 + 网格回退匹配
+    HS.ensure_group('收纳组')
+    user_col = bpy.data.collections.new('用户的集合')
+    sc.collection.children.link(user_col)
+
+    c6 = make_curve('hair.nest')
+    user_col.objects.link(c6)          # 故意放在用户的集合里
+    prof6 = make_profile('prof.nest')
+    user_col.objects.link(prof6)
+    # 用命名约定建网格（不写 hc_baked_from，测回退匹配）
+    mesh6 = bpy.data.meshes.new('hair.nest_mesh')
+    mesh6.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+                      [(0, 1), (1, 2), (2, 0)], [])
+    mesh6.update()
+    m6 = bpy.data.objects.new('hair.nest_mesh', mesh6)
+    user_col.objects.link(m6)
+
+    # 给曲线挂倒角轮廓
+    c6.data.bevel_mode = 'OBJECT'
+    c6.data.bevel_object = prof6
+
+    P(f'收纳前: 曲线在 {[x.name for x in c6.users_collection]}')
+    r = HS.migrate_object(c6, '收纳组')
+    P(f'收纳结果: {r}')
+    P(f'收纳后: 曲线在 {[x.name for x in c6.users_collection]}')
+
+    check('曲线移进分组', HS.group_of_object(c6) == '收纳组',
+          str(HS.group_of_object(c6)))
+    check('曲线已解绑用户集合',
+          '用户的集合' not in [x.name for x in c6.users_collection],
+          str([x.name for x in c6.users_collection]))
+    check('轮廓移进轮廓集合',
+          HS.profiles_collection() is not None
+          and prof6.name in HS.profiles_collection().objects)
+    check('轮廓已解绑用户集合',
+          '用户的集合' not in [x.name for x in prof6.users_collection],
+          str([x.name for x in prof6.users_collection]))
+    check('网格按名字回退匹配到', r and r.get('mesh') is True, str(r))
+    check('网格移进同一分组', HS.group_of_object(m6) == '收纳组',
+          str(HS.group_of_object(m6)))
+    check('网格已解绑用户集合',
+          '用户的集合' not in [x.name for x in m6.users_collection],
+          str([x.name for x in m6.users_collection]))
+
     curve_hair.unregister()
 
 

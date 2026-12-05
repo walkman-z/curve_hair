@@ -218,14 +218,23 @@ def group_of_object(ob):
     return None
 
 
-def move_object_to_group(ob, group_name):
-    """把对象移入分组集合（单分组：先从所有分组集合 unlink）。"""
+def move_object_to_group(ob, group_name, detach_all=True):
+    """把对象移入分组集合。
+
+    v0.49.0：默认【解绑所有其它集合】——「收纳」的语义是把这个对象
+    收进插件的集合体系，不该继续留在用户原来的散落集合里
+    （实测：hair.back 收进 HC_测试收纳 之后仍留在 HAIR.CURTVE.BACK）。
+    detach_all=False 时只解绑分组集合（保留用户其它集合归属）。
+    """
     col = ensure_group(group_name)
     if col is None or ob is None:
         return False
     for c in list(ob.users_collection):
-        if c.get(GROUP_TAG) or c.get('hc_root'):
-            c.objects.unlink(ob)
+        if detach_all or c.get(GROUP_TAG) or c.get('hc_root'):
+            try:
+                c.objects.unlink(ob)
+            except Exception:
+                pass
     if ob.name not in col.objects:
         col.objects.link(ob)
     ob[GROUP_OF] = short_name(group_name)
@@ -374,8 +383,10 @@ def migrate_object(ob, group_name):
         if object_type(ob) == T_PROFILE:
             return None
         for c in list(ob.users_collection):
-            if c.get(GROUP_TAG) or c.get('hc_root'):
+            try:
                 c.objects.unlink(ob)
+            except Exception:
+                pass
         if ob.name not in col.objects:
             col.objects.link(ob)
         tag_object(ob, T_MESH, short)
@@ -387,8 +398,10 @@ def migrate_object(ob, group_name):
         return None
 
     for c in list(ob.users_collection):
-        if c.get(GROUP_TAG) or c.get('hc_root'):
+        try:
             c.objects.unlink(ob)
+        except Exception:
+            pass
     if ob.name not in col.objects:
         col.objects.link(ob)
     tag_object(ob, T_CURVE, short)
@@ -405,13 +418,21 @@ def migrate_object(ob, group_name):
         move_object_to_profiles(prof)
         done['profile'] = True
 
-    # 由它烘焙出的网格（按 hc_baked_from 找）
+    # 由它烘焙出的网格
+    # 1) 优先按 hc_baked_from 标记找（插件「转为网格」会写这个）
     baked = [m for m in bpy.data.objects
              if m.type == 'MESH' and m.get(MK.BAKED_FROM) == ob.name]
+    # 2) 退路：按命名约定 <曲线名>_mesh 找（处理旧文件或标记丢失的情况）
+    if not baked:
+        alt = bpy.data.objects.get(f'{ob.name}_mesh')
+        if alt is not None and alt.type == 'MESH':
+            baked = [alt]
     for m in baked:
         for c in list(m.users_collection):
-            if c.get(GROUP_TAG) or c.get('hc_root'):
+            try:
                 c.objects.unlink(m)
+            except Exception:
+                pass
         if m.name not in col.objects:
             col.objects.link(m)
         tag_object(m, T_MESH, short)
