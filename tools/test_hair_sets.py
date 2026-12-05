@@ -1,0 +1,224 @@
+"""v0.43.0 发型集合管理验证。
+
+验证：
+  1) 根集合 / 分组集合 / 轮廓集合的创建
+  2) 分组的新建/改名/删除（删除时对象上移到根集合，不删对象）
+  3) 单分组：对象移入新组时从旧组移除
+  4) 迁移：选中曲线 → 曲线 + 轮廓 + 烘焙网格一起进分组
+  5) 显示控制：组显隐、按类型显隐（只看网格/只看曲线）
+  6) hide_viewport 和 hide_render 同步（HairMesh 漏了 hide_render）
+  7) 轮廓集合永不显示
+
+blender -b --factory-startup -P tools/test_hair_sets.py
+"""
+import os
+import sys
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(0, os.path.join(ROOT, 'src'))
+OUT = os.path.join(ROOT, '_test_hair_sets.txt')
+L = []
+ok = [0]
+fail = [0]
+
+
+def P(*a):
+    s = ' '.join(str(x) for x in a)
+    print(s)
+    L.append(s)
+
+
+def check(name, cond, extra=''):
+    if cond:
+        ok[0] += 1
+        P('PASS', name, extra)
+    else:
+        fail[0] += 1
+        P('FAIL', name, extra)
+
+
+def make_curve(name, z=0.0):
+    import bpy
+    c = bpy.data.curves.new(name, 'CURVE')
+    c.dimensions = '3D'
+    sp = c.splines.new('NURBS')
+    sp.points.add(3)
+    for i in range(4):
+        sp.points[i].co = (0.3, 0, z + i * 0.5, 1)
+    sp.use_endpoint_u = True
+    ob = bpy.data.objects.new(name, c)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def make_profile(name):
+    import bpy
+    c = bpy.data.curves.new(name, 'CURVE')
+    c.dimensions = '2D'
+    sp = c.splines.new('POLY')
+    sp.points.add(5)
+    for i in range(6):
+        import math
+        a = 2 * math.pi * i / 6
+        sp.points[i].co = (0.1 * math.cos(a), 0.1 * math.sin(a), 0, 1)
+    sp.use_cyclic_u = True
+    ob = bpy.data.objects.new(name, c)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def make_mesh(name, baked_from):
+    import bpy
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1), (1, 2), (2, 0)], [])
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    ob['hc_baked_from'] = baked_from
+    return ob
+
+
+def main():
+    import bpy
+    import curve_hair
+    curve_hair.register()
+    from curve_hair import hair_sets as HS
+
+    sc = bpy.context.scene
+
+    # ============ 1) 集合创建
+    root = HS.root_collection()
+    check('根集合已创建', root is not None and root.name == HS.ROOT_NAME,
+          root.name if root else '')
+    check('根集合在场景下', root.name in sc.collection.children)
+
+    # ============ 2) 分组增删改
+    col = HS.ensure_group('前发')
+    check('新建分组', col is not None and col.name == '前发')
+    check('分组有标记', bool(col.get(HS.GROUP_TAG)))
+    check('分组在根集合下', '前发' in root.children)
+
+    HS.ensure_group('侧发')
+    HS.ensure_group('后发')
+    names = HS.group_names()
+    P(f'分组列表: {names}')
+    check('分组按名字排序', names == sorted(['前发', '侧发', '后发']), str(names))
+
+    # 删除分组不删对象
+    c1 = make_curve('hair.test')
+    HS.move_object_to_group(c1, '前发')
+    check('曲线已移入前发', HS.group_of_object(c1) == '前发',
+          str(HS.group_of_object(c1)))
+    HS.remove_group('前发')
+    check('删组后曲线还在', bpy.data.objects.get('hair.test') is not None)
+    check('删组后曲线回到根集合', 'hair.test' in bpy.data.objects
+          and bpy.data.collections[HS.ROOT_NAME].objects.get('hair.test') is not None)
+
+    # ============ 3) 单分组
+    HS.ensure_group('A组')
+    HS.ensure_group('B组')
+    c2 = make_curve('hair.multi')
+    HS.move_object_to_group(c2, 'A组')
+    HS.move_object_to_group(c2, 'B组')
+    groups_of = [c.name for c in c2.users_collection if c.get(HS.GROUP_TAG)]
+    P(f'对象所属分组集合: {groups_of}')
+    check('单分组：只在一个组里', len(groups_of) == 1 and groups_of[0] == 'B组',
+          str(groups_of))
+
+    # ============ 4) 迁移（曲线+轮廓+网格）
+    HS.ensure_group('后发')
+    c3 = make_curve('hair.mig')
+    prof = make_profile('prof.mig')
+    mesh = make_mesh('hair.mig_mesh', 'hair.mig')
+    # 模拟曲线用这个轮廓（用 C&T 修改器）
+    import os as _os
+    path = _os.path.join(bpy.utils.system_resource('DATAFILES'),
+                         'assets', 'nodes', 'geometry_nodes_essentials.blend')
+    nm = None
+    with bpy.data.libraries.load(path, link=False) as (src, dst):
+        ns = [n for n in src.node_groups if 'Curve to Tube' in n]
+        if ns:
+            nm = ns[0]
+            dst.node_groups = [nm]
+    ng = bpy.data.node_groups.get(nm)
+    if ng:
+        m = c3.modifiers.new('Curve to Tube', 'NODES')
+        m.node_group = ng
+        m.properties.inputs.Socket_4.value = 'Custom'
+        m.properties.inputs.Socket_26.value = 'Object'
+        m.properties.inputs.Socket_3.value = prof
+
+    bpy.ops.object.select_all(action='DESELECT')
+    c3.select_set(True)
+    bpy.context.view_layer.objects.active = c3
+    res = bpy.ops.curve_hair.migrate_selected('EXEC_DEFAULT', group='后发')
+    check('迁移算子 FINISHED', res == {'FINISHED'}, str(res))
+
+    check('迁移：曲线进分组', HS.group_of_object(c3) == '后发',
+          str(HS.group_of_object(c3)))
+    check('迁移：曲线类型标记', HS.object_type(c3) == HS.T_CURVE,
+          str(HS.object_type(c3)))
+    pc = HS.profiles_collection()
+    check('迁移：轮廓进轮廓集合', pc is not None and prof.name in pc.objects)
+    check('迁移：轮廓类型标记', HS.object_type(prof) == HS.T_PROFILE)
+    check('迁移：网格进同一分组', HS.group_of_object(mesh) == '后发',
+          str(HS.group_of_object(mesh)))
+    check('迁移：网格类型标记', HS.object_type(mesh) == HS.T_MESH)
+
+    # ============ 5) 显示控制
+    HS.set_group_visible('后发', False)
+    check('隐藏组：曲线 hide_viewport',
+          c3.hide_viewport is True)
+    check('隐藏组：曲线 hide_render（HairMesh 漏的）',
+          c3.hide_render is True)
+    check('隐藏组：网格也隐藏',
+          mesh.hide_viewport is True and mesh.hide_render is True)
+    check('隐藏组：轮廓本来就不显示',
+          prof.hide_viewport is True and prof.hide_render is True)
+
+    HS.set_group_visible('后发', True)
+    check('显示组：曲线恢复可见',
+          c3.hide_viewport is False and c3.hide_render is False)
+
+    # 轮廓集合永远不显示
+    HS.apply_view_mode('BOTH')
+    check('视图模式 BOTH：轮廓仍隐藏', prof.hide_viewport is True)
+
+    # ============ 6) 视图模式
+    HS.apply_view_mode('MESH')
+    check('只看网格：曲线隐藏', c3.hide_viewport is True)
+    check('只看网格：网格可见', mesh.hide_viewport is False)
+    check('只看网格：轮廓隐藏', prof.hide_viewport is True)
+
+    HS.apply_view_mode('CURVE')
+    check('只看曲线：曲线可见', c3.hide_viewport is False)
+    check('只看曲线：网格隐藏', mesh.hide_viewport is True)
+
+    HS.apply_view_mode('BOTH')
+    check('全部：曲线可见', c3.hide_viewport is False)
+    check('全部：网格可见', mesh.hide_viewport is False)
+
+    # ============ 7) 改名
+    HS.ensure_group('待改名')
+    HS.move_object_to_group(c3, '待改名')
+    op = bpy.ops.curve_hair.group_rename('EXEC_DEFAULT',
+                                         group='待改名', name='新名字')
+    col2 = HS.get_group('新名字')
+    check('改名成功', col2 is not None, str(HS.group_names()))
+    check('改名后对象标记跟着改',
+          c3.get(HS.GROUP_OF) == '新名字', str(c3.get(HS.GROUP_OF)))
+
+    curve_hair.unregister()
+
+
+try:
+    main()
+except Exception as e:
+    import traceback
+    P('EXCEPTION', repr(e))
+    P(traceback.format_exc())
+finally:
+    P('')
+    P(f'RESULT {ok[0]} passed, {fail[0]} failed')
+    with open(OUT, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(L))

@@ -1,0 +1,568 @@
+"""发型集合大纲界面：N 面板常驻栏 + O 键弹窗（共用一套绘制）。
+
+界面形态参照 HairMesh 的 Outliner，但做了减配：
+保留：组行（展开箭头 / 眼睛 / 色板 / 名字 / 移动到此组）、顶部工具条、
+      过滤框、底部统计、双击重命名、视图模式切换。
+去掉：自适应折行排版引擎、转换勾选、guide 开关、曲线/墙成对行。
+
+分组【不嵌套】，所以行渲染是两层：分组行 → 组内对象行。
+"""
+
+import bpy
+
+from . import hair_sets as HS
+
+# ---------------------------------------------------------------- 场景属性
+
+VIEW_MODE_KEY = 'hc_view_mode'
+FILTER_KEY = 'hc_outliner_filter'
+EXPAND_PREFIX = 'hc_expand_'
+
+
+def _view_mode_get(self):
+    return self.get(VIEW_MODE_KEY, 'BOTH')
+
+
+def _view_mode_set(self, value):
+    self[VIEW_MODE_KEY] = value
+    HS.apply_view_mode(value)
+    _redraw_all()
+
+
+def _filter_get(self):
+    return self.get(FILTER_KEY, '')
+
+
+def _filter_set(self, value):
+    self[FILTER_KEY] = value
+    _redraw_all()
+
+
+def _redraw_all():
+    try:
+        for win in bpy.context.window_manager.windows:
+            for area in win.screen.areas:
+                if area.type in {'VIEW_3D', 'OUTLINER'}:
+                    area.tag_redraw()
+    except Exception:
+        pass
+
+
+def is_expanded(group_name):
+    return bool(bpy.context.scene.get(EXPAND_PREFIX + group_name, True))
+
+
+def toggle_expanded(group_name):
+    sc = bpy.context.scene
+    key = EXPAND_PREFIX + group_name
+    sc[key] = not bool(sc.get(key, True))
+
+
+def _matches_filter(text, flt):
+    return not flt or flt.lower() in text.lower()
+
+
+# ---------------------------------------------------------------- 算子
+
+class CH_OT_group_add(bpy.types.Operator):
+    """新建发型分组"""
+    bl_idname = 'curve_hair.group_add'
+    bl_label = '新建分组'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    name: bpy.props.StringProperty(name='名称', default='新分组')
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=280)
+
+    def execute(self, context):
+        name = (self.name or '').strip()
+        if not name:
+            self.report({'WARNING'}, '分组名不能为空')
+            return {'CANCELLED'}
+        if name == HS.PROFILES_COLL_NAME:
+            self.report({'WARNING'}, f'「{name}」是保留名')
+            return {'CANCELLED'}
+        col = HS.ensure_group(name)
+        if col is None:
+            return {'CANCELLED'}
+        HS.set_group_visible(name, True)
+        self.report({'INFO'}, f'已创建分组「{name}」')
+        return {'FINISHED'}
+
+
+class CH_OT_group_remove(bpy.types.Operator):
+    """删除分组（组内对象移到根集合，不删对象）"""
+    bl_idname = 'curve_hair.group_remove'
+    bl_label = '删除分组'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    group: bpy.props.StringProperty(default='')
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(
+            self, event, title='删除分组',
+            message=f'删除分组「{self.group}」？组内对象会移到根集合，不会被删除',
+            confirm_text='删除')
+
+    def execute(self, context):
+        if not self.group:
+            return {'CANCELLED'}
+        if HS.remove_group(self.group):
+            sc = context.scene
+            if (EXPAND_PREFIX + self.group) in sc.keys():
+                del sc[EXPAND_PREFIX + self.group]
+            self.report({'INFO'}, f'已删除分组「{self.group}」')
+        return {'FINISHED'}
+
+
+class CH_OT_group_rename(bpy.types.Operator):
+    """重命名分组"""
+    bl_idname = 'curve_hair.group_rename'
+    bl_label = '重命名分组'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    group: bpy.props.StringProperty(default='')
+    name: bpy.props.StringProperty(name='新名称', default='')
+
+    def invoke(self, context, event):
+        if not self.name:
+            self.name = self.group
+        return context.window_manager.invoke_props_dialog(self, width=280)
+
+    def execute(self, context):
+        old = self.group
+        new = (self.name or '').strip()
+        if not old or not new or old == new:
+            return {'CANCELLED'}
+        if new == HS.PROFILES_COLL_NAME:
+            self.report({'WARNING'}, f'「{new}」是保留名')
+            return {'CANCELLED'}
+        col = HS.get_group(old)
+        if col is None:
+            return {'CANCELLED'}
+        # 组内对象的归属标记跟着改
+        for ob in list(col.objects):
+            ob[HS.GROUP_OF] = new
+        col[HS.GROUP_TAG] = new
+        col[HS.GROUP_ID] = new
+        try:
+            col.name = new
+        except Exception as e:
+            self.report({'WARNING'}, f'改名失败：{e}')
+            return {'CANCELLED'}
+        # 展开状态跟着搬
+        sc = context.scene
+        old_key = EXPAND_PREFIX + old
+        if old_key in sc.keys():
+            sc[EXPAND_PREFIX + new] = sc[old_key]
+            del sc[old_key]
+        self.report({'INFO'}, f'已重命名为「{new}」')
+        return {'FINISHED'}
+
+
+class CH_OT_group_toggle_visible(bpy.types.Operator):
+    """显示/隐藏分组（组内对象一起切换）"""
+    bl_idname = 'curve_hair.group_toggle_visible'
+    bl_label = '切换分组显隐'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    group: bpy.props.StringProperty(default='')
+
+    def execute(self, context):
+        if not self.group:
+            return {'CANCELLED'}
+        on = not HS.group_visible(self.group)
+        n = HS.set_group_visible(self.group, on)
+        self.report({'INFO'}, f'{"显示" if on else "隐藏"}分组「{self.group}」（{n} 个对象）')
+        return {'FINISHED'}
+
+
+class CH_OT_group_toggle_expand(bpy.types.Operator):
+    """展开/折叠分组"""
+    bl_idname = 'curve_hair.group_toggle_expand'
+    bl_label = '展开折叠分组'
+
+    group: bpy.props.StringProperty(default='')
+
+    def execute(self, context):
+        toggle_expanded(self.group)
+        return {'FINISHED'}
+
+
+class CH_OT_group_color(bpy.types.Operator):
+    """设置分组颜色"""
+    bl_idname = 'curve_hair.group_color'
+    bl_label = '分组颜色'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    group: bpy.props.StringProperty(default='')
+    color: bpy.props.FloatVectorProperty(
+        name='颜色', subtype='COLOR', size=3, min=0.0, max=1.0,
+        default=(0.5, 0.6, 1.0))
+
+    def invoke(self, context, event):
+        col = HS.get_group(self.group)
+        if col is not None and col.get('hc_color'):
+            self.color = tuple(col['hc_color'])
+        return context.window_manager.invoke_props_dialog(self, width=240)
+
+    def execute(self, context):
+        col = HS.get_group(self.group)
+        if col is None:
+            return {'CANCELLED'}
+        col['hc_color'] = list(self.color)
+        return {'FINISHED'}
+
+
+class CH_OT_move_to_group(bpy.types.Operator):
+    """把选中对象移到指定分组"""
+    bl_idname = 'curve_hair.move_to_group'
+    bl_label = '移到分组'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    group: bpy.props.StringProperty(default='')
+
+    def execute(self, context):
+        if not self.group:
+            return {'CANCELLED'}
+        objs = [o for o in context.selected_objects
+                if o.type in {'CURVE', 'MESH'}]
+        if not objs:
+            self.report({'WARNING'}, '先选中要移动的曲线或网格')
+            return {'CANCELLED'}
+        n = 0
+        for ob in objs:
+            kind = HS.object_type(ob)
+            if kind == HS.T_PROFILE:
+                continue        # 轮廓不归分组
+            if HS.move_object_to_group(ob, self.group):
+                n += 1
+        self.report({'INFO'}, f'已移动 {n} 个对象到「{self.group}」')
+        return {'FINISHED'}
+
+
+class CH_OT_move_to_profiles(bpy.types.Operator):
+    """把选中对象标记为轮廓并移入轮廓集合"""
+    bl_idname = 'curve_hair.move_to_profiles'
+    bl_label = '收进轮廓集合'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        objs = [o for o in context.selected_objects if o.type == 'CURVE']
+        if not objs:
+            self.report({'WARNING'}, '先选中轮廓曲线')
+            return {'CANCELLED'}
+        n = 0
+        for ob in objs:
+            if HS.move_object_to_profiles(ob):
+                n += 1
+        self.report({'INFO'}, f'已把 {n} 条曲线收进「{HS.PROFILES_COLL_NAME}」')
+        return {'FINISHED'}
+
+
+class CH_OT_migrate_selected(bpy.types.Operator):
+    """迁移：把选中的曲线连同它的轮廓、烘焙网格收进分组"""
+    bl_idname = 'curve_hair.migrate_selected'
+    bl_label = '迁移选中曲线到分组'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    group: bpy.props.StringProperty(default='')
+
+    def invoke(self, context, event):
+        curves = [o for o in context.selected_objects if o.type == 'CURVE']
+        if not curves:
+            self.report({'WARNING'}, '先选中要迁移的曲线')
+            return {'CANCELLED'}
+        return context.window_manager.invoke_props_dialog(self, width=300)
+
+    def draw(self, context):
+        layout = self.layout
+        curves = [o for o in context.selected_objects if o.type == 'CURVE']
+        layout.label(text=f'将迁移 {len(curves)} 条曲线', icon='CURVE_DATA')
+        layout.label(text='（连同它们的轮廓和烘焙网格）', icon='INFO')
+        layout.separator()
+        layout.prop(self, 'group', text='目标分组')
+
+    def execute(self, context):
+        name = (self.group or '').strip()
+        if not name:
+            self.report({'WARNING'}, '请指定目标分组')
+            return {'CANCELLED'}
+        HS.ensure_group(name)
+        results = HS.migrate_selected(context, name)
+        if not results:
+            self.report({'WARNING'}, '没有可迁移的曲线')
+            return {'CANCELLED'}
+        nc = sum(1 for r in results.values() if r['curve'])
+        np_ = sum(1 for r in results.values() if r['profile'])
+        nm = sum(1 for r in results.values() if r['mesh'])
+        self.report({'INFO'},
+                    f'已迁移 {nc} 条曲线、{np_} 个轮廓、{nm} 个网格 →「{name}」')
+        return {'FINISHED'}
+
+
+class CH_OT_view_mode(bpy.types.Operator):
+    """切换视图模式：全部 / 只看网格 / 只看曲线"""
+    bl_idname = 'curve_hair.view_mode'
+    bl_label = '视图模式'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    mode: bpy.props.EnumProperty(items=HS.VIEW_MODES, default='BOTH')
+
+    def execute(self, context):
+        context.scene[VIEW_MODE_KEY] = self.mode
+        HS.apply_view_mode(self.mode)
+        label = dict((k, lab) for k, lab, _d in HS.VIEW_MODES)[self.mode]
+        self.report({'INFO'}, f'视图模式：{label}')
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------- 绘制
+
+def _draw_group_row(layout, context, col, flt):
+    """一个分组行：箭头 | 眼睛 | 色板 | 名字 | 移动到此组 | 删除"""
+    name = col.name
+    if not _matches_filter(name, flt):
+        return False
+
+    row = layout.row(align=True)
+    # 展开箭头
+    exp = is_expanded(name)
+    op = row.operator('curve_hair.group_toggle_expand', text='',
+                      icon='DISCLOSURE_TRI_DOWN' if exp else 'DISCLOSURE_TRI_RIGHT',
+                      emboss=False)
+    op.group = name
+
+    # 眼睛
+    vis = HS.group_visible(name)
+    op = row.operator('curve_hair.group_toggle_visible', text='',
+                      icon='HIDE_OFF' if vis else 'HIDE_ON', emboss=False)
+    op.group = name
+
+    # 色板
+    color = tuple(col.get('hc_color', (0.5, 0.6, 1.0)))
+    op = row.operator('curve_hair.group_color', text='', icon='COLOR')
+    op.group = name
+    op.color = color
+
+    # 名字（双击重命名走右键菜单里的入口）
+    sub = row.row(align=True)
+    sub.alignment = 'LEFT'
+    sub.active = vis
+    sub.label(text=name, icon='OUTLINER_COLLECTION')
+
+    # 移动到此组
+    op = row.operator('curve_hair.move_to_group', text='', icon='IMPORT')
+    op.group = name
+    # 删除
+    op = row.operator('curve_hair.group_remove', text='', icon='X')
+    op.group = name
+    return True
+
+
+def _draw_object_row(layout, context, ob, group_name):
+    """组内对象行：类型图标 + 名字 + 眼睛 + 显隐切换"""
+    row = layout.row(align=True)
+    row.label(text='', icon='BLANK1')       # 缩进
+    kind = HS.object_type(ob)
+    icon = {'curve': 'CURVE_DATA', 'mesh': 'MESH_DATA',
+            'profile': 'MOD_CURVE'}.get(kind, 'OBJECT_DATA')
+    hidden = ob.hide_viewport or ob.hide_render
+    sub = row.row(align=True)
+    sub.alignment = 'LEFT'
+    sub.active = not hidden
+    op = sub.operator('curve_hair.select_object', text=ob.name, icon=icon,
+                      emboss=False)
+    op.name = ob.name
+    # 眼睛
+    op = row.operator('curve_hair.object_toggle_visible', text='',
+                      icon='HIDE_OFF' if not hidden else 'HIDE_ON', emboss=False)
+    op.name = ob.name
+
+
+class CH_OT_select_object(bpy.types.Operator):
+    """选中该对象"""
+    bl_idname = 'curve_hair.select_object'
+    bl_label = '选中对象'
+
+    name: bpy.props.StringProperty(default='')
+
+    def execute(self, context):
+        ob = bpy.data.objects.get(self.name)
+        if ob is None:
+            return {'CANCELLED'}
+        if not context.mode == 'OBJECT':
+            try:
+                bpy.ops.object.mode_set(mode='OBJECT')
+            except Exception:
+                pass
+        for o in context.selected_objects:
+            o.select_set(False)
+        ob.select_set(True)
+        context.view_layer.objects.active = ob
+        return {'FINISHED'}
+
+
+class CH_OT_object_toggle_visible(bpy.types.Operator):
+    """切换对象显隐"""
+    bl_idname = 'curve_hair.object_toggle_visible'
+    bl_label = '切换对象显隐'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    name: bpy.props.StringProperty(default='')
+
+    def execute(self, context):
+        ob = bpy.data.objects.get(self.name)
+        if ob is None:
+            return {'CANCELLED'}
+        on = bool(ob.hide_viewport or ob.hide_render)
+        try:
+            ob.hide_viewport = not on
+            ob.hide_render = not on
+        except Exception:
+            pass
+        return {'FINISHED'}
+
+
+def draw_outliner(layout, context):
+    """大纲主体：工具条 → 视图模式 → 分组行（含组内对象）→ 轮廓集合 → 迁移按钮。"""
+    sc = context.scene
+    flt = sc.get(FILTER_KEY, '')
+
+    # ---- 视图模式
+    box = layout.box()
+    box.label(text='视图', icon='RESTRICT_VIEW_OFF')
+    row = box.row(align=True)
+    cur = sc.get(VIEW_MODE_KEY, 'BOTH')
+    for k, lab, _d in HS.VIEW_MODES:
+        op = row.operator('curve_hair.view_mode', text=lab, depress=(cur == k))
+        op.mode = k
+
+    # ---- 工具条
+    row = layout.row(align=True)
+    row.operator('curve_hair.group_add', text='新建分组', icon='ADD')
+    op = row.operator('curve_hair.migrate_selected', text='迁移选中', icon='IMPORT')
+    op.group = ''
+    row.operator('curve_hair.move_to_profiles', text='', icon='MOD_CURVE')
+
+    # ---- 过滤
+    layout.prop(sc, f'["{FILTER_KEY}"]', text='', icon='VIEWZOOM') \
+        if False else None
+    r = layout.row(align=True)
+    r.prop(sc, FILTER_KEY, text='', icon='VIEWZOOM')
+
+    # ---- 分组列表
+    groups = HS.group_collections()
+    shown = 0
+    col = layout.column(align=True)
+    for g in groups:
+        if not _draw_group_row(col, context, g, flt):
+            continue
+        shown += 1
+        if not is_expanded(g.name):
+            continue
+        objs = sorted(g.objects, key=lambda o: (HS.object_type(o) or '', o.name))
+        for ob in objs:
+            if _matches_filter(ob.name, flt):
+                _draw_object_row(col, context, ob, g.name)
+
+    if not groups:
+        layout.label(text='还没有分组，点「新建分组」开始', icon='INFO')
+
+    # ---- 轮廓集合（统一一个，永不显示）
+    pc = HS.profiles_collection(create=False)
+    if pc is not None and len(pc.objects):
+        layout.separator()
+        row = layout.row(align=True)
+        row.label(text=f'{HS.PROFILES_COLL_NAME}（永不显示）', icon='MOD_CURVE')
+        row.label(text=f'{len(pc.objects)} 个')
+
+    # ---- 底部统计
+    layout.separator()
+    n_curve = n_mesh = 0
+    for g in groups:
+        for ob in g.objects:
+            t = HS.object_type(ob)
+            if t == HS.T_CURVE:
+                n_curve += 1
+            elif t == HS.T_MESH:
+                n_mesh += 1
+    f = layout.row()
+    f.active = False
+    f.label(text=f'{len(groups)} 个分组 · {n_curve} 条曲线 · {n_mesh} 个网格')
+
+
+# ---------------------------------------------------------------- 面板
+
+class CH_PT_sets(bpy.types.Panel):
+    """发型集合大纲（N 面板常驻）"""
+    bl_idname = 'CH_PT_sets'
+    bl_label = '发型集合'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = '曲线头发'
+    bl_order = -1
+
+    def draw(self, context):
+        draw_outliner(self.layout, context)
+
+
+class CH_OT_outliner_popup(bpy.types.Operator):
+    """打开发型集合大纲（弹窗）"""
+    bl_idname = 'curve_hair.outliner_popup'
+    bl_label = '发型集合大纲'
+    bl_description = '打开发型集合大纲：分组管理、显隐、迁移'
+
+    @classmethod
+    def poll(cls, context):
+        return context.area is not None and context.area.type == 'VIEW_3D'
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_popup(self, width=380)
+
+    def draw(self, context):
+        draw_outliner(self.layout, context)
+
+    def execute(self, context):
+        return {'FINISHED'}
+
+
+classes = (
+    CH_OT_group_add,
+    CH_OT_group_remove,
+    CH_OT_group_rename,
+    CH_OT_group_toggle_visible,
+    CH_OT_group_toggle_expand,
+    CH_OT_group_color,
+    CH_OT_move_to_group,
+    CH_OT_move_to_profiles,
+    CH_OT_migrate_selected,
+    CH_OT_view_mode,
+    CH_OT_select_object,
+    CH_OT_object_toggle_visible,
+    CH_OT_outliner_popup,
+    CH_PT_sets,
+)
+
+
+def register():
+    sc = bpy.types.Scene
+    setattr(sc, VIEW_MODE_KEY, bpy.props.EnumProperty(
+        name='视图模式', items=HS.VIEW_MODES, default='BOTH',
+        get=_view_mode_get, set=_view_mode_set))
+    setattr(sc, FILTER_KEY, bpy.props.StringProperty(
+        name='过滤', default='', get=_filter_get, set=_filter_set))
+    for c in classes:
+        bpy.utils.register_class(c)
+
+
+def unregister():
+    for c in reversed(classes):
+        bpy.utils.unregister_class(c)
+    sc = bpy.types.Scene
+    for key in (VIEW_MODE_KEY, FILTER_KEY):
+        try:
+            delattr(sc, key)
+        except Exception:
+            pass

@@ -1,0 +1,56 @@
+===== 单条4点
+PASS 单条4点 · 算子 FINISHED {'FINISHED'}
+  网格 hair_mesh: 顶点 16, 组数 4
+  组名: ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']
+PASS 单条4点 · 命名规则 splineN_M 实际 ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']… 期望 ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']…
+  顶点归属: {1: 16}
+  各组顶点数: [4, 4, 4, 4]
+PASS 单条4点 · 每个顶点恰好属于 1 个组 {1: 16}
+PASS 单条4点 · 每组都有顶点（无空组） [4, 4, 4, 4]
+PASS 单条4点 · 各组顶点数相等（分布均匀） [4, 4, 4, 4]
+===== 单条6点
+PASS 单条6点 · 算子 FINISHED {'FINISHED'}
+  网格 hair_mesh: 顶点 24, 组数 6
+  组名: ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4', 'spline1_5', 'spline1_6']
+PASS 单条6点 · 命名规则 splineN_M 实际 ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']… 期望 ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']…
+  顶点归属: {1: 24}
+  各组顶点数: [4, 4, 4, 4, 4, 4]
+PASS 单条6点 · 每个顶点恰好属于 1 个组 {1: 24}
+PASS 单条6点 · 每组都有顶点（无空组） [4, 4, 4, 4, 4, 4]
+PASS 单条6点 · 各组顶点数相等（分布均匀） [4, 4, 4, 4, 4, 4]
+===== 4+2 两条spline
+PASS 4+2 两条spline · 算子 FINISHED {'FINISHED'}
+  网格 hair_mesh: 顶点 24, 组数 6
+  组名: ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4', 'spline2_1', 'spline2_2']
+PASS 4+2 两条spline · 命名规则 splineN_M 实际 ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']… 期望 ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']…
+  顶点归属: {1: 24}
+  各组顶点数: [4, 4, 4, 4, 4, 4]
+PASS 4+2 两条spline · 每个顶点恰好属于 1 个组 {1: 24}
+PASS 4+2 两条spline · 每组都有顶点（无空组） [4, 4, 4, 4, 4, 4]
+PASS 4+2 两条spline · 各组顶点数相等（分布均匀） [4, 4, 4, 4, 4, 4]
+===== 单条4点+镜像
+PASS 单条4点+镜像 · 算子 FINISHED {'FINISHED'}
+  网格 hair_mesh: 顶点 32, 组数 4
+  组名: ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']
+PASS 单条4点+镜像 · 命名规则 splineN_M 实际 ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']… 期望 ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']…
+  顶点归属: {1: 32}
+  各组顶点数: [8, 8, 8, 8]
+PASS 单条4点+镜像 · 每个顶点恰好属于 1 个组 {1: 32}
+PASS 单条4点+镜像 · 每组都有顶点（无空组） [8, 8, 8, 8]
+PASS 单条4点+镜像 · 各组顶点数相等（分布均匀） [8, 8, 8, 8]
+===== 单条4点+镜像+细分
+PASS 单条4点+镜像+细分 · 算子 FINISHED {'FINISHED'}
+  网格 hair_mesh: 顶点 32, 组数 4
+  组名: ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']
+PASS 单条4点+镜像+细分 · 细分时也建组（细分搬到对象上） 实际 ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']… 期望 ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']…
+PASS 单条4点+镜像+细分 · 网格上保留细分修改器 [('Subsurf', 'SUBSURF')]
+PASS 单条4点+镜像+细分 · 细分参数一致（levels） 1
+PASS 单条4点+镜像+细分 · 网格没有残留镜像/几何节点修改器 ['SUBSURF']
+PASS 单条4点+镜像+细分 · 命名规则 splineN_M 实际 ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']… 期望 ['spline1_1', 'spline1_2', 'spline1_3', 'spline1_4']…
+  顶点归属: {1: 32}
+  各组顶点数: [8, 8, 8, 8]
+PASS 单条4点+镜像+细分 · 每个顶点恰好属于 1 个组 {1: 32}
+PASS 单条4点+镜像+细分 · 每组都有顶点（无空组） [8, 8, 8, 8]
+PASS 单条4点+镜像+细分 · 各组顶点数相等（分布均匀） [8, 8, 8, 8]
+
+RESULT 29 passed, 0 failed

@@ -25,12 +25,14 @@ from . import tube2
 from . import marks
 from . import hair
 from . import panel
+from . import hair_sets
+from . import hair_outliner
 from . import reload as hotreload
 
 # 注意：hotreload 放最后 —— 它的 unregister 只摘自己，不会误伤别的模块；
 # 真正的重载顺序由 hotreload.MODULE_ORDER 控制。
 _modules = (items, profiles, profile_frame, tube2, marks, hair, panel,
-            hotreload)
+            hair_sets, hair_outliner, hotreload)
 
 
 def register():
