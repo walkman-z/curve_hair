@@ -326,89 +326,6 @@ class CH_OT_move_to_profiles(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class CH_OT_migrate_selected(bpy.types.Operator):
-    """收纳：把选中的曲线和网格收进分组（曲线的轮廓另进轮廓集合）"""
-    bl_idname = 'curve_hair.migrate_selected'
-    bl_label = '迁移选中曲线到分组'
-    bl_options = {'REGISTER', 'UNDO'}
-
-    group: bpy.props.StringProperty(default='')
-    # v0.51.0：在 invoke 时把选中的对象名记下来。
-    # 弹窗关闭后 context.selected_objects 可能已丢失（尤其 EXEC 路径），
-    # execute 里重新取会得到空列表 → 报「没有可收纳的对象」。
-    targets: bpy.props.StringProperty(default='')
-
-    def invoke(self, context, event):
-        objs = HS.migratable_objects(context)
-        if not objs:
-            self.report({'WARNING'}, '先选中要收纳的曲线或网格')
-            return {'CANCELLED'}
-        self.targets = json.dumps([o.name for o in objs])
-        return context.window_manager.invoke_props_dialog(self, width=340)
-
-    def _targets(self, context):
-        """要收纳的对象：优先用 invoke 时记下的名字。"""
-        names = []
-        if self.targets:
-            try:
-                names = json.loads(self.targets)
-            except Exception:
-                names = []
-        if not names:
-            names = [o.name for o in HS.migratable_objects(context)]
-        return [bpy.data.objects[n] for n in names
-                if n in bpy.data.objects
-                and bpy.data.objects[n].type in {'CURVE', 'MESH'}]
-
-    def draw(self, context):
-        layout = self.layout
-        objs = self._targets(context)
-        n_curve = sum(1 for o in objs if o.type == 'CURVE')
-        n_mesh = sum(1 for o in objs if o.type == 'MESH')
-        row = layout.row()
-        if n_curve:
-            row.label(text=f'{n_curve} 条曲线', icon='CURVE_DATA')
-        if n_mesh:
-            row.label(text=f'{n_mesh} 个网格', icon='MESH_DATA')
-        if n_curve:
-            layout.label(text='（曲线的轮廓会进轮廓集合，烘焙网格会跟同组）',
-                         icon='INFO')
-        layout.separator()
-        layout.prop(self, 'group', text='目标分组')
-
-    def execute(self, context):
-        name = (self.group or '').strip()
-        if not name:
-            self.report({'WARNING'}, '请指定目标分组')
-            return {'CANCELLED'}
-        HS.ensure_group(name)
-        objs = self._targets(context)
-        if not objs:
-            self.report({'WARNING'}, '没有可收纳的对象（选中丢失，请重新选择）')
-            return {'CANCELLED'}
-        results = {}
-        for ob in objs:
-            r = HS.migrate_object(ob, name)
-            if r:
-                results[ob.name] = r
-        if not results:
-            self.report({'WARNING'}, '没有可收纳的对象')
-            return {'CANCELLED'}
-        nc = sum(1 for r in results.values() if r['curve'])
-        nm = sum(1 for r in results.values() if r['mesh'])
-        np_ = sum(1 for r in results.values() if r['profile'])
-        parts = []
-        if nc:
-            parts.append(f'{nc} 条曲线')
-        if nm:
-            parts.append(f'{nm} 个网格')
-        if np_:
-            parts.append(f'{np_} 个轮廓')
-        self.report({'INFO'},
-                    f'已收纳 {"、".join(parts)} →「{name}」')
-        return {'FINISHED'}
-
-
 class CH_OT_view_mode(bpy.types.Operator):
     """切换视图模式：全部 / 只看网格 / 只看曲线"""
     bl_idname = 'curve_hair.view_mode'
@@ -565,9 +482,9 @@ def draw_outliner(layout, context):
     # ---- 工具条
     row = layout.row(align=True)
     row.operator('curve_hair.group_add', text='新建分组', icon='ADD')
-    op = row.operator('curve_hair.migrate_selected', text='收纳选中', icon='IMPORT')
-    op.group = ''
     row.operator('curve_hair.move_to_profiles', text='', icon='MOD_CURVE')
+    # v0.52.0：去掉「收纳选中」按钮 —— 收纳统一走组行的收纳图标
+    # （选中对象后点目标分组行右侧的 IMPORT 图标）
 
     # 还没有默认分组时，提供一个一键初始化入口
     if HS.missing_default_groups():
@@ -668,7 +585,6 @@ classes = (
     CH_OT_group_color,
     CH_OT_move_to_group,
     CH_OT_move_to_profiles,
-    CH_OT_migrate_selected,
     CH_OT_view_mode,
     CH_OT_select_object,
     CH_OT_object_toggle_visible,

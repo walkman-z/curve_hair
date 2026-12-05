@@ -156,7 +156,7 @@ def main():
     bpy.ops.object.select_all(action='DESELECT')
     c3.select_set(True)
     bpy.context.view_layer.objects.active = c3
-    res = bpy.ops.curve_hair.migrate_selected('EXEC_DEFAULT', group='后发')
+    res = bpy.ops.curve_hair.move_to_group('EXEC_DEFAULT', group='后发')
     check('迁移算子 FINISHED', res == {'FINISHED'}, str(res))
 
     check('迁移：曲线进分组', HS.group_of_object(c3) == '后发',
@@ -266,7 +266,7 @@ def main():
     bpy.ops.object.select_all(action='DESELECT')
     standalone.select_set(True)
     bpy.context.view_layer.objects.active = standalone
-    res = bpy.ops.curve_hair.migrate_selected('EXEC_DEFAULT', group='网格组')
+    res = bpy.ops.curve_hair.move_to_group('EXEC_DEFAULT', group='网格组')
     check('网格收纳 FINISHED', res == {'FINISHED'}, str(res))
     check('网格进分组', HS.group_of_object(standalone) == '网格组',
           str(HS.group_of_object(standalone)))
@@ -282,7 +282,7 @@ def main():
     c5.select_set(True)
     m5.select_set(True)
     bpy.context.view_layer.objects.active = c5
-    res = bpy.ops.curve_hair.migrate_selected('EXEC_DEFAULT', group='混合组')
+    res = bpy.ops.curve_hair.move_to_group('EXEC_DEFAULT', group='混合组')
     check('混合收纳 FINISHED', res == {'FINISHED'}, str(res))
     check('曲线进分组', HS.group_of_object(c5) == '混合组')
     check('网格也进同一个组', HS.group_of_object(m5) == '混合组',
@@ -298,7 +298,7 @@ def main():
     before = HS.migratable_objects(bpy.context)
     check('轮廓不在可收纳列表里', prof2 not in before,
           f'{len(before)} 个可收纳')
-    res = bpy.ops.curve_hair.migrate_selected('EXEC_DEFAULT', group='混合组')
+    res = bpy.ops.curve_hair.move_to_group('EXEC_DEFAULT', group='混合组')
     check('只选轮廓时收纳被拒绝', res == {'CANCELLED'}, str(res))
 
     # ============ 15) 收纳时解绑原集合 + 网格回退匹配

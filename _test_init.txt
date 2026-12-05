@@ -1,0 +1,44 @@
+PASS 初始状态一个分组都没有 []
+缺失的分组: ['hair_front', 'hair_side', 'hair_back', 'hair_detail', 'hair_inside']
+PASS 全部缺失 ['hair_front', 'hair_side', 'hair_back', 'hair_detail', 'hair_inside']
+PASS poll 通过（可执行） 
+
+初始化: 新建 ['hair_front', 'hair_side', 'hair_back', 'hair_detail', 'hair_inside'] | 已存在 []
+PASS 创建了全部 ['hair_front', 'hair_side', 'hair_back', 'hair_detail', 'hair_inside']
+PASS 没有已存在的 []
+当前分组: ['hair_back', 'hair_detail', 'hair_front', 'hair_inside', 'hair_side']
+PASS 分组名完全正确 ['hair_back', 'hair_detail', 'hair_front', 'hair_inside', 'hair_side'] vs ['hair_back', 'hair_detail', 'hair_front', 'hair_inside', 'hair_side']
+PASS 根集合存在 
+PASS 「hair_front」集合存在 hair_front
+PASS 「hair_front」真名带 HC_ 前缀 HC_hair_front
+PASS 「hair_front」在根集合下 HC_hair_front
+PASS 「hair_side」集合存在 hair_side
+PASS 「hair_side」真名带 HC_ 前缀 HC_hair_side
+PASS 「hair_side」在根集合下 HC_hair_side
+PASS 「hair_back」集合存在 hair_back
+PASS 「hair_back」真名带 HC_ 前缀 HC_hair_back
+PASS 「hair_back」在根集合下 HC_hair_back
+PASS 「hair_detail」集合存在 hair_detail
+PASS 「hair_detail」真名带 HC_ 前缀 HC_hair_detail
+PASS 「hair_detail」在根集合下 HC_hair_detail
+PASS 「hair_inside」集合存在 hair_inside
+PASS 「hair_inside」真名带 HC_ 前缀 HC_hair_inside
+PASS 「hair_inside」在根集合下 HC_hair_inside
+PASS 全部齐后 poll 失败 
+PASS missing 为空 
+PASS 算子不可执行 
+
+删掉两个后: ['hair_back', 'hair_front', 'hair_inside']
+PASS 剩 3 个 ['hair_back', 'hair_front', 'hair_inside']
+PASS missing 是那两个 ['hair_side', 'hair_detail']
+PASS 包含 hair_inside ('hair_front', 'hair_side', 'hair_back', 'hair_detail', 'hair_inside')
+PASS poll 重新通过 
+补建: 新建 ['hair_side', 'hair_detail'] | 跳过 ['hair_front', 'hair_back', 'hair_inside']
+PASS 只补建 2 个 ['hair_side', 'hair_detail']
+PASS 跳过已有的 ['hair_front', 'hair_back', 'hair_inside']
+PASS 又齐了 ['hair_back', 'hair_detail', 'hair_front', 'hair_inside', 'hair_side']
+
+hair_front 里的对象: ['gc_test']
+PASS 重建别的组不影响已有组的成员 ['gc_test']
+
+RESULT 33 passed, 0 failed
