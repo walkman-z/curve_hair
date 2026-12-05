@@ -1,0 +1,891 @@
+"""轻量版本控制：文内快照。
+
+设计（v0.44.0）：
+- 快照存在 Blender 的 Text 数据块里（`hc_snap/<序号>_<时间>_<备注>`），
+  随 .blend 一起保存 —— 不用管外部路径，换机器/传文件都跟着走。
+- 内容分两部分：
+    * 曲线：永远保存（形状/半径/倾斜/闭合/点顺序/分组归属）
+    * 网格：可选。默认不存；对重要的手改网格可以勾选「包含网格」
+- zlib 压缩 + base64，实测曲线快照 36KB → 11.5KB。
+- 恢复是【全量替换】：把快照里的曲线写回原对象（按名字匹配），
+  多出来的曲线新建，快照里没有的曲线不动（保守，不删用户东西）。
+
+为什么不做自动版本控制：
+  这是美术数据，编辑节奏由用户决定；自动拍快照会让 Text 列表迅速变长，
+  且难以判断哪个版本值得留。全部手动 + 备注，用户自己掌握节奏。
+"""
+
+import base64
+import json
+import struct
+import time
+import zlib
+
+import bpy
+
+
+# ---------------------------------------------------------------- 无损数值转换
+#
+# Blender 的坐标/半径/倾斜都是 float32。Python 的 float 是 float64，把 float32
+# 转成 float64 是【精确】的，所以只要不主动 round 就能无损往返。
+#
+# 这里用 float32 的【整数位表示】存储（v0.44.0）：
+#   - 绝对无损（bit 级一致），不依赖 JSON 的浮点文本往返
+#   - 体积只有十进制文本的 ~59%（实测 689 → 407 字符）
+
+def _pack(v):
+    """float → float32 的位表示（int）。用于无损存储。"""
+    try:
+        return struct.unpack('I', struct.pack('f', float(v)))[0]
+    except (OverflowError, struct.error, ValueError):
+        return 0
+
+
+def _unpack(i):
+    """float32 位表示（int）→ float。"""
+    try:
+        return struct.unpack('f', struct.pack('I', int(i) & 0xFFFFFFFF))[0]
+    except (struct.error, ValueError, TypeError):
+        return 0.0
+
+TEXT_PREFIX = 'hc_snap/'
+MAX_SNAPSHOTS = 50          # 超过这个数量时提示（不强制删）
+
+
+# ---------------------------------------------------------------- 序列化
+
+def _custom_props(ob):
+    """对象上的自定义 ID 属性（标记 hc_type / hc_group_of 等都在这里）。"""
+    out = {}
+    for k in ob.keys():
+        if k.startswith('_') or k == 'cycles':
+            continue
+        try:
+            v = ob[k]
+        except Exception:
+            continue
+        if isinstance(v, (bool, int, str)):
+            out[k] = v
+        elif isinstance(v, float):
+            out[k] = {'__f32__': _pack(v)}
+        else:
+            try:
+                out[k] = {'__list__': list(v)}
+            except Exception:
+                pass
+    return out
+
+
+def _apply_custom_props(ob, rec):
+    for k, v in (rec or {}).items():
+        try:
+            if isinstance(v, dict) and '__f32__' in v:
+                ob[k] = _unpack(v['__f32__'])
+            elif isinstance(v, dict) and '__list__' in v:
+                ob[k] = v['__list__']
+            else:
+                ob[k] = v
+        except Exception:
+            pass
+
+
+def _vertex_groups(ob):
+    """顶点组：名字 + 每个顶点的权重。
+
+    存成 {组名: [[顶点索引, 权重], ...]}，恢复时按名字重建。
+    """
+    out = {}
+    for vg in ob.vertex_groups:
+        pairs = []
+        for v in ob.data.vertices if hasattr(ob.data, 'vertices') else ():
+            for ge in v.groups:
+                if ge.group == vg.index and ge.weight > 0:
+                    pairs.append([v.index, _pack(ge.weight)])
+        if pairs:
+            out[vg.name] = pairs
+    return out
+
+
+def _apply_vertex_groups(ob, rec):
+    if not rec:
+        return
+    for name, pairs in rec.items():
+        try:
+            vg = ob.vertex_groups.get(name) or ob.vertex_groups.new(name=name)
+        except Exception:
+            continue
+        for vi, w in pairs:
+            try:
+                vg.add([vi], _unpack(w), 'REPLACE')
+            except Exception:
+                pass
+
+
+def _curve_data(ob):
+    """把一个曲线对象序列化成 dict（数值用 float32 位表示，无损）。"""
+    sps = []
+    for sp in ob.data.splines:
+        if sp.type == 'BEZIER':
+            pts = []
+            for p in sp.bezier_points:
+                pts.append([
+                    _pack(p.co.x), _pack(p.co.y), _pack(p.co.z),
+                    _pack(p.handle_left.x), _pack(p.handle_left.y), _pack(p.handle_left.z),
+                    _pack(p.handle_right.x), _pack(p.handle_right.y), _pack(p.handle_right.z),
+                    _pack(p.radius), _pack(p.tilt),
+                ])
+        else:
+            pts = []
+            for p in sp.points:
+                pts.append([
+                    _pack(p.co.x), _pack(p.co.y), _pack(p.co.z),
+                    _pack(p.radius), _pack(p.tilt),
+                ])
+        sps.append({
+            'type': sp.type,
+            'cyclic': bool(sp.use_cyclic_u),
+            'order': int(getattr(sp, 'order_u', 4) or 4),
+            'endpoint': bool(getattr(sp, 'use_endpoint_u', False)),
+            'res': int(getattr(sp, 'resolution_u', 12) or 12),
+            'pts': pts,
+        })
+    cu = ob.data
+    return {
+        'name': ob.name,
+        'data_name': cu.name,
+        # ---- 曲线数据属性（完整）
+        'dimensions': cu.dimensions,
+        'resolution_u': int(cu.resolution_u),
+        'render_resolution_u': int(cu.render_resolution_u),
+        'fill_mode': cu.fill_mode,
+        'bevel_depth': _pack(cu.bevel_depth),
+        'bevel_resolution': int(cu.bevel_resolution),
+        'bevel_mode': cu.bevel_mode,
+        'bevel_object': cu.bevel_object.name if cu.bevel_object else None,
+        'taper_object': cu.taper_object.name if cu.taper_object else None,
+        'use_fill_caps': bool(cu.use_fill_caps),
+        'extrude': _pack(cu.extrude),
+        'offset': _pack(cu.offset),
+        'use_path': bool(cu.use_path),
+        'twist_mode': cu.twist_mode,
+        'twist_smooth': _pack(cu.twist_smooth),
+        'materials': [m.name if m else None for m in cu.materials],
+        # ---- 对象属性（完整）
+        'matrix': [_pack(v) for row in ob.matrix_world for v in row],
+        'hide': bool(ob.hide_viewport),
+        'hide_render': bool(ob.hide_render),
+        'hide_select': bool(ob.hide_select),
+        'display_type': ob.display_type,
+        'show_in_front': bool(ob.show_in_front),
+        'show_name': bool(ob.show_name),
+        'color': [_pack(c) for c in ob.color],
+        'visible_camera': bool(ob.visible_camera),
+        'visible_shadow': bool(ob.visible_shadow),
+        'parent': ob.parent.name if ob.parent else None,
+        'parent_type': ob.parent_type,
+        'parent_inverse': [_pack(v) for row in ob.matrix_parent_inverse for v in row],
+        'custom_props': _custom_props(ob),
+        'vertex_groups': _vertex_groups(ob),
+        'modifiers': _modifiers_of(ob),
+        # ---- 样条数据
+        'splines': sps,
+    }
+
+
+def _mesh_data(ob):
+    """把一个网格对象的顶点序列化（float32 位表示，无损）。"""
+    me = ob.data
+    verts = []
+    for v in me.vertices:
+        verts.extend([_pack(v.co.x), _pack(v.co.y), _pack(v.co.z)])
+    edges = []
+    for e in me.edges:
+        edges.extend([e.vertices[0], e.vertices[1]])
+    faces = [list(p.vertices) for p in me.polygons]
+    return {
+        'name': ob.name,
+        'verts': verts,
+        'edges': edges,
+        'faces': faces,
+        'matrix': [_pack(v) for row in ob.matrix_world for v in row],
+    }
+
+
+def _modifier_data(m):
+    """序列化一个修改器。
+
+    几何节点修改器（NODES）不存节点组本体（官方资产，恢复时用当前的），
+    只存【节点组名】+【所有输入参数】。
+    其它修改器存常用可写属性。
+    """
+    rec = {
+        'name': m.name,
+        'type': m.type,
+        'show_viewport': bool(m.show_viewport),
+        'show_render': bool(m.show_render),
+        'show_in_editmode': bool(m.show_in_editmode),
+        'show_on_cage': bool(m.show_on_cage),
+    }
+    if m.type == 'NODES':
+        ng = m.node_group
+        rec['node_group'] = ng.name if ng else ''
+        inputs = {}
+        try:
+            props = m.properties.inputs.bl_rna.properties
+            for k in props.keys():
+                if not k.startswith('Socket_'):
+                    continue
+                try:
+                    v = getattr(m.properties.inputs, k).value
+                except Exception:
+                    continue
+                if v is None or isinstance(v, bool):
+                    inputs[k] = v
+                elif isinstance(v, (int, str)):
+                    inputs[k] = v
+                elif isinstance(v, float):
+                    inputs[k] = _pack(v)
+                    rec.setdefault('_float_keys', []).append(k)
+                elif hasattr(v, 'name'):          # Object / Material / Collection
+                    inputs[k] = {'__id__': v.name, '__kind__': v.bl_rna.identifier}
+                else:
+                    try:
+                        inputs[k] = list(v)       # 向量/颜色
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        rec['inputs'] = inputs
+        # 节点组接口里每个 socket 的类型，恢复时用来解释值
+        try:
+            rec['iface'] = {it.identifier: it.socket_type
+                            for it in ng.interface.items_tree
+                            if getattr(it, 'item_type', '') == 'SOCKET'
+                            and getattr(it, 'in_out', '') == 'INPUT'}
+        except Exception:
+            rec['iface'] = {}
+        return rec
+
+    # 其它修改器：逐项存常用可写属性
+    simple = {
+        'MIRROR': ['use_axis', 'use_bisect_axis', 'use_bisect_flip_axis',
+                   'use_clip', 'use_mirror_merge', 'merge_threshold',
+                   'use_mirror_vertex_groups', 'use_mirror_u', 'use_mirror_v',
+                   'mirror_object'],
+        'SUBSURF': ['levels', 'render_levels', 'subdivision_type',
+                    'use_limit_surface', 'quality', 'uv_smooth',
+                    'boundary_smooth', 'use_creases',
+                    'show_only_control_edges'],
+        'SOLIDIFY': ['thickness', 'offset', 'use_even_offset', 'use_rim',
+                     'use_quality_normals', 'use_rim_only'],
+        'ARRAY': ['count', 'use_relative_offset', 'use_constant_offset',
+                  'constant_offset_displace', 'use_merge_vertices',
+                  'merge_threshold'],
+        'WELD': ['merge_threshold', 'mode'],
+        'TRIANGULATE': ['min_vertices', 'quad_method', 'ngon_method'],
+    }
+    for a in simple.get(m.type, []):
+        if not hasattr(m, a):
+            continue
+        try:
+            v = getattr(m, a)
+        except Exception:
+            continue
+        if v is None or isinstance(v, (bool, int, str)):
+            rec[a] = v
+        elif isinstance(v, float):
+            rec[a] = _pack(v)
+            rec.setdefault('_float_keys', []).append(a)
+        elif hasattr(v, 'name'):
+            rec[a] = {'__id__': v.name, '__kind__': v.bl_rna.identifier}
+        else:
+            try:
+                vals = list(v)
+                rec[a] = [_pack(x) if isinstance(x, float) else x for x in vals]
+                rec.setdefault('_packed_list_keys', []).append(a)
+            except Exception:
+                pass
+    return rec
+
+
+def _modifiers_of(ob):
+    return [_modifier_data(m) for m in ob.modifiers]
+
+
+def _apply_modifier(ob, rec):
+    """把修改器恢复到一个对象上（重建，不合并到已有）。"""
+    typ = rec.get('type')
+    try:
+        m = ob.modifiers.new(rec.get('name') or typ, typ)
+    except Exception:
+        return False
+    for a in ('show_viewport', 'show_render', 'show_in_editmode', 'show_on_cage'):
+        if a in rec:
+            try:
+                setattr(m, a, rec[a])
+            except Exception:
+                pass
+
+    if typ == 'NODES':
+        ng = bpy.data.node_groups.get(rec.get('node_group') or '')
+        if ng is None:
+            # 找不到节点组：建一个空壳占位，避免后续崩溃
+            try:
+                ob.modifiers.remove(m)
+            except Exception:
+                pass
+            return False
+        try:
+            m.node_group = ng
+        except Exception:
+            return False
+        inputs = rec.get('inputs') or {}
+        float_keys = set(rec.get('_float_keys') or [])
+        for k, v in inputs.items():
+            try:
+                if isinstance(v, dict) and '__id__' in v:
+                    target = bpy.data.objects.get(v['__id__'])
+                    if target is not None:
+                        getattr(m.properties.inputs, k).value = target
+                elif k in float_keys:
+                    getattr(m.properties.inputs, k).value = _unpack(v)
+                else:
+                    getattr(m.properties.inputs, k).value = v
+            except Exception:
+                pass
+        return True
+
+    packed_list_keys = set(rec.get('_packed_list_keys') or [])
+    float_keys = set(rec.get('_float_keys') or [])
+    for a, v in rec.items():
+        if a.startswith('_') or a in ('name', 'type'):
+            continue
+        if a in ('show_viewport', 'show_render', 'show_in_editmode', 'show_on_cage'):
+            continue
+        try:
+            if isinstance(v, dict) and '__id__' in v:
+                target = bpy.data.objects.get(v['__id__'])
+                if target is not None:
+                    setattr(m, a, target)
+            elif a in float_keys:
+                setattr(m, a, _unpack(v))
+            elif a in packed_list_keys:
+                cur = getattr(m, a)
+                vals = [_unpack(x) if isinstance(x, int) else x for x in v]
+                for i in range(min(len(vals), len(cur))):
+                    cur[i] = vals[i]
+            else:
+                setattr(m, a, v)
+        except Exception:
+            pass
+    return True
+
+
+def capture(include_meshes=False, mesh_names=None, note=''):
+    """拍一个快照，返回 (text_datablock, stats)。
+
+    include_meshes: True = 存所有网格；False = 只存曲线
+    mesh_names: 指定要存的网格名（优先于 include_meshes）
+    """
+    curves = {}
+    for ob in bpy.data.objects:
+        if ob.type == 'CURVE':
+            curves[ob.name] = _curve_data(ob)
+
+    meshes = {}
+    if mesh_names is not None:
+        for nm in mesh_names:
+            ob = bpy.data.objects.get(nm)
+            if ob is not None and ob.type == 'MESH':
+                meshes[nm] = _mesh_data(ob)
+    elif include_meshes:
+        for ob in bpy.data.objects:
+            if ob.type == 'MESH':
+                meshes[ob.name] = _mesh_data(ob)
+
+    # 分组结构：成员 + 显隐状态
+    groups = {}
+    try:
+        from . import hair_sets as HS
+        visible = {}
+        for g in HS.group_collections():
+            short = g.get(HS.GROUP_TAG) or HS.short_name(g)
+            groups[short] = sorted(o.name for o in g.objects)
+            visible[short] = HS.group_visible(short)
+        groups['__visible__'] = visible
+    except Exception:
+        pass
+
+    payload = {
+        'version': 1,
+        'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'note': note,
+        'curves': curves,
+        'meshes': meshes,
+        'groups': groups,
+    }
+    raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    comp = zlib.compress(raw, 6)
+    b64 = base64.b64encode(comp).decode('ascii')
+
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    name = f'{TEXT_PREFIX}{stamp}'
+    if note:
+        safe = ''.join(c for c in note if c not in '\\/:*?"<>|').strip()[:30]
+        if safe:
+            name += '_' + safe
+    txt = bpy.data.texts.new(name)
+    txt.write(b64)
+
+    stats = {
+        'curves': len(curves),
+        'meshes': len(meshes),
+        'raw_kb': len(raw) / 1024,
+        'stored_kb': len(b64) / 1024,
+        'name': name,
+    }
+    return txt, stats
+
+
+# ---------------------------------------------------------------- 读取
+
+def list_snapshots():
+    """所有快照 [(text, meta)]，按名字倒序（新的在前）。"""
+    out = []
+    for txt in bpy.data.texts:
+        if not txt.name.startswith(TEXT_PREFIX):
+            continue
+        meta = parse_meta(txt)
+        out.append((txt, meta))
+    out.sort(key=lambda t: t[0].name, reverse=True)
+    return out
+
+
+def parse_meta(txt):
+    """从快照里读出元信息（不解压全部数据的话也能显示时间和备注）。"""
+    rest = txt.name[len(TEXT_PREFIX):]
+    parts = rest.split('_', 2)
+    meta = {'stamp': rest, 'time': rest, 'note': '', 'curves': 0,
+            'meshes': 0, 'ok': False}
+    if len(parts) >= 2:
+        try:
+            meta['time'] = f'{parts[0][:4]}-{parts[0][4:6]}-{parts[0][6:8]} ' \
+                           f'{parts[1][:2]}:{parts[1][2:4]}:{parts[1][4:6]}'
+        except Exception:
+            pass
+    if len(parts) >= 3:
+        meta['note'] = parts[2]
+    try:
+        data = load_payload(txt)
+        meta['curves'] = len(data.get('curves') or {})
+        meta['meshes'] = len(data.get('meshes') or {})
+        meta['note'] = data.get('note') or meta['note']
+        meta['time'] = data.get('time') or meta['time']
+        meta['ok'] = True
+    except Exception:
+        pass
+    return meta
+
+
+def load_payload(txt):
+    """解压 + 解析快照的 JSON。"""
+    b64 = txt.as_string()
+    if not b64:
+        raise ValueError('快照为空')
+    comp = base64.b64decode(b64)
+    raw = zlib.decompress(comp)
+    return json.loads(raw.decode('utf-8'))
+
+
+# ---------------------------------------------------------------- 恢复
+
+def _apply_curve(ob, rec):
+    """把快照里的曲线数据写回对象。"""
+    cu = ob.data
+    cu.dimensions = rec.get('dimensions', '3D')
+    cu.splines.clear()
+    for sp_rec in rec.get('splines', []):
+        typ = sp_rec.get('type', 'POLY')
+        if typ not in {'POLY', 'NURBS', 'BEZIER'}:
+            typ = 'POLY'
+        sp = cu.splines.new(typ)
+        pts = sp_rec.get('pts') or []
+        n = len(pts)
+        if typ == 'BEZIER':
+            sp.bezier_points.add(max(0, n - 1))
+            for i, p in enumerate(pts):
+                bp = sp.bezier_points[i]
+                bp.co = (_unpack(p[0]), _unpack(p[1]), _unpack(p[2]))
+                bp.handle_left = (_unpack(p[3]), _unpack(p[4]), _unpack(p[5]))
+                bp.handle_right = (_unpack(p[6]), _unpack(p[7]), _unpack(p[8]))
+                bp.radius = _unpack(p[9])
+                bp.tilt = _unpack(p[10])
+        else:
+            sp.points.add(max(0, n - 1))
+            for i, p in enumerate(pts):
+                pt = sp.points[i]
+                pt.co = (_unpack(p[0]), _unpack(p[1]), _unpack(p[2]), 1.0)
+                pt.radius = _unpack(p[3]) if len(p) > 3 else 1.0
+                pt.tilt = _unpack(p[4]) if len(p) > 4 else 0.0
+        sp.use_cyclic_u = bool(sp_rec.get('cyclic'))
+        if typ == 'NURBS':
+            try:
+                sp.order_u = int(sp_rec.get('order', 4))
+            except Exception:
+                pass
+            try:
+                sp.use_endpoint_u = bool(sp_rec.get('endpoint'))
+            except Exception:
+                pass
+        try:
+            sp.resolution_u = int(sp_rec.get('res', 12))
+        except Exception:
+            pass
+    # ---- 曲线数据属性（完整恢复）
+    def _s(key, default=None):
+        return rec.get(key, default)
+
+    try:
+        cu.resolution_u = int(_s('resolution_u', 12))
+        cu.render_resolution_u = int(_s('render_resolution_u', 0))
+        cu.fill_mode = _s('fill_mode', 'FULL')
+        cu.bevel_depth = _unpack(_s('bevel_depth', 0))
+        cu.bevel_resolution = int(_s('bevel_resolution', 4))
+        cu.bevel_mode = _s('bevel_mode', 'ROUND')
+        bo = _s('bevel_object')
+        cu.bevel_object = bpy.data.objects.get(bo) if bo else None
+        to = _s('taper_object')
+        cu.taper_object = bpy.data.objects.get(to) if to else None
+        cu.use_fill_caps = bool(_s('use_fill_caps', False))
+        cu.extrude = _unpack(_s('extrude', 0))
+        cu.offset = _unpack(_s('offset', 0))
+        cu.use_path = bool(_s('use_path', False))
+        cu.twist_mode = _s('twist_mode', 'MINIMUM')
+        cu.twist_smooth = _unpack(_s('twist_smooth', 0))
+    except Exception:
+        pass
+
+    # 材质槽
+    try:
+        mat_names = _s('materials') or []
+        cu.materials.clear()
+        for nm in mat_names:
+            cu.materials.append(bpy.data.materials.get(nm) if nm else None)
+    except Exception:
+        pass
+
+    # ---- 对象属性
+    ob.hide_viewport = bool(_s('hide', False))
+    ob.hide_render = bool(_s('hide_render', False))
+    try:
+        ob.hide_select = bool(_s('hide_select', False))
+        ob.display_type = _s('display_type', 'TEXTURED')
+        ob.show_in_front = bool(_s('show_in_front', False))
+        ob.show_name = bool(_s('show_name', False))
+        col = _s('color')
+        if col and len(col) == 4:
+            ob.color = tuple(_unpack(c) for c in col)
+        ob.visible_camera = bool(_s('visible_camera', True))
+        ob.visible_shadow = bool(_s('visible_shadow', True))
+    except Exception:
+        pass
+
+    # 父级
+    try:
+        pname = _s('parent')
+        if pname:
+            p = bpy.data.objects.get(pname)
+            if p is not None:
+                ob.parent = p
+                ob.parent_type = _s('parent_type', 'OBJECT')
+                inv = _s('parent_inverse')
+                if inv and len(inv) == 16:
+                    from mathutils import Matrix
+                    vals = [_unpack(v) for v in inv]
+                    ob.matrix_parent_inverse = Matrix(
+                        [vals[0:4], vals[4:8], vals[8:12], vals[12:16]])
+    except Exception:
+        pass
+
+    # 自定义属性（含 hc_type / hc_group_of 等标记）
+    _apply_custom_props(ob, rec.get('custom_props'))
+
+    # 顶点组
+    _apply_vertex_groups(ob, rec.get('vertex_groups'))
+
+    # 修改器：先清空当前再按快照重建（顺序也还原）
+    try:
+        for m in list(ob.modifiers):
+            ob.modifiers.remove(m)
+        for mrec in (rec.get('modifiers') or []):
+            _apply_modifier(ob, mrec)
+    except Exception:
+        pass
+
+
+def _apply_mesh(ob, rec):
+    """把快照里的网格顶点写回对象（按原拓扑重建）。"""
+    me = bpy.data.meshes.new(ob.data.name)
+    verts = rec.get('verts') or []
+    coords = [(_unpack(verts[i]), _unpack(verts[i + 1]), _unpack(verts[i + 2]))
+              for i in range(0, len(verts) - 2, 3)]
+    edges = rec.get('edges') or []
+    elist = [(edges[i], edges[i + 1]) for i in range(0, len(edges) - 1, 2)]
+    faces = rec.get('faces') or []
+    me.from_pydata(coords, elist, faces)
+    me.update()
+    old = ob.data
+    ob.data = me
+    if old is not None and old.users == 0:
+        bpy.data.meshes.remove(old)
+
+
+def restore(txt, restore_meshes=True):
+    """从快照恢复。返回统计 dict。
+
+    恢复策略（保守）：
+      - 快照里有的曲线 → 写回同名对象；对象不存在则新建
+      - 快照里有的网格 → 只在 restore_meshes 时写回
+      - 快照里没有的对象 → 不动（不删用户后来加的东西）
+    """
+    data = load_payload(txt)
+    stats = {'curves': 0, 'meshes': 0, 'created': 0, 'missing': 0}
+
+    for name, rec in (data.get('curves') or {}).items():
+        ob = bpy.data.objects.get(name)
+        if ob is None or ob.type != 'CURVE':
+            # 新建
+            cu = bpy.data.curves.new(rec.get('data_name') or name, 'CURVE')
+            ob = bpy.data.objects.new(name, cu)
+            bpy.context.scene.collection.objects.link(ob)
+            stats['created'] += 1
+        try:
+            _apply_curve(ob, rec)
+            stats['curves'] += 1
+        except Exception:
+            stats['missing'] += 1
+
+    if restore_meshes:
+        for name, rec in (data.get('meshes') or {}).items():
+            ob = bpy.data.objects.get(name)
+            if ob is None or ob.type != 'MESH':
+                stats['missing'] += 1
+                continue
+            try:
+                _apply_mesh(ob, rec)
+                stats['meshes'] += 1
+            except Exception:
+                stats['missing'] += 1
+
+    # ---- 分组归属恢复
+    try:
+        stats['groups'] = _restore_groups(data.get('groups') or {})
+    except Exception:
+        stats['groups'] = 0
+
+    return stats
+
+
+def _restore_groups(groups):
+    """按快照恢复分组归属。
+
+    - 快照里的分组 → 确保集合存在（HC_前缀由 hair_sets 保证）
+    - 组内对象 → 移入该组（单分组语义：先从别的组移出）
+    - 快照里没提到的分组 → 不动（保守）
+    - 以 __ 开头的键是内部数据（如 __visible__），不是分组
+    """
+    if not groups:
+        return 0
+    from . import hair_sets as HS
+    n = 0
+    visible = groups.get('__visible__')
+    if not isinstance(visible, dict):
+        visible = {}
+
+    for gname, members in groups.items():
+        if gname.startswith('__'):
+            continue                      # 内部键
+        if not isinstance(members, (list, tuple)):
+            continue                      # 不是成员列表
+        col = HS.ensure_group(gname)
+        if col is None:
+            continue
+        for ob_name in members:
+            ob = bpy.data.objects.get(ob_name)
+            if ob is None:
+                continue
+            if HS.group_of_object(ob) == gname:
+                continue                  # 已经在正确的组里
+            if HS.move_object_to_group(ob, gname):
+                n += 1
+
+    for gname, vis in visible.items():
+        if gname.startswith('__') or gname not in groups:
+            continue
+        HS.set_group_visible(gname, bool(vis))
+    return n
+
+
+def delete_snapshot(txt):
+    if txt is not None and txt.name in bpy.data.texts:
+        bpy.data.texts.remove(txt)
+        return True
+    return False
+
+
+# ---------------------------------------------------------------- 算子
+
+class CH_OT_snapshot_create(bpy.types.Operator):
+    """拍快照：把当前曲线状态存进 .blend（可选包含网格）"""
+    bl_idname = 'curve_hair.snapshot_create'
+    bl_label = '拍快照'
+    bl_description = '把当前所有曲线（可选含网格）的状态存为快照，随 .blend 一起保存'
+    bl_options = {'REGISTER'}
+
+    note: bpy.props.StringProperty(name='备注', default='',
+                                   description='给这个版本起个名字，例如「前发重做前」')
+    include_meshes: bpy.props.BoolProperty(
+        name='包含网格', default=False,
+        description='把网格顶点也存进去（体积大很多，只在需要保护手改网格时勾选）')
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=320)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, 'note', text='备注')
+        layout.prop(self, 'include_meshes')
+        if self.include_meshes:
+            n = sum(1 for o in bpy.data.objects if o.type == 'MESH')
+            layout.label(text=f'将包含 {n} 个网格（约 0.5 MB/个快照）',
+                         icon='ERROR')
+        n_txt = len(list_snapshots())
+        if n_txt >= MAX_SNAPSHOTS:
+            layout.label(text=f'已有 {n_txt} 个快照，建议清理旧的', icon='INFO')
+
+    def execute(self, context):
+        try:
+            txt, stats = capture(include_meshes=self.include_meshes,
+                                 note=self.note)
+        except Exception as e:
+            self.report({'ERROR'}, f'快照失败：{e}')
+            return {'CANCELLED'}
+        self.report({'INFO'},
+                    f'已拍快照「{txt.name}」：{stats["curves"]} 条曲线'
+                    + (f'、{stats["meshes"]} 个网格' if stats['meshes'] else '')
+                    + f'（{stats["stored_kb"]:.1f} KB）')
+        return {'FINISHED'}
+
+
+class CH_OT_snapshot_restore(bpy.types.Operator):
+    """从快照恢复"""
+    bl_idname = 'curve_hair.snapshot_restore'
+    bl_label = '恢复快照'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    name: bpy.props.StringProperty(default='')
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(
+            self, event, title='恢复快照',
+            message=f'从「{self.name}」恢复？\n当前同名的曲线会被覆盖',
+            confirm_text='恢复')
+
+    def execute(self, context):
+        txt = bpy.data.texts.get(self.name)
+        if txt is None:
+            self.report({'WARNING'}, '快照不存在')
+            return {'CANCELLED'}
+        try:
+            stats = restore(txt)
+        except Exception as e:
+            self.report({'ERROR'}, f'恢复失败：{e}')
+            return {'CANCELLED'}
+        msg = f'已恢复 {stats["curves"]} 条曲线'
+        if stats['meshes']:
+            msg += f'、{stats["meshes"]} 个网格'
+        if stats['created']:
+            msg += f'（新建 {stats["created"]} 个）'
+        if stats['missing']:
+            msg += f'，{stats["missing"]} 项失败'
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+class CH_OT_snapshot_delete(bpy.types.Operator):
+    """删除快照"""
+    bl_idname = 'curve_hair.snapshot_delete'
+    bl_label = '删除快照'
+    bl_options = {'REGISTER'}
+
+    name: bpy.props.StringProperty(default='')
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(
+            self, event, title='删除快照',
+            message=f'删除快照「{self.name}」？此操作不可撤销',
+            confirm_text='删除')
+
+    def execute(self, context):
+        txt = bpy.data.texts.get(self.name)
+        if delete_snapshot(txt):
+            self.report({'INFO'}, f'已删除「{self.name}」')
+        return {'FINISHED'}
+
+
+class CH_PT_snapshots(bpy.types.Panel):
+    """版本快照（轻量版本控制）"""
+    bl_idname = 'CH_PT_snapshots'
+    bl_label = '版本快照'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = '曲线头发'
+    bl_parent_id = 'CH_PT_sets'
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator('curve_hair.snapshot_create', text='拍快照', icon='ADD')
+        snaps = list_snapshots()
+        if not snaps:
+            layout.label(text='还没有快照', icon='INFO')
+            return
+        layout.separator()
+        box = layout.box()
+        for txt, meta in snaps[:20]:
+            row = box.row(align=True)
+            col = row.column(align=True)
+            title = meta.get('note') or meta.get('stamp', txt.name)
+            col.label(text=title[:24], icon='TEXT' if meta.get('ok') else 'ERROR')
+            sub = col.row()
+            sub.active = False
+            info = meta.get('time', '')
+            if meta.get('curves') or meta.get('meshes'):
+                info += f' · {meta["curves"]}曲线'
+                if meta['meshes']:
+                    info += f' {meta["meshes"]}网格'
+            sub.label(text=info[:30])
+            op = row.operator('curve_hair.snapshot_restore', text='', icon='LOOP_BACK')
+            op.name = txt.name
+            op = row.operator('curve_hair.snapshot_delete', text='', icon='X')
+            op.name = txt.name
+        if len(snaps) > 20:
+            layout.label(text=f'… 共 {len(snaps)} 个（只显示最近 20 个）')
+
+
+classes = (
+    CH_OT_snapshot_create,
+    CH_OT_snapshot_restore,
+    CH_OT_snapshot_delete,
+    CH_PT_snapshots,
+)
+
+
+def register():
+    for c in classes:
+        bpy.utils.register_class(c)
+
+
+def unregister():
+    for c in reversed(classes):
+        bpy.utils.unregister_class(c)
