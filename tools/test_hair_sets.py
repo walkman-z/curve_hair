@@ -393,6 +393,9 @@ def main():
           str([[x.name for x in o.users_collection] for o in (c7, prof7, m7)]))
 
     # ============ 17) 临时隐藏（H 键）的网格，只看网格时要能显示
+    # 先把视图模式复位：v0.54.0 起收纳会同步视图模式，若此刻停在 CURVE
+    # 模式，收纳网格时会立刻把它隐藏，本用例就测不到 H 隐藏的行为了。
+    HS.apply_view_mode('BOTH')
     HS.ensure_group('隐藏测试组')
     c8 = make_curve('hair.hid')
     me8 = bpy.data.meshes.new('hair.hid_mesh')
@@ -501,6 +504,93 @@ def main():
     check('全部：用户对象仍不受影响',
           user_mesh.hide_viewport is False and user_curve.hide_viewport is False)
 
+    # ============ 20) 新收纳的对象要跟随分组显隐 + 视图模式
+    HS.ensure_group('同步测试组')
+
+    def _mk_curve(nm):
+        cc = bpy.data.curves.new(nm, 'CURVE')
+        cc.dimensions = '3D'
+        ss = cc.splines.new('POLY')
+        ss.points.add(1)
+        for i in range(2):
+            ss.points[i].co = (0.3, 0, i * 0.5, 1)
+        oo = bpy.data.objects.new(nm, cc)
+        sc.collection.objects.link(oo)
+        return oo
+
+    def _mk_mesh(nm):
+        mm = bpy.data.meshes.new(nm)
+        mm.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+                       [(0, 1), (1, 2), (2, 0)], [])
+        mm.update()
+        oo = bpy.data.objects.new(nm, mm)
+        sc.collection.objects.link(oo)
+        return oo
+
+    # ---- a) 分组隐藏时收纳 → 新对象应立刻隐藏
+    HS.set_group_visible('同步测试组', False)
+    HS.apply_view_mode('BOTH')
+    ca = _mk_curve('sync.a')
+    HS.move_object_to_group(ca, '同步测试组')
+    P(f'\n[a] 分组隐藏时收纳: hide={ca.hide_viewport} hide_get={ca.hide_get()}')
+    check('隐藏分组里收纳的曲线立刻隐藏',
+          ca.hide_viewport is True or ca.hide_get() is True,
+          f'hide_viewport={ca.hide_viewport} hide_get={ca.hide_get()}')
+    HS.set_group_visible('同步测试组', True)
+
+    # ---- b) 只看网格模式时收纳曲线 → 曲线应隐藏
+    HS.apply_view_mode('MESH')
+    cb = _mk_curve('sync.b')
+    HS.move_object_to_group(cb, '同步测试组')
+    check('只看网格模式下收纳的曲线立刻隐藏', cb.hide_viewport is True,
+          str(cb.hide_viewport))
+
+    # ---- c) 只看网格模式时收纳网格 → 网格应显示
+    mb = _mk_mesh('sync.b_mesh')
+    HS.move_object_to_group(mb, '同步测试组')
+    check('只看网格模式下收纳的网格立刻显示', mb.hide_viewport is False,
+          str(mb.hide_viewport))
+
+    # ---- d) 只看曲线模式时收纳网格 → 网格应隐藏
+    HS.apply_view_mode('CURVE')
+    md = _mk_mesh('sync.d_mesh')
+    HS.move_object_to_group(md, '同步测试组')
+    check('只看曲线模式下收纳的网格立刻隐藏', md.hide_viewport is True,
+          str(md.hide_viewport))
+
+    # ---- e) 全部模式 + 分组可见 → 收纳后应显示
+    HS.apply_view_mode('BOTH')
+    ce = _mk_curve('sync.e')
+    HS.move_object_to_group(ce, '同步测试组')
+    check('全部模式下收纳的曲线立刻显示', ce.hide_viewport is False,
+          str(ce.hide_viewport))
+
+    # ---- f) 临时隐藏过的对象收纳后，按当前状态重置
+    cf = _mk_curve('sync.f')
+    cf.hide_set(True)
+    HS.move_object_to_group(cf, '同步测试组')
+    check('临时隐藏过的对象收纳后按状态显示',
+          cf.hide_get() is False and cf.hide_viewport is False,
+          f'hide_get={cf.hide_get()} hide_viewport={cf.hide_viewport}')
+
+    # ---- g) migrate_object（曲线带轮廓/网格）也同步
+    HS.apply_view_mode('MESH')
+    cg = _mk_curve('sync.g')
+    prof_g = make_profile('sync.g_prof')
+    cg.data.bevel_mode = 'OBJECT'
+    cg.data.bevel_object = prof_g
+    mg = _mk_mesh('sync.g_mesh')
+    mg['hc_baked_from'] = 'sync.g'
+    HS.migrate_object(cg, '同步测试组')
+    check('migrate：曲线在只看网格时隐藏', cg.hide_viewport is True,
+          str(cg.hide_viewport))
+    check('migrate：网格在只看网格时显示', mg.hide_viewport is False,
+          str(mg.hide_viewport))
+    check('migrate：轮廓始终隐藏',
+          prof_g.hide_viewport is True and prof_g.hide_get() is True,
+          f'hide_viewport={prof_g.hide_viewport} hide_get={prof_g.hide_get()}')
+
+    HS.apply_view_mode('BOTH')
     curve_hair.unregister()
 
 

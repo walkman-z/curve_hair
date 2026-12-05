@@ -276,6 +276,7 @@ def move_object_to_group(ob, group_name, detach_all=True):
     if ob.name not in col.objects:
         col.objects.link(ob)
     ob[GROUP_OF] = short_name(group_name)
+    sync_object_visibility(ob, short_name(group_name))
     return True
 
 
@@ -309,17 +310,63 @@ def _set_visible(ob, on, render=True):
         ob.hide_viewport = not on
     except Exception:
         pass
-    # 临时隐藏：显示时必须清掉，否则再怎么设 hide_viewport 都看不见
-    if on:
-        try:
-            ob.hide_set(False)
-        except Exception:
-            pass
+    # 临时隐藏：显示时必须清掉，否则再怎么设 hide_viewport 都看不见；
+    # 隐藏时也一并置上，让两种状态保持一致（大纲图标不会一个显示隐藏一个显示可见）
+    try:
+        ob.hide_set(not on)
+    except Exception:
+        pass
     if render:
         try:
             ob.hide_render = not on
         except Exception:
             pass
+
+
+VIEW_MODE_KEY = 'hc_view_mode'      # scene 上存当前视图模式
+
+
+def current_view_mode():
+    """当前视图模式（存在 scene 上，默认 BOTH）。"""
+    try:
+        return bpy.context.scene.get(VIEW_MODE_KEY, 'BOTH')
+    except Exception:
+        return 'BOTH'
+
+
+def sync_object_visibility(ob, group_name=None):
+    """按【分组显隐】+【当前视图模式】同步一个对象的可见性。
+
+    收纳进来的对象必须立刻跟随现有状态，否则会出现：
+      - 分组是隐藏的，但新收进来的对象还显示着
+      - 切到「只看网格」了，新收进来的曲线还显示着
+
+    规则（满足全部才显示）：
+      1. 分组本身可见（组眼睛）
+      2. 视图模式允许该类型（MESH 模式只看网格 / CURVE 模式只看曲线 / BOTH 全看）
+      3. 轮廓永远隐藏
+    """
+    if ob is None:
+        return
+    kind = object_type(ob)
+    if kind == T_PROFILE:
+        _set_visible(ob, False)
+        return
+
+    gname = group_name or group_of_object(ob)
+    group_on = group_visible(gname) if gname else True
+    if not group_on:
+        _set_visible(ob, False)
+        return
+
+    mode = current_view_mode()
+    if mode == 'MESH' and kind != T_MESH:
+        _set_visible(ob, False)
+        return
+    if mode == 'CURVE' and kind != T_CURVE:
+        _set_visible(ob, False)
+        return
+    _set_visible(ob, True)
 
 
 def set_group_visible(group_name, on):
@@ -382,7 +429,15 @@ VIEW_MODES = (
 
 
 def apply_view_mode(mode):
-    """视图模式切换：BOTH / MESH / CURVE。轮廓永远隐藏。"""
+    """视图模式切换：BOTH / MESH / CURVE。轮廓永远隐藏。
+
+    v0.54.0：自己把模式记到 scene 上 —— 之前只在 UI 的 setter 里写，
+    直接调用本函数（测试、或收纳时同步）读不到当前模式。
+    """
+    try:
+        bpy.context.scene[VIEW_MODE_KEY] = mode
+    except Exception:
+        pass
     if mode == 'MESH':
         set_visible_by_type(T_CURVE, False)
         set_visible_by_type(T_MESH, True)
@@ -396,7 +451,7 @@ def apply_view_mode(mode):
     pc = profiles_collection(create=False)
     if pc is not None:
         for ob in pc.objects:
-            if not ob.hide_get() and not ob.hide_viewport:
+            if not ob.hide_get() or not ob.hide_viewport:
                 _set_visible(ob, False)
 
 
@@ -436,6 +491,7 @@ def migrate_object(ob, group_name):
         if ob.name not in col.objects:
             col.objects.link(ob)
         tag_object(ob, T_MESH, short)
+        sync_object_visibility(ob, short)
         done['mesh'] = True
         return done
 
@@ -451,6 +507,7 @@ def migrate_object(ob, group_name):
     if ob.name not in col.objects:
         col.objects.link(ob)
     tag_object(ob, T_CURVE, short)
+    sync_object_visibility(ob, short)
     done['curve'] = True
 
     # 它用的轮廓 → 轮廓集合（统一一个集合，不进分组）
@@ -482,6 +539,7 @@ def migrate_object(ob, group_name):
         if m.name not in col.objects:
             col.objects.link(m)
         tag_object(m, T_MESH, short)
+        sync_object_visibility(m, short)
     done['mesh'] = bool(baked)
 
     return done
