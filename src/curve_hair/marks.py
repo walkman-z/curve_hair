@@ -231,7 +231,10 @@ def copy_modifier_settings(src_mod, dst_obj):
                     dv[i] = sv[i]
             except Exception:
                 pass
-    for attr in ('use_clip', 'use_mirror_merge', 'merge_threshold',
+    for attr in ('levels', 'render_levels', 'subdivision_type',
+                 'use_limit_surface', 'quality', 'uv_smooth',
+                 'boundary_smooth', 'use_creases', 'show_only_control_edges',
+                 'use_clip', 'use_mirror_merge', 'merge_threshold',
                  'mirror_object', 'use_mirror_vertex_groups',
                  'use_mirror_u', 'use_mirror_v',
                  'offset', 'thickness', 'use_even_offset',
@@ -1240,22 +1243,19 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
                 return {'CANCELLED'}
 
         # ---- 2b) 为每个轮廓点建顶点组的数据表（应用在对象层，见下）
-        # 索引法已经能确定「每个顶点属于哪个轮廓点」（spline-major + ring-major），
-        # 直接据此建组。
+        # 索引法已经能确定「每个顶点属于哪个轮廓点」（spline-major + ring-major）。
         #
-        # 有细分类修改器时【不建组】：细分会在两个轮廓点的交界处插值出
-        # 归属不明确的顶点（实测 4 个点应为各 28 个，实际 24/31/29/28），
-        # 与其给一份不均匀的组，不如明确提示用户。
-        has_subdiv = any(m.type in SUBDIV_MODIFIERS and m.show_viewport
-                         for m in safe_tail)
+        # v0.42.0：细分修改器【不在这里求值】，而是搬到最终网格对象上保留。
+        # 因为细分会在两个轮廓点交界处插值出归属不明的顶点
+        # （实测 4 点本应各 28 个，实际 24/31/29/28），顶点组就被打散了。
+        # 做法：这里只应用 C&T + 镜像等（切分见下），细分原样挂到网格对象上，
+        # 用户随时能调层级，顶点组也保持精确。
+        subdiv_mods = [m for m in safe_tail
+                       if m.type in SUBDIV_MODIFIERS and m.show_viewport]
         vg_info = {}
         half_vertex_count = len(me.vertices)
-        if spline_pts and not has_subdiv:
+        if spline_pts:
             vg_info = build_point_vertex_groups(me, spline_pts)
-        elif spline_pts and has_subdiv:
-            self.report({'INFO'},
-                        "检测到细分修改器：顶点组会因插值而不均匀，已跳过创建。"
-                        "需要顶点组请先关掉细分再烘焙。")
 
         # ---- 3) 把后续修改器（镜像等）真正应用掉，得到完整网格。
         #     v0.32.0：之前是把修改器"挂到网格对象上"留待实时求值，但用户要的是
@@ -1272,6 +1272,8 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
                 tmp.matrix_world = src.matrix_world.copy()
                 apply_vertex_groups(tmp, vg_info)
                 for sm in safe_tail:
+                    if sm.type in SUBDIV_MODIFIERS:
+                        continue        # 细分不在这里求值，稍后挂到网格上
                     try:
                         copy_modifier_settings(sm, tmp)
                     except Exception:
@@ -1350,6 +1352,16 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
             try:
                 apply_vertex_groups(target, vg_info, final_mesh=me,
                                     half_count=half_vertex_count)
+            except Exception:
+                pass
+
+        # ---- 4d) 把细分修改器挂到网格对象上（v0.42.0）
+        # C&T 和镜像已经烘焙进网格，细分保留为可调修改器：
+        # 用户可以随时改层级、随时塌陷，顶点组也不会被插值打散。
+        if subdiv_mods:
+            try:
+                for sm in subdiv_mods:
+                    copy_modifier_settings(sm, target)
             except Exception:
                 pass
 

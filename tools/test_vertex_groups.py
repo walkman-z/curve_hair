@@ -132,12 +132,19 @@ def run(bpy, MK, PF, splines, mods, tag):
         got = [g.name for g in tgt.vertex_groups]
 
         if 'SUBSURF' in mods:
-            # 细分会让交界处顶点归属不明确，按约定【不建组】
-            check(f'{tag} · 有细分时跳过建组（按约定）',
-                  got == [], f'实际建了 {len(got)} 个组')
-            P(f'  → 已跳过建组，符合「只在无细分时建组」的约定')
-            cleanup(bpy, [tgt])
-            return
+            # v0.42.0：细分不再求值，而是搬到网格对象上保留为可调修改器，
+            # 所以顶点组依然精确（各点 = 环数，细分之前）。
+            check(f'{tag} · 细分时也建组（细分搬到对象上）',
+                  got == expected, f'实际 {got[:4]}… 期望 {expected[:4]}…')
+            subs = [m for m in tgt.modifiers if m.type == 'SUBSURF']
+            check(f'{tag} · 网格上保留细分修改器', len(subs) == 1,
+                  str([(m.name, m.type) for m in tgt.modifiers]))
+            if subs:
+                check(f'{tag} · 细分参数一致（levels）',
+                      subs[0].levels == 1, str(subs[0].levels))
+            check(f'{tag} · 网格没有残留镜像/几何节点修改器',
+                  all(m.type == 'SUBSURF' for m in tgt.modifiers),
+                  str([m.type for m in tgt.modifiers]))
 
         check(f'{tag} · 命名规则 splineN_M', got == expected,
               f'实际 {got[:4]}… 期望 {expected[:4]}…')
