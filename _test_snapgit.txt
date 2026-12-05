@@ -1,0 +1,37 @@
+PASS 第一个快照 id=1 1
+PASS 名字是 0001 hc_snap/0001
+PASS 第二个快照 id=2 2
+PASS 名字是 0002 hc_snap/0002
+PASS 第三个快照 id=3 3
+PASS 空 message 被拒绝 Error: 必须填写说明（类似 git commit message）
+
+PASS 空 message 没生成快照 3 vs 3
+PASS 有 message 能提交 {'FINISHED'}
+PASS 快照数 +1 4
+PASS 新快照 id=4 4
+PASS message 存进去了 第四次的说明
+
+提交后立即检测: 改动 0, 新增 0, 删除 0
+PASS 刚提交后无变动 {'modified': [], 'added': [], 'deleted': []}
+改 hairA 后: 改动 ['hairA']
+PASS 检测到 hairA 改动 ['hairA']
+PASS hairB 未被误报 ['hairA']
+PASS 只有 1 个改动 ['hairA']
+新增 hairNew 后: 新增 ['hairNew'], 改动 ['hairA']
+PASS 检测到新增 ['hairNew']
+删掉 hairNew 后: 新增 []
+PASS 删除后新增列表里没了 []
+PASS 加修改器被检出 ['hairA']
+PASS 改修改器参数被检出 ['hairA']
+PASS 加材质被检出 ['hairA']
+
+changed_names: ['hairA']
+PASS changed_names 含 hairA ['hairA']
+PASS changed_names 不含 hairB ['hairA']
+提交改动后: 改动 [], 新增 []
+PASS 提交后变动清零 {'modified': [], 'added': []}
+
+自动备份: ['[auto] 恢复前备份（回到 #5）']
+PASS 自动备份带 [auto] 前缀 ['[auto] 恢复前备份（回到 #5）']
+
+RESULT 24 passed, 0 failed

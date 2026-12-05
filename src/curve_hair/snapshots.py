@@ -696,6 +696,77 @@ def _apply_mesh(ob, rec):
         bpy.data.meshes.remove(old)
 
 
+def checkout_object(txt, name, restore_mesh=True):
+    """从快照签出【单个对象】（类似 git checkout <commit> -- <path>）。
+
+    只写回这一个对象，其它对象一律不动。
+    对象在当前场景不存在时新建（曲线）；网格不存在则报缺失（网格需要拓扑，
+    新建风险大，只覆盖已有的）。
+
+    返回 'restored' | 'created' | 'missing' | None
+    """
+    if txt is None or not name:
+        return None
+    try:
+        data = load_payload(txt)
+    except Exception:
+        return None
+
+    rec = (data.get('curves') or {}).get(name)
+    if rec is not None:
+        ob = bpy.data.objects.get(name)
+        if ob is None or ob.type != 'CURVE':
+            cu = bpy.data.curves.new(rec.get('data_name') or name, 'CURVE')
+            ob = bpy.data.objects.new(name, cu)
+            bpy.context.scene.collection.objects.link(ob)
+            try:
+                _apply_curve(ob, rec)
+            except Exception:
+                return 'missing'
+            return 'created'
+        try:
+            _apply_curve(ob, rec)
+            return 'restored'
+        except Exception:
+            return 'missing'
+
+    mrec = (data.get('meshes') or {}).get(name)
+    if mrec is not None:
+        if not restore_mesh:
+            return None
+        ob = bpy.data.objects.get(name)
+        if ob is None or ob.type != 'MESH':
+            return 'missing'
+        try:
+            _apply_mesh(ob, mrec)
+            return 'restored'
+        except Exception:
+            return 'missing'
+    return None
+
+
+def checkout_objects(txt, names, restore_mesh=True):
+    """批量签出多个对象。返回 {对象名: 结果}。"""
+    out = {}
+    for nm in names:
+        r = checkout_object(txt, nm, restore_mesh=restore_mesh)
+        if r is not None:
+            out[nm] = r
+    return out
+
+
+def snapshot_object_names(txt):
+    """快照里包含的对象名（曲线 + 网格），按类型分组。"""
+    try:
+        data = load_payload(txt)
+    except Exception:
+        return {'curves': [], 'meshes': []}
+    return {
+        'curves': sorted((data.get('curves') or {}).keys()),
+        'meshes': sorted((data.get('meshes') or {}).keys()),
+    }
+
+
 def restore(txt, restore_meshes=True):
     """从快照恢复。返回统计 dict。
 
@@ -1169,6 +1240,140 @@ class CH_OT_snapshot_cleanup(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class CH_OT_snapshot_checkout(bpy.types.Operator):
+    """从快照签出选中的对象（只还原这些对象，其它不动）"""
+    bl_idname = 'curve_hair.snapshot_checkout'
+    bl_label = '签出选中对象'
+    bl_description = ('从指定快照还原【选中的对象】，其它对象不受影响'
+                      '（类似 git checkout <commit> -- <path>）')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    name: bpy.props.StringProperty(
+        default='', description='快照 Text 名；留空则用最新快照')
+    restore_meshes: bpy.props.BoolProperty(
+        name='包含网格', default=True,
+        description='网格对象也一起签出（网格只覆盖已有的，不新建）')
+
+    def invoke(self, context, event):
+        objs = [o for o in context.selected_objects
+                if o.type in {'CURVE', 'MESH'}]
+        if not objs:
+            self.report({'WARNING'}, '先选中要签出的曲线或网格')
+            return {'CANCELLED'}
+        return context.window_manager.invoke_props_dialog(self, width=340)
+
+    def draw(self, context):
+        layout = self.layout
+        objs = [o for o in context.selected_objects
+                if o.type in {'CURVE', 'MESH'}]
+        layout.label(text=f'将签出 {len(objs)} 个对象', icon='IMPORT')
+        for o in objs[:6]:
+            layout.label(text=f'  {o.name}')
+        if len(objs) > 6:
+            layout.label(text=f'  …还有 {len(objs) - 6} 个')
+        layout.separator()
+        # 选快照
+        snaps = list_snapshots()
+        layout.prop_search(self, 'name', bpy.data, 'texts', text='快照')
+        if not self.name and snaps:
+            layout.label(text=f'留空则用最新：{snaps[0][0].name}'
+                              f'（{snaps[0][1].get("message", "")[:20]}）',
+                         icon='INFO')
+        layout.prop(self, 'restore_meshes')
+
+    def execute(self, context):
+        name = self.name or ''
+        txt = bpy.data.texts.get(name) if name else None
+        if txt is None:
+            snaps = list_snapshots()
+            if not snaps:
+                self.report({'WARNING'}, '还没有任何快照')
+                return {'CANCELLED'}
+            txt = snaps[0][0]
+        if not txt.name.startswith(TEXT_PREFIX):
+            self.report({'WARNING'}, '选中的不是快照')
+            return {'CANCELLED'}
+
+        objs = [o for o in context.selected_objects
+                if o.type in {'CURVE', 'MESH'}]
+        names = [o.name for o in objs]
+        if not names:
+            self.report({'WARNING'}, '先选中要签出的对象')
+            return {'CANCELLED'}
+
+        results = checkout_objects(txt, names,
+                                   restore_mesh=self.restore_meshes)
+        n_ok = sum(1 for v in results.values() if v in ('restored', 'created'))
+        n_new = sum(1 for v in results.values() if v == 'created')
+        n_miss = sum(1 for v in results.values() if v == 'missing')
+        n_skip = len(names) - len(results)
+
+        if not results:
+            self.report({'WARNING'},
+                        f'快照「{txt.name}」里没有这些对象')
+            return {'CANCELLED'}
+
+        msg = f'已从「{txt.name}」签出 {n_ok} 个对象'
+        if n_new:
+            msg += f'（新建 {n_new} 个）'
+        if n_miss:
+            msg += f'，{n_miss} 个失败'
+        if n_skip:
+            msg += f'，{n_skip} 个不在快照里'
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+class CH_OT_snapshot_show_objects(bpy.types.Operator):
+    """查看快照里有哪些对象"""
+    bl_idname = 'curve_hair.snapshot_show_objects'
+    bl_label = '查看快照内容'
+    bl_options = {'REGISTER'}
+
+    name: bpy.props.StringProperty(default='')
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_popup(self, width=360)
+
+    def draw(self, context):
+        layout = self.layout
+        txt = bpy.data.texts.get(self.name)
+        if txt is None:
+            layout.label(text='快照不存在', icon='ERROR')
+            return
+        meta = parse_meta(txt)
+        layout.label(text=f'#{meta.get("id") or "?"}  '
+                          f'{meta.get("message") or "(无说明)"}',
+                     icon='BOOKMARKS')
+        layout.label(text=meta.get('time', ''))
+        layout.separator()
+
+        objs = snapshot_object_names(txt)
+        if objs['curves']:
+            box = layout.box()
+            box.label(text=f'曲线 {len(objs["curves"])} 个', icon='CURVE_DATA')
+            for nm in objs['curves'][:12]:
+                exists = bpy.data.objects.get(nm) is not None
+                box.label(text=('  ' if exists else '  (缺) ') + nm)
+            if len(objs['curves']) > 12:
+                box.label(text=f'  …还有 {len(objs["curves"]) - 12} 个')
+        if objs['meshes']:
+            box = layout.box()
+            box.label(text=f'网格 {len(objs["meshes"])} 个', icon='MESH_DATA')
+            for nm in objs['meshes'][:8]:
+                exists = bpy.data.objects.get(nm) is not None
+                box.label(text=('  ' if exists else '  (缺) ') + nm)
+            if len(objs['meshes']) > 8:
+                box.label(text=f'  …还有 {len(objs["meshes"]) - 8} 个')
+
+        layout.separator()
+        layout.label(text='提示：选中要签出的对象后点列表里的签出按钮',
+                     icon='INFO')
+
+    def execute(self, context):
+        return {'FINISHED'}
+
+
 class CH_PT_snapshots(bpy.types.Panel):
     """版本快照（轻量版本控制）"""
     bl_idname = 'CH_PT_snapshots'
@@ -1237,6 +1442,12 @@ class CH_PT_snapshots(bpy.types.Panel):
                     info += f'/{meta["meshes"]}网格'
             sub.label(text=info[:30])
 
+            op = row.operator('curve_hair.snapshot_checkout', text='',
+                              icon='IMPORT')
+            op.name = txt.name
+            op = row.operator('curve_hair.snapshot_show_objects', text='',
+                              icon='VIEWZOOM')
+            op.name = txt.name
             op = row.operator('curve_hair.snapshot_rename', text='', icon='SYNTAX_ON')
             op.name = txt.name
             op = row.operator('curve_hair.snapshot_delete', text='', icon='X')
@@ -1256,6 +1467,8 @@ classes = (
     CH_OT_snapshot_delete,
     CH_OT_snapshot_rename,
     CH_OT_snapshot_cleanup,
+    CH_OT_snapshot_checkout,
+    CH_OT_snapshot_show_objects,
     CH_PT_snapshots,
 )
 

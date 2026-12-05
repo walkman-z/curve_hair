@@ -1,0 +1,63 @@
+准备: 2 曲线, 分组 ['前发', '后发']
+  snapA: 2 修改器, 1 样条, 材质 ['snapMat']
+
+拍快照: 0.0 ms | 2 曲线 | 1.4 KB
+PASS 拍了快照 
+PASS 体积合理（< 50KB） 1.4 KB
+PASS 速度（< 1s） 1 ms
+
+已破坏 snapA: resolution/bevel_depth/use_path/材质/修改器/半径/闭合/归属标记
+  破坏后修改器数: 0, 材质: []
+  已删除 snapB 和两个分组
+
+恢复: 0.0 ms | {'curves': 2, 'meshes': 0, 'created': 1, 'missing': 0, 'groups': 2}
+PASS 恢复速度（< 1s） 0 ms
+PASS 恢复了 2 条曲线 {'curves': 2, 'meshes': 0, 'created': 1, 'missing': 0, 'groups': 2}
+PASS 重建了删除的曲线 1
+PASS snapA 存在 
+PASS snapB 被重建 
+PASS snapA 对象属性一致 {}
+PASS snapA 曲线数据一致 {}
+PASS snapA 修改器一致 2 vs 2
+PASS snapA 样条+点 bit 级一致 
+PASS snapA 材质已恢复 [bpy.data.materials['snapMat']]
+PASS snapB 全属性一致 
+
+恢复后分组: ['前发', '后发']
+PASS 分组被重建 ['前发', '后发']
+PASS snapA 归到前发 前发
+PASS snapB 归到后发 后发
+PASS 分组显隐恢复（后发为隐藏） False
+PASS 恢复幂等 
+
+含网格快照: 1.5 KB (1 网格)
+PASS 网格被存入 1
+PASS 网格顶点已恢复 (0.0, 0.0, 0.0)
+
+快照列表: [('hc_snap/0002', 2, 1), ('hc_snap/0001', 2, 0)]
+PASS 快照可列出 2
+PASS 快照元信息可解析 
+PASS 恢复算子 FINISHED {'FINISHED'}
+恢复后快照数: 2（恢复前 0）
+PASS 自动备份已生成 2 vs 0+1
+  自动备份快照: ['hc_snap/0002']
+PASS 自动备份带 auto 标记 1
+  从目标快照恢复后 resolution = 7（目标快照里应是 7）
+  从自动备份回退后 resolution = 33（应回到 33）
+PASS 能从自动备份回退 33 vs 33
+原快照名: hc_snap/0001
+改名后返回: hc_snap/0001
+PASS 重命名成功 hc_snap/0001
+PASS message 已更新 新的备注
+PASS id 不变（Text 名不变） hc_snap/0001
+造了 10 个快照（6 手动 + 4 自动）
+PASS 手动快照 6 个 6
+PASS 自动快照 4 个 4
+清理（只清自动，保留最新2）: 删了 2 个
+  剩余: 手动 6, 自动 2
+PASS 手动快照全保留 6
+PASS 自动快照只保留最新2个 2
+清理（全部类型，保留最新4）: 删了 4 个，剩 4
+PASS 保留最新4个 4
+
+RESULT 35 passed, 0 failed
