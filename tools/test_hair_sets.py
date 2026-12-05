@@ -257,6 +257,50 @@ def main():
     HS.apply_view_mode('CURVE')
     check('CURVE 模式也不覆盖已隐藏的组', hc.hide_viewport is True)
 
+    # ============ 12) 网格独立收纳（有些发型用网格做的，没有源曲线）
+    HS.ensure_group('网格组')
+    standalone = make_mesh('hair.standalone', '不存在的曲线')
+    del standalone['hc_baked_from']      # 没有源曲线
+    check('网格不属于任何分组', HS.group_of_object(standalone) is None)
+
+    bpy.ops.object.select_all(action='DESELECT')
+    standalone.select_set(True)
+    bpy.context.view_layer.objects.active = standalone
+    res = bpy.ops.curve_hair.migrate_selected('EXEC_DEFAULT', group='网格组')
+    check('网格收纳 FINISHED', res == {'FINISHED'}, str(res))
+    check('网格进分组', HS.group_of_object(standalone) == '网格组',
+          str(HS.group_of_object(standalone)))
+    check('网格类型标记', HS.object_type(standalone) == HS.T_MESH,
+          str(HS.object_type(standalone)))
+
+    # ============ 13) 曲线 + 网格混合收纳
+    HS.ensure_group('混合组')
+    c5 = make_curve('hair.mix')
+    m5 = make_mesh('hair.mix_extra', '不存在的')
+    del m5['hc_baked_from']
+    bpy.ops.object.select_all(action='DESELECT')
+    c5.select_set(True)
+    m5.select_set(True)
+    bpy.context.view_layer.objects.active = c5
+    res = bpy.ops.curve_hair.migrate_selected('EXEC_DEFAULT', group='混合组')
+    check('混合收纳 FINISHED', res == {'FINISHED'}, str(res))
+    check('曲线进分组', HS.group_of_object(c5) == '混合组')
+    check('网格也进同一个组', HS.group_of_object(m5) == '混合组',
+          str(HS.group_of_object(m5)))
+
+    # ============ 14) 轮廓不会被误收纳进分组
+    prof2 = make_profile('prof.keep')
+    prof2['hc_profile'] = 1
+    HS.move_object_to_profiles(prof2)
+    bpy.ops.object.select_all(action='DESELECT')
+    prof2.select_set(True)
+    bpy.context.view_layer.objects.active = prof2
+    before = HS.migratable_objects(bpy.context)
+    check('轮廓不在可收纳列表里', prof2 not in before,
+          f'{len(before)} 个可收纳')
+    res = bpy.ops.curve_hair.migrate_selected('EXEC_DEFAULT', group='混合组')
+    check('只选轮廓时收纳被拒绝', res == {'CANCELLED'}, str(res))
+
     curve_hair.unregister()
 
 

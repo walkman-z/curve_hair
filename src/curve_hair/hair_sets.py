@@ -347,68 +347,106 @@ def apply_view_mode(mode):
 
 # ---------------------------------------------------------------- 迁移
 
-def migrate_curve(curve_obj, group_name):
-    """把一条曲线连同它的轮廓、烘焙网格收进指定分组。
+def migrate_object(ob, group_name):
+    """把任意头发对象收进分组。
 
-    返回 {'curve': bool, 'profile': bool, 'mesh': bool}。
+    - 曲线：连同它用的轮廓（进轮廓集合）和由它烘焙的网格（同组）
+    - 网格：直接收进分组（有些发型本来就用网格做的，没有源曲线）
+    - 轮廓：不收进分组，统一进轮廓集合
+
+    返回 {'curve': bool, 'mesh': bool, 'profile': bool} 或 None。
     """
     from . import marks as MK
     from . import profiles as PR
 
-    if curve_obj is None or curve_obj.type != 'CURVE':
-        return None
-    if not group_name:
+    if ob is None or not group_name:
         return None
 
-    col = ensure_group(group_name)
+    short = short_name(group_name)
+    col = ensure_group(short)
     if col is None:
         return None
 
-    done = {'curve': False, 'profile': False, 'mesh': False}
+    done = {'curve': False, 'mesh': False, 'profile': False}
 
-    # 1) 曲线本身
-    for c in list(curve_obj.users_collection):
-        if c.get(GROUP_TAG) or c.get('hc_root'):
-            c.objects.unlink(curve_obj)
-    if curve_obj.name not in col.objects:
-        col.objects.link(curve_obj)
-    tag_object(curve_obj, T_CURVE, group_name)
-    done['curve'] = True
-
-    # 2) 它用的轮廓 → 轮廓集合（统一一个集合，不进分组）
-    prof, _kind = MK.curve_profile(curve_obj)
-    if prof is None:
-        try:
-            prof, _k = PR.profile_source(curve_obj)
-        except Exception:
-            prof = None
-    if prof is not None:
-        move_object_to_profiles(prof)
-        done['profile'] = True
-
-    # 3) 由它烘焙出的网格（按 hc_baked_from 找）
-    baked = []
-    for ob in bpy.data.objects:
-        if ob.type == 'MESH' and ob.get(MK.BAKED_FROM) == curve_obj.name:
-            baked.append(ob)
-    for ob in baked:
+    # ---- 网格：独立收纳（不必有源曲线）
+    if ob.type == 'MESH':
+        if object_type(ob) == T_PROFILE:
+            return None
         for c in list(ob.users_collection):
             if c.get(GROUP_TAG) or c.get('hc_root'):
                 c.objects.unlink(ob)
         if ob.name not in col.objects:
             col.objects.link(ob)
-        tag_object(ob, T_MESH, group_name)
+        tag_object(ob, T_MESH, short)
+        done['mesh'] = True
+        return done
+
+    # ---- 曲线：连同轮廓 + 烘焙网格
+    if ob.type != 'CURVE':
+        return None
+
+    for c in list(ob.users_collection):
+        if c.get(GROUP_TAG) or c.get('hc_root'):
+            c.objects.unlink(ob)
+    if ob.name not in col.objects:
+        col.objects.link(ob)
+    tag_object(ob, T_CURVE, short)
+    done['curve'] = True
+
+    # 它用的轮廓 → 轮廓集合（统一一个集合，不进分组）
+    prof, _kind = MK.curve_profile(ob)
+    if prof is None:
+        try:
+            prof, _k = PR.profile_source(ob)
+        except Exception:
+            prof = None
+    if prof is not None and prof != ob:
+        move_object_to_profiles(prof)
+        done['profile'] = True
+
+    # 由它烘焙出的网格（按 hc_baked_from 找）
+    baked = [m for m in bpy.data.objects
+             if m.type == 'MESH' and m.get(MK.BAKED_FROM) == ob.name]
+    for m in baked:
+        for c in list(m.users_collection):
+            if c.get(GROUP_TAG) or c.get('hc_root'):
+                c.objects.unlink(m)
+        if m.name not in col.objects:
+            col.objects.link(m)
+        tag_object(m, T_MESH, short)
     done['mesh'] = bool(baked)
 
     return done
 
 
+# 兼容旧名字
+def migrate_curve(curve_obj, group_name):
+    return migrate_object(curve_obj, group_name)
+
+
+def migratable_objects(context):
+    """当前选中里可以收纳进分组的对象（曲线 + 网格，排除轮廓）。"""
+    out = []
+    for ob in context.selected_objects:
+        if ob.type not in {'CURVE', 'MESH'}:
+            continue
+        if ob.get(TYPE_TAG) == T_PROFILE:
+            continue
+        out.append(ob)
+    return out
+
+
 def migrate_selected(context, group_name):
-    """迁移当前选中的曲线（只处理 CURVE 类型，网格/轮廓自动跟随）。"""
-    curves = [o for o in context.selected_objects if o.type == 'CURVE']
+    """收纳当前选中的曲线和网格。
+
+    - 选中曲线：连同轮廓（进轮廓集合）和由它烘焙的网格（同组）
+    - 选中网格：直接收进分组（有些发型本来就用网格做的，没有源曲线）
+    """
+    objs = migratable_objects(context)
     results = {}
-    for ob in curves:
-        r = migrate_curve(ob, group_name)
+    for ob in objs:
+        r = migrate_object(ob, group_name)
         if r:
             results[ob.name] = r
     return results

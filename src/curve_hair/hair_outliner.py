@@ -271,7 +271,7 @@ class CH_OT_move_to_profiles(bpy.types.Operator):
 
 
 class CH_OT_migrate_selected(bpy.types.Operator):
-    """迁移：把选中的曲线连同它的轮廓、烘焙网格收进分组"""
+    """收纳：把选中的曲线和网格收进分组（曲线的轮廓另进轮廓集合）"""
     bl_idname = 'curve_hair.migrate_selected'
     bl_label = '迁移选中曲线到分组'
     bl_options = {'REGISTER', 'UNDO'}
@@ -279,17 +279,25 @@ class CH_OT_migrate_selected(bpy.types.Operator):
     group: bpy.props.StringProperty(default='')
 
     def invoke(self, context, event):
-        curves = [o for o in context.selected_objects if o.type == 'CURVE']
-        if not curves:
-            self.report({'WARNING'}, '先选中要迁移的曲线')
+        objs = HS.migratable_objects(context)
+        if not objs:
+            self.report({'WARNING'}, '先选中要收纳的曲线或网格')
             return {'CANCELLED'}
-        return context.window_manager.invoke_props_dialog(self, width=300)
+        return context.window_manager.invoke_props_dialog(self, width=320)
 
     def draw(self, context):
         layout = self.layout
-        curves = [o for o in context.selected_objects if o.type == 'CURVE']
-        layout.label(text=f'将迁移 {len(curves)} 条曲线', icon='CURVE_DATA')
-        layout.label(text='（连同它们的轮廓和烘焙网格）', icon='INFO')
+        objs = HS.migratable_objects(context)
+        n_curve = sum(1 for o in objs if o.type == 'CURVE')
+        n_mesh = sum(1 for o in objs if o.type == 'MESH')
+        row = layout.row()
+        if n_curve:
+            row.label(text=f'{n_curve} 条曲线', icon='CURVE_DATA')
+        if n_mesh:
+            row.label(text=f'{n_mesh} 个网格', icon='MESH_DATA')
+        if n_curve:
+            layout.label(text='（曲线的轮廓会进轮廓集合，烘焙网格会跟同组）',
+                         icon='INFO')
         layout.separator()
         layout.prop(self, 'group', text='目标分组')
 
@@ -301,13 +309,20 @@ class CH_OT_migrate_selected(bpy.types.Operator):
         HS.ensure_group(name)
         results = HS.migrate_selected(context, name)
         if not results:
-            self.report({'WARNING'}, '没有可迁移的曲线')
+            self.report({'WARNING'}, '没有可收纳的对象')
             return {'CANCELLED'}
         nc = sum(1 for r in results.values() if r['curve'])
-        np_ = sum(1 for r in results.values() if r['profile'])
         nm = sum(1 for r in results.values() if r['mesh'])
+        np_ = sum(1 for r in results.values() if r['profile'])
+        parts = []
+        if nc:
+            parts.append(f'{nc} 条曲线')
+        if nm:
+            parts.append(f'{nm} 个网格')
+        if np_:
+            parts.append(f'{np_} 个轮廓')
         self.report({'INFO'},
-                    f'已迁移 {nc} 条曲线、{np_} 个轮廓、{nm} 个网格 →「{name}」')
+                    f'已收纳 {"、".join(parts)} →「{name}」')
         return {'FINISHED'}
 
 
@@ -451,7 +466,7 @@ def draw_outliner(layout, context):
     # ---- 工具条
     row = layout.row(align=True)
     row.operator('curve_hair.group_add', text='新建分组', icon='ADD')
-    op = row.operator('curve_hair.migrate_selected', text='迁移选中', icon='IMPORT')
+    op = row.operator('curve_hair.migrate_selected', text='收纳选中', icon='IMPORT')
     op.group = ''
     row.operator('curve_hair.move_to_profiles', text='', icon='MOD_CURVE')
 
