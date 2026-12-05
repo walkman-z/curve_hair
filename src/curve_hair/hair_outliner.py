@@ -385,18 +385,34 @@ def _draw_group_row(layout, context, col, flt):
     return True
 
 
-def _draw_object_row(layout, context, ob, group_name):
-    """组内对象行：类型图标 + 名字 + 眼睛 + 显隐切换"""
+def _changed_set():
+    """相对最新快照有变动的对象名集合（失败时返回空集）。"""
+    try:
+        from . import snapshots as SN
+        return SN.changed_names()
+    except Exception:
+        return set()
+
+
+def _draw_object_row(layout, context, ob, group_name, changed=frozenset()):
+    """组内对象行：类型图标 + 名字 + 眼睛 + 显隐切换。
+
+    相对最新快照有变动的对象，名字后面标一个 ● 提示。
+    """
     row = layout.row(align=True)
     row.label(text='', icon='BLANK1')       # 缩进
     kind = HS.object_type(ob)
     icon = {'curve': 'CURVE_DATA', 'mesh': 'MESH_DATA',
             'profile': 'MOD_CURVE'}.get(kind, 'OBJECT_DATA')
     hidden = ob.hide_viewport or ob.hide_render
+    is_changed = ob.name in changed
+    if is_changed:
+        icon = 'GREASEPENCIL'               # 有改动：用不同图标
     sub = row.row(align=True)
     sub.alignment = 'LEFT'
     sub.active = not hidden
-    op = sub.operator('curve_hair.select_object', text=ob.name, icon=icon,
+    label = ob.name + ('  ●' if is_changed else '')
+    op = sub.operator('curve_hair.select_object', text=label, icon=icon,
                       emboss=False)
     op.name = ob.name
     # 眼睛
@@ -478,6 +494,7 @@ def draw_outliner(layout, context):
 
     # ---- 分组列表
     groups = HS.group_collections()
+    changed = _changed_set()
     shown = 0
     col = layout.column(align=True)
     for g in groups:
@@ -489,7 +506,7 @@ def draw_outliner(layout, context):
         objs = sorted(g.objects, key=lambda o: (HS.object_type(o) or '', o.name))
         for ob in objs:
             if _matches_filter(ob.name, flt):
-                _draw_object_row(col, context, ob, g.name)
+                _draw_object_row(col, context, ob, g.name, changed)
 
     if not groups:
         layout.label(text='还没有分组，点「新建分组」开始', icon='INFO')

@@ -49,6 +49,7 @@ def _unpack(i):
         return 0.0
 
 TEXT_PREFIX = 'hc_snap/'
+AUTO_PREFIX = '[auto] '      # 自动备份的 message 前缀
 MAX_SNAPSHOTS = 50          # 超过这个数量时提示（不强制删）
 BAD_CHARS = frozenset(chr(c) for c in (92, 47, 58, 42, 63, 34, 60, 62, 124))  # \ / : * ? " < > |
 
@@ -148,6 +149,9 @@ def _curve_data(ob):
             'order': int(getattr(sp, 'order_u', 4) or 4),
             'endpoint': bool(getattr(sp, 'use_endpoint_u', False)),
             'res': int(getattr(sp, 'resolution_u', 12) or 12),
+            'smooth': bool(getattr(sp, 'use_smooth', True)),
+            'rinterp': getattr(sp, 'radius_interpolation', 'LINEAR'),
+            'tinterp': getattr(sp, 'tilt_interpolation', 'LINEAR'),
             'pts': pts,
         })
     cu = ob.data
@@ -382,6 +386,33 @@ def _apply_modifier(ob, rec):
     return True
 
 
+def next_id():
+    """下一个可用的顺序编号（git 风格的递增 id）。"""
+    used = set()
+    for txt in bpy.data.texts:
+        if not txt.name.startswith(TEXT_PREFIX):
+            continue
+        rest = txt.name[len(TEXT_PREFIX):]
+        head = rest.split('_', 1)[0]
+        try:
+            used.add(int(head))
+        except ValueError:
+            pass
+    return (max(used) + 1) if used else 1
+
+
+def snapshot_id(txt):
+    """从快照 Text 名解析出 id；旧格式返回 None。"""
+    if txt is None:
+        return None
+    rest = txt.name[len(TEXT_PREFIX):]
+    head = rest.split('_', 1)[0]
+    try:
+        return int(head)
+    except ValueError:
+        return None
+
+
 def capture(include_meshes=False, mesh_names=None, note=''):
     """拍一个快照，返回 (text_datablock, stats)。
 
@@ -417,10 +448,14 @@ def capture(include_meshes=False, mesh_names=None, note=''):
     except Exception:
         pass
 
+    sid = next_id()
     payload = {
-        'version': 1,
+        'version': 2,
+        'id': sid,
         'time': time.strftime('%Y-%m-%d %H:%M:%S'),
-        'note': note,
+        'message': note,          # git 风格的 commit message
+        'note': note,             # 兼容旧字段
+        'auto': bool(note.startswith(AUTO_PREFIX)),
         'curves': curves,
         'meshes': meshes,
         'groups': groups,
@@ -429,16 +464,12 @@ def capture(include_meshes=False, mesh_names=None, note=''):
     comp = zlib.compress(raw, 6)
     b64 = base64.b64encode(comp).decode('ascii')
 
-    stamp = time.strftime('%Y%m%d_%H%M%S')
-    name = f'{TEXT_PREFIX}{stamp}'
-    if note:
-        safe = ''.join(c for c in note if c not in '\\/:*?"<>|').strip()[:30]
-        if safe:
-            name += '_' + safe
+    name = f'{TEXT_PREFIX}{sid:04d}'
     txt = bpy.data.texts.new(name)
     txt.write(b64)
 
     stats = {
+        'id': sid,
         'curves': len(curves),
         'meshes': len(meshes),
         'raw_kb': len(raw) / 1024,
@@ -451,40 +482,49 @@ def capture(include_meshes=False, mesh_names=None, note=''):
 # ---------------------------------------------------------------- 读取
 
 def list_snapshots():
-    """所有快照 [(text, meta)]，按名字倒序（新的在前）。"""
+    """所有快照 [(text, meta)]，按 id 倒序（新的在前）。"""
     out = []
     for txt in bpy.data.texts:
         if not txt.name.startswith(TEXT_PREFIX):
             continue
         meta = parse_meta(txt)
         out.append((txt, meta))
-    out.sort(key=lambda t: t[0].name, reverse=True)
+    # 按 id 排序；旧格式（无 id）排最后
+    out.sort(key=lambda t: (t[1].get('id') or -1), reverse=True)
     return out
 
 
 def parse_meta(txt):
-    """从快照里读出元信息（不解压全部数据的话也能显示时间和备注）。"""
-    rest = txt.name[len(TEXT_PREFIX):]
-    parts = rest.split('_', 2)
-    meta = {'stamp': rest, 'time': rest, 'note': '', 'curves': 0,
-            'meshes': 0, 'ok': False}
-    if len(parts) >= 2:
-        try:
-            meta['time'] = f'{parts[0][:4]}-{parts[0][4:6]}-{parts[0][6:8]} ' \
-                           f'{parts[1][:2]}:{parts[1][2:4]}:{parts[1][4:6]}'
-        except Exception:
-            pass
-    if len(parts) >= 3:
-        meta['note'] = parts[2]
+    """读出快照元信息：id / 时间 / commit message / 曲线网格数。"""
+    sid = snapshot_id(txt)
+    meta = {'id': sid, 'stamp': txt.name[len(TEXT_PREFIX):],
+            'time': '', 'message': '', 'note': '',
+            'curves': 0, 'meshes': 0, 'auto': False, 'ok': False}
     try:
         data = load_payload(txt)
+        meta['message'] = data.get('message') or data.get('note') or ''
+        meta['note'] = meta['message']
+        meta['time'] = data.get('time') or ''
         meta['curves'] = len(data.get('curves') or {})
         meta['meshes'] = len(data.get('meshes') or {})
-        meta['note'] = data.get('note') or meta['note']
-        meta['time'] = data.get('time') or meta['time']
+        meta['auto'] = bool(data.get('auto'))
+        if data.get('id') is not None:
+            meta['id'] = data['id']
         meta['ok'] = True
     except Exception:
         pass
+    # 旧格式（时间戳命名）：按名字猜时间
+    if not meta['time'] and sid is None:
+        rest = txt.name[len(TEXT_PREFIX):]
+        parts = rest.split('_')
+        if len(parts) >= 2:
+            try:
+                meta['time'] = (f'{parts[0][:4]}-{parts[0][4:6]}-{parts[0][6:8]} '
+                                f'{parts[1][:2]}:{parts[1][2:4]}:{parts[1][4:6]}')
+            except Exception:
+                pass
+        if len(parts) >= 3:
+            meta['message'] = meta['note'] = parts[2]
     return meta
 
 
@@ -529,6 +569,21 @@ def _apply_curve(ob, rec):
                 pt.radius = _unpack(p[3]) if len(p) > 3 else 1.0
                 pt.tilt = _unpack(p[4]) if len(p) > 4 else 0.0
         sp.use_cyclic_u = bool(sp_rec.get('cyclic'))
+        if 'smooth' in sp_rec:
+            try:
+                sp.use_smooth = bool(sp_rec['smooth'])
+            except Exception:
+                pass
+        if sp_rec.get('rinterp'):
+            try:
+                sp.radius_interpolation = sp_rec['rinterp']
+            except Exception:
+                pass
+        if sp_rec.get('tinterp'):
+            try:
+                sp.tilt_interpolation = sp_rec['tinterp']
+            except Exception:
+                pass
         if typ == 'NURBS':
             try:
                 sp.order_u = int(sp_rec.get('order', 4))
@@ -727,6 +782,104 @@ def _restore_groups(groups):
     return n
 
 
+# ---------------------------------------------------------------- 变动检测
+
+def _hash_json(obj):
+    """对任意可 JSON 序列化的结构做稳定哈希。"""
+    import hashlib
+    raw = json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                     default=str).encode('utf-8')
+    return hashlib.sha1(raw).hexdigest()
+
+
+def object_signature(ob):
+    """对象的变动指纹。
+
+    关键：直接对 _curve_data/_mesh_data 的结果做哈希 —— 和快照里存的东西
+    完全同源，不会出现「指纹算了 A、快照存了 B」导致全部误报的问题。
+    """
+    if ob is None:
+        return None
+    try:
+        if ob.type == 'CURVE':
+            rec = _curve_data(ob)
+        elif ob.type == 'MESH':
+            rec = _mesh_data(ob)
+        else:
+            return None
+        # 名字不参与（改名不该算内容变动）
+        rec.pop('name', None)
+        rec.pop('data_name', None)
+        return _hash_json(rec)
+    except Exception:
+        return None
+
+
+def snapshot_signatures(payload):
+    """从快照 payload 算每个对象的指纹（与 object_signature 完全同源）。"""
+    out = {}
+    for name, rec in (payload.get('curves') or {}).items():
+        r = dict(rec)
+        r.pop('name', None)
+        r.pop('data_name', None)
+        out[name] = _hash_json(r)
+    for name, rec in (payload.get('meshes') or {}).items():
+        r = dict(rec)
+        r.pop('name', None)
+        out[name] = _hash_json(r)
+    return out
+
+
+def diff_against_latest():
+    """当前场景 vs 最新快照的差异。"""
+    snaps = list_snapshots()
+    result = {'snapshot': None, 'timestamp': '',
+              'added': [], 'modified': [], 'deleted': [], 'unchanged': []}
+    if not snaps:
+        return result
+    txt, meta = snaps[0]
+    result['snapshot'] = txt.name
+    result['timestamp'] = meta.get('time', '')
+    try:
+        payload = load_payload(txt)
+    except Exception:
+        return result
+    old_sigs = snapshot_signatures(payload)
+
+    cur_sigs = {}
+    for ob in bpy.data.objects:
+        if ob.type not in {'CURVE', 'MESH'}:
+            continue
+        sig = object_signature(ob)
+        if sig is not None:
+            cur_sigs[ob.name] = sig
+
+    for name, sig in cur_sigs.items():
+        if name not in old_sigs:
+            result['added'].append(name)
+        elif old_sigs[name] != sig:
+            result['modified'].append(name)
+        else:
+            result['unchanged'].append(name)
+    for name in old_sigs:
+        if name not in cur_sigs:
+            result['deleted'].append(name)
+    for k in ('added', 'modified', 'deleted', 'unchanged'):
+        result[k].sort()
+    return result
+
+
+def changed_names():
+    """相对最新快照有变动的对象名集合（供大纲高亮）。无快照返回空集。"""
+    try:
+        d = diff_against_latest()
+        if d['snapshot']:
+            return set(d['added']) | set(d['modified'])
+    except Exception:
+        pass
+    return set()
+
+
 def delete_snapshot(txt):
     if txt is not None and txt.name in bpy.data.texts:
         bpy.data.texts.remove(txt)
@@ -734,45 +887,24 @@ def delete_snapshot(txt):
     return False
 
 
-def rename_snapshot(txt, new_note):
-    """改快照的备注。
-
-    快照名格式是 hc_snap/<stamp>_<备注>。改名 = 保留时间戳部分，替换备注。
-    同时改写 payload 里的 note 字段（read 时优先用 payload 的 note）。
-    """
+def rename_snapshot(txt, new_message):
+    """改快照的 commit message（v0.45.0：id 是固定的，只改 message）。"""
     if txt is None or txt.name not in bpy.data.texts:
         return None
-    new_note = (new_note or '').strip()
-    # 取出原名里的时间戳部分（hc_snap/ 之后、第一个 _ 之前的两段）
-    rest = txt.name[len(TEXT_PREFIX):]
-    parts = rest.split('_', 2)
-    if len(parts) >= 2:
-        stamp = f'{parts[0]}_{parts[1]}'
-    else:
-        stamp = rest
-    safe = ''.join(c for c in new_note if c not in BAD_CHARS).strip()[:30]
-    target = f'{TEXT_PREFIX}{stamp}' + (f'_{safe}' if safe else '')
-
-    # 先改 payload 里的 note（这样即使改名失败备注也更新了）
+    msg = (new_message or '').strip()
+    if not msg:
+        return None
     try:
         data = load_payload(txt)
-        data['note'] = new_note
-        raw = json.dumps(data, ensure_ascii=False).encode('utf-8')
-        comp = zlib.compress(raw, 6)
-        txt.clear()
-        txt.write(base64.b64encode(comp).decode('ascii'))
     except Exception:
-        pass
-
-    # 再改 Text 名字
-    old_name = txt.name
-    if target != old_name:
-        if bpy.data.texts.get(target) is not None:
-            return None          # 目标名已被占用
-        try:
-            txt.name = target
-        except Exception:
-            return old_name
+        return None
+    data['message'] = msg
+    data['note'] = msg
+    data['auto'] = msg.startswith(AUTO_PREFIX)
+    raw = json.dumps(data, ensure_ascii=False).encode('utf-8')
+    comp = zlib.compress(raw, 6)
+    txt.clear()
+    txt.write(base64.b64encode(comp).decode('ascii'))
     return txt.name
 
 
@@ -794,7 +926,7 @@ def cleanup_snapshots(keep=10, only_auto=False, min_age_hours=0):
     cands = []
     for txt, meta in snaps:
         note = meta.get('note') or ''
-        if only_auto and '自动备份' not in note:
+        if only_auto and not meta.get('auto'):
             continue
         cands.append((txt, meta))
 
@@ -822,24 +954,31 @@ def cleanup_snapshots(keep=10, only_auto=False, min_age_hours=0):
 
 
 class CH_OT_snapshot_create(bpy.types.Operator):
-    """拍快照：把当前曲线状态存进 .blend（可选包含网格）"""
+    """提交快照：把当前曲线状态存进 .blend（类似 git commit）"""
     bl_idname = 'curve_hair.snapshot_create'
-    bl_label = '拍快照'
+    bl_label = '提交快照'
     bl_description = '把当前所有曲线（可选含网格）的状态存为快照，随 .blend 一起保存'
     bl_options = {'REGISTER'}
 
-    note: bpy.props.StringProperty(name='备注', default='',
-                                   description='给这个版本起个名字，例如「前发重做前」')
+    message: bpy.props.StringProperty(
+        name='说明',
+        default='',
+        description='必填：这次改动做了什么（类似 git commit message）')
     include_meshes: bpy.props.BoolProperty(
         name='包含网格', default=False,
         description='把网格顶点也存进去（体积大很多，只在需要保护手改网格时勾选）')
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self, width=320)
+        self.message = ''
+        return context.window_manager.invoke_props_dialog(self, width=360)
 
     def draw(self, context):
         layout = self.layout
-        layout.prop(self, 'note', text='备注')
+        layout.label(text=f'即将提交为 #{next_id()}', icon='BOOKMARKS')
+        layout.separator()
+        layout.prop(self, 'message', text='说明')
+        if not (self.message or '').strip():
+            layout.label(text='说明不能为空', icon='ERROR')
         layout.prop(self, 'include_meshes')
         if self.include_meshes:
             n = sum(1 for o in bpy.data.objects if o.type == 'MESH')
@@ -850,16 +989,20 @@ class CH_OT_snapshot_create(bpy.types.Operator):
             layout.label(text=f'已有 {n_txt} 个快照，建议清理旧的', icon='INFO')
 
     def execute(self, context):
+        msg = (self.message or '').strip()
+        if not msg:
+            self.report({'ERROR'}, '必须填写说明（类似 git commit message）')
+            return {'CANCELLED'}
         try:
-            txt, stats = capture(include_meshes=self.include_meshes,
-                                 note=self.note)
+            txt, stats = capture(include_meshes=self.include_meshes, note=msg)
         except Exception as e:
             self.report({'ERROR'}, f'快照失败：{e}')
             return {'CANCELLED'}
         self.report({'INFO'},
-                    f'已拍快照「{txt.name}」：{stats["curves"]} 条曲线'
-                    + (f'、{stats["meshes"]} 个网格' if stats['meshes'] else '')
-                    + f'（{stats["stored_kb"]:.1f} KB）')
+                    f'已提交 #{stats["id"]:04d}：{msg[:30]}'
+                    + (f'（{stats["curves"]} 曲线'
+                       + (f'、{stats["meshes"]} 网格' if stats['meshes'] else '')
+                       + f'，{stats["stored_kb"]:.1f} KB）'))
         return {'FINISHED'}
 
 
@@ -894,7 +1037,7 @@ class CH_OT_snapshot_restore(bpy.types.Operator):
             if any(o.type == 'CURVE' for o in bpy.data.objects):
                 btxt, _bs = capture(
                     include_meshes=self.include_meshes,
-                    note=f'恢复前自动备份 来自 {self.name}')
+                    note=f'{AUTO_PREFIX}恢复前备份（回到 #{snapshot_id(txt) or "?"}）')
                 backup_name = btxt.name
         except Exception as e:
             self.report({'WARNING'}, f'自动备份失败（继续恢复）：{e}')
@@ -1038,28 +1181,62 @@ class CH_PT_snapshots(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        layout.operator('curve_hair.snapshot_create', text='拍快照', icon='ADD')
+
+        # ---- 变动检测
+        try:
+            d = diff_against_latest()
+        except Exception:
+            d = {'snapshot': None, 'added': [], 'modified': [],
+                 'deleted': [], 'unchanged': [], 'timestamp': ''}
+        if d['snapshot']:
+            n_chg = len(d['added']) + len(d['modified']) + len(d['deleted'])
+            box = layout.box()
+            if n_chg:
+                box.label(text=f'相对最新快照有 {n_chg} 处变动', icon='ERROR')
+                if d['modified']:
+                    box.label(text=f'  改动 {len(d["modified"])} 个', icon='GREASEPENCIL')
+                if d['added']:
+                    box.label(text=f'  新增 {len(d["added"])} 个', icon='ADD')
+                if d['deleted']:
+                    box.label(text=f'  删除 {len(d["deleted"])} 个', icon='REMOVE')
+            else:
+                box.label(text='与最新快照一致', icon='CHECKMARK')
+        else:
+            layout.label(text='还没有快照', icon='INFO')
+
+        layout.separator()
+        col = layout.column(align=True)
+        col.operator('curve_hair.snapshot_create', text='提交快照', icon='ADD')
+
         snaps = list_snapshots()
         if not snaps:
-            layout.label(text='还没有快照', icon='INFO')
             return
+
         layout.separator()
         box = layout.box()
         for txt, meta in snaps[:20]:
+            sid = meta.get('id')
             row = box.row(align=True)
-            col = row.column(align=True)
-            title = meta.get('note') or meta.get('stamp', txt.name)
-            col.label(text=title[:24], icon='TEXT' if meta.get('ok') else 'ERROR')
-            sub = col.row()
+            head = f'#{sid:04d}' if sid else '?'
+            # 最新的是一个标记
+            if txt is snaps[0][0]:
+                head = '★' + head
+            op = row.operator('curve_hair.snapshot_restore', text=head,
+                              icon='LOOP_BACK')
+            op.name = txt.name
+
+            c = row.column(align=True)
+            msg = (meta.get('message') or '(无说明)')
+            c.label(text=msg[:26])
+            sub = c.row()
             sub.active = False
             info = meta.get('time', '')
             if meta.get('curves') or meta.get('meshes'):
                 info += f' · {meta["curves"]}曲线'
                 if meta['meshes']:
-                    info += f' {meta["meshes"]}网格'
+                    info += f'/{meta["meshes"]}网格'
             sub.label(text=info[:30])
-            op = row.operator('curve_hair.snapshot_restore', text='', icon='LOOP_BACK')
-            op.name = txt.name
+
             op = row.operator('curve_hair.snapshot_rename', text='', icon='SYNTAX_ON')
             op.name = txt.name
             op = row.operator('curve_hair.snapshot_delete', text='', icon='X')
@@ -1067,11 +1244,10 @@ class CH_PT_snapshots(bpy.types.Panel):
         if len(snaps) > 20:
             layout.label(text=f'… 共 {len(snaps)} 个（只显示最近 20 个）')
 
-        # ---- 清理
         if len(snaps) > 1:
             layout.separator()
-            row = layout.row(align=True)
-            row.operator('curve_hair.snapshot_cleanup', text='清理旧快照', icon='TRASH')
+            layout.operator('curve_hair.snapshot_cleanup', text='清理旧快照',
+                            icon='TRASH')
 
 
 classes = (

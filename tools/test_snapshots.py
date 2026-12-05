@@ -332,9 +332,9 @@ def main():
     snaps = SN.list_snapshots()
     P(f'恢复后快照数: {len(snaps)}（恢复前 {n_before}）')
     check('自动备份已生成', len(snaps) >= n_before + 1, f'{len(snaps)} vs {n_before}+1')
-    auto = [s for s, m in snaps if '自动备份' in (m.get('note') or '')]
+    auto = [s for s, m in snaps if m.get('auto')]
     P(f'  自动备份快照: {[s.name for s in auto]}')
-    check('备份带「自动备份」标记', len(auto) >= 1, str(len(auto)))
+    check('自动备份带 auto 标记', len(auto) >= 1, str(len(auto)))
 
     # 从自动备份能回退到恢复前的状态
     if auto:
@@ -357,15 +357,14 @@ def main():
     txt_r, _sr = SN.capture(note='原始备注')
     old_name = txt_r.name
     P(f'原快照名: {old_name}')
-    new_name = SN.rename_snapshot(txt_r, '新的备注')
-    P(f'改名后: {new_name}')
-    check('重命名成功', new_name is not None and new_name != old_name, str(new_name))
-    check('新名字含新备注', '新的备注' in (new_name or ''), str(new_name))
-    check('时间戳保留', old_name[len(SN.TEXT_PREFIX):][:15] in (new_name or ''),
-          f'{old_name} -> {new_name}')
-    meta = SN.parse_meta(bpy.data.texts.get(new_name))
-    check('payload 里的备注也更新了', meta.get('note') == '新的备注',
-          str(meta.get('note')))
+    ret = SN.rename_snapshot(txt_r, '新的备注')
+    P(f'改名后返回: {ret}')
+    check('重命名成功', ret is not None, str(ret))
+    meta = SN.parse_meta(bpy.data.texts.get(old_name))
+    check('message 已更新', meta.get('message') == '新的备注',
+          str(meta.get('message')))
+    check('id 不变（Text 名不变）', bpy.data.texts.get(old_name) is not None,
+          old_name)
 
     # ============ 11) 清理旧快照
     for t in list(bpy.data.texts):
@@ -378,12 +377,12 @@ def main():
         made.append(t2.name)
         _tm.sleep(0.01)          # 保证时间戳不同
     for i in range(4):
-        t3, _s3 = SN.capture(note=f'恢复前自动备份 {i}')
+        t3, _s3 = SN.capture(note=f'{SN.AUTO_PREFIX}自动备份 {i}')
         _tm.sleep(0.01)
     all_snaps = SN.list_snapshots()
     P(f'造了 {len(all_snaps)} 个快照（6 手动 + 4 自动）')
-    n_manual = sum(1 for _t, m in all_snaps if '自动备份' not in (m.get('note') or ''))
-    n_auto = sum(1 for _t, m in all_snaps if '自动备份' in (m.get('note') or ''))
+    n_manual = sum(1 for _t, m in all_snaps if not m.get('auto'))
+    n_auto = sum(1 for _t, m in all_snaps if m.get('auto'))
     check('手动快照 6 个', n_manual == 6, str(n_manual))
     check('自动快照 4 个', n_auto == 4, str(n_auto))
 
@@ -391,8 +390,8 @@ def main():
     removed = SN.cleanup_snapshots(keep=2, only_auto=True)
     P(f'清理（只清自动，保留最新2）: 删了 {len(removed)} 个')
     left = SN.list_snapshots()
-    left_manual = sum(1 for _t, m in left if '自动备份' not in (m.get('note') or ''))
-    left_auto = sum(1 for _t, m in left if '自动备份' in (m.get('note') or ''))
+    left_manual = sum(1 for _t, m in left if not m.get('auto'))
+    left_auto = sum(1 for _t, m in left if m.get('auto'))
     P(f'  剩余: 手动 {left_manual}, 自动 {left_auto}')
     check('手动快照全保留', left_manual == 6, str(left_manual))
     check('自动快照只保留最新2个', left_auto == 2, str(left_auto))
