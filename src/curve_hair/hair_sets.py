@@ -123,6 +123,34 @@ def get_group(short_name):
     return find_group_coll(short_name)
 
 
+# 默认分组（初始化用）
+DEFAULT_GROUPS = ('hair_front', 'hair_side', 'hair_back', 'hair_detail')
+
+
+def missing_default_groups():
+    """还没创建过的默认分组名列表。"""
+    have = set(group_names())
+    return [g for g in DEFAULT_GROUPS if g not in have]
+
+
+def init_default_groups():
+    """创建默认分组（只创建不存在的）。
+
+    返回 (新建列表, 已存在列表)。
+    """
+    exist = set(group_names())
+    made = []
+    existed = []
+    for name in DEFAULT_GROUPS:
+        if name in exist:
+            existed.append(name)
+            continue
+        col = ensure_group(name)
+        if col is not None:
+            made.append(name)
+    return made, existed
+
+
 def ensure_group(name):
     """取得或创建分组集合。返回集合对象（失败返回 None）。
 

@@ -1,0 +1,24 @@
+PASS CH_PT_main 已移除 CH_PT_main
+PASS CH_OT_tab_set 已移除 CH_OT_tab_set
+PASS CH_MT_specials_profile 已移除 CH_MT_specials_profile
+PASS CH_MT_specials_hair 已移除 CH_MT_specials_hair
+PASS CH_MT_specials_haircurve 已移除 CH_MT_specials_haircurve
+PASS CH_UL_Profile 已移除 CH_UL_Profile
+PASS CH_UL_Hair 已移除 CH_UL_Hair
+PASS CH_UL_Haircurve 已移除 CH_UL_Haircurve
+PASS CH_PT_tube2_tools 已移除 CH_PT_tube2_tools
+PASS CH_PT_curve_tools 已移除 CH_PT_curve_tools
+PASS 轮廓 Shape 面板已注册 
+PASS 发型集合面板仍在 
+PASS 版本快照面板仍在 
+PASS 无选中时 draw 不崩溃 
+  无选中时的算子: ['curve_hair.hot_reload']
+PASS 无选中时只有热重载按钮 ['curve_hair.hot_reload']
+PASS 有选中时 draw 不崩溃 
+  有选中时的算子: ['curve_hair.edit_curve_profile', 'curve_hair.hot_reload']
+PASS 有选中时有编辑按钮 ['curve_hair.edit_curve_profile', 'curve_hair.hot_reload']
+PASS 有热重载按钮 ['curve_hair.edit_curve_profile', 'curve_hair.hot_reload']
+PASS 只有 2~3 个算子（精简） ['curve_hair.edit_curve_profile', 'curve_hair.hot_reload']
+  标签: ['「testProf」只被 1 条曲线使用']
+
+RESULT 19 passed, 0 failed

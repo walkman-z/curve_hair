@@ -100,6 +100,34 @@ class CH_OT_group_add(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class CH_OT_groups_init(bpy.types.Operator):
+    """初始化默认分组（hair_front / hair_side / hair_back / hair_detail）"""
+    bl_idname = 'curve_hair.groups_init'
+    bl_label = '初始化分组'
+    bl_description = ('一键创建常用的四个分组：前发 / 侧发 / 后发 / 细节。'
+                      '只创建还不存在的，已有的不动')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        # 四个都齐了就不能再执行
+        return bool(HS.missing_default_groups())
+
+    def execute(self, context):
+        missing = HS.missing_default_groups()
+        if not missing:
+            self.report({'INFO'}, '默认分组都已存在')
+            return {'CANCELLED'}
+        made, existed = HS.init_default_groups()
+        if existed:
+            self.report({'INFO'},
+                        f'已创建 {len(made)} 个分组（{", ".join(made)}），'
+                        f'跳过已存在的 {len(existed)} 个')
+        else:
+            self.report({'INFO'}, f'已创建 {len(made)} 个分组：{", ".join(made)}')
+        return {'FINISHED'}
+
+
 class CH_OT_group_remove(bpy.types.Operator):
     """删除分组（组内对象移到根集合，不删对象）"""
     bl_idname = 'curve_hair.group_remove'
@@ -486,6 +514,12 @@ def draw_outliner(layout, context):
     op.group = ''
     row.operator('curve_hair.move_to_profiles', text='', icon='MOD_CURVE')
 
+    # 还没有默认分组时，提供一个一键初始化入口
+    if HS.missing_default_groups():
+        row2 = layout.row(align=True)
+        row2.operator('curve_hair.groups_init', text='初始化分组',
+                      icon='PRESET')
+
     # ---- 过滤
     layout.prop(sc, f'["{FILTER_KEY}"]', text='', icon='VIEWZOOM') \
         if False else None
@@ -571,6 +605,7 @@ class CH_OT_outliner_popup(bpy.types.Operator):
 
 classes = (
     CH_OT_group_add,
+    CH_OT_groups_init,
     CH_OT_group_remove,
     CH_OT_group_rename,
     CH_OT_group_toggle_visible,
