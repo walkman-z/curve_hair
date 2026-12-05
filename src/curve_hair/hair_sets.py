@@ -124,7 +124,8 @@ def get_group(short_name):
 
 
 # 默认分组（初始化用）
-DEFAULT_GROUPS = ('hair_front', 'hair_side', 'hair_back', 'hair_detail')
+DEFAULT_GROUPS = ('hair_front', 'hair_side', 'hair_back', 'hair_detail',
+                  'hair_inside')
 
 
 def missing_default_groups():

@@ -55,14 +55,14 @@ def main():
     check('初始状态一个分组都没有', HS.group_names() == [], str(HS.group_names()))
     missing = HS.missing_default_groups()
     P(f'缺失的分组: {missing}')
-    check('四个都缺', len(missing) == 4, str(missing))
+    check('全部缺失', len(missing) == len(HS.DEFAULT_GROUPS), str(missing))
 
     cls = bpy.types.CURVE_HAIR_OT_groups_init
     check('poll 通过（可执行）', cls.poll(bpy.context) is True)
 
     made, existed = HS.init_default_groups()
     P(f'\n初始化: 新建 {made} | 已存在 {existed}')
-    check('创建了 4 个', len(made) == 4, str(made))
+    check('创建了全部', len(made) == len(HS.DEFAULT_GROUPS), str(made))
     check('没有已存在的', existed == [], str(existed))
 
     names = HS.group_names()
@@ -82,7 +82,7 @@ def main():
             check(f'「{g}」在根集合下', col.name in root.children, col.name)
 
     # ============ 3) 全部存在 → poll 失败
-    check('四个都齐后 poll 失败', cls.poll(bpy.context) is False)
+    check('全部齐后 poll 失败', cls.poll(bpy.context) is False)
     check('missing 为空', HS.missing_default_groups() == [])
 
     try:
@@ -97,17 +97,21 @@ def main():
     HS.remove_group('hair_detail')
     names2 = HS.group_names()
     P(f'\n删掉两个后: {names2}')
-    check('剩 2 个', len(names2) == 2, str(names2))
+    check('剩 3 个', len(names2) == len(HS.DEFAULT_GROUPS) - 2, str(names2))
     check('missing 是那两个',
           set(HS.missing_default_groups()) == {'hair_side', 'hair_detail'},
           str(HS.missing_default_groups()))
+    check('包含 hair_inside', 'hair_inside' in HS.DEFAULT_GROUPS,
+          str(HS.DEFAULT_GROUPS))
     check('poll 重新通过', cls.poll(bpy.context) is True)
 
     made2, existed2 = HS.init_default_groups()
     P(f'补建: 新建 {made2} | 跳过 {existed2}')
     check('只补建 2 个', len(made2) == 2, str(made2))
-    check('跳过已有 2 个', len(existed2) == 2, str(existed2))
-    check('4 个又齐了', len(HS.group_names()) == 4, str(HS.group_names()))
+    check('跳过已有的', len(existed2) == len(HS.DEFAULT_GROUPS) - 2,
+          str(existed2))
+    check('又齐了', len(HS.group_names()) == len(HS.DEFAULT_GROUPS),
+          str(HS.group_names()))
 
     # ============ 5) 不覆盖已有分组的内容
     c = bpy.data.curves.new('gc_test', 'CURVE')
