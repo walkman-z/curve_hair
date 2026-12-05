@@ -1,0 +1,25 @@
+PASS CH_MT_group_Profile 已移除 Profile
+PASS CH_MT_assign_Profile 已移除 Profile
+PASS CH_MT_group_Hair 已移除 Hair
+PASS CH_MT_assign_Hair 已移除 Hair
+PASS CH_MT_group_Haircurve 已移除 Haircurve
+PASS CH_MT_assign_Haircurve 已移除 Haircurve
+PASS 算子 group_new 仍在（兼容） group_new
+PASS 算子 group_set 仍在（兼容） group_set
+PASS 算子 group_delete 仍在（兼容） group_delete
+PASS 算子 item_assign_group 仍在（兼容） item_assign_group
+PASS 算子 item_remove_group 仍在（兼容） item_remove_group
+PASS CH_UL_Profile 仍注册 Profile
+PASS CH_UL_Hair 仍注册 Hair
+PASS CH_UL_Haircurve 仍注册 Haircurve
+
+正常列表: ['p0', 'p1']
+PASS 列表能看到两个轮廓 ['p0', 'p1']
+残留分组状态后的列表: ['p0', 'p1']
+PASS 残留分组状态不影响列表 ['p0', 'p1'] vs ['p0', 'p1']
+PASS 面板 draw 不崩溃 
+  面板里的菜单: ['CH_MT_specials_Profile']
+PASS 面板里没有旧分组菜单 ['CH_MT_specials_Profile']
+PASS 新分组功能仍可用 HC_测试组
+
+RESULT 19 passed, 0 failed

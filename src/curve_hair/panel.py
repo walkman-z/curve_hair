@@ -67,7 +67,12 @@ def _make_ui_classes():
         cap = ptype.capitalize()
         out["ul_" + ptype] = type(
             "CH_UL_%s" % cap, (_ItemListMixin, bpy.types.UIList),
-            {"bl_idname": "CH_UL_%s" % cap, "ptype": ptype})
+            {"bl_idname": "CH_UL_%s" % cap, "ptype": ptype,
+             # v0.47.1：明确 list_id + 关掉过滤工具行。
+             # 不设 list_id 时 Blender 会在列表底部画一排默认控件
+             # （排序箭头 ▶ 和 ⋯ 菜单），容易被误认成「分组」相关的东西。
+             "list_id": "hc_%s_list" % ptype,
+             "use_filter_show": False})
     return out
 
 
@@ -185,10 +190,18 @@ class CH_PT_main(bpy.types.Panel):
     def _draw_common(self, context, layout, ptype, with_add=True):
         scene = context.scene
 
-        row = layout.row()
-        row.template_list("CH_UL_%s" % ptype.capitalize(), "",
-                          scene, mirror_prop(ptype),
-                          scene, index_prop(ptype), rows=5)
+        # v0.47.1：列表为空时改用文字提示，不画空的大框
+        rows = display_rows(context, ptype)
+        if rows:
+            row = layout.row()
+            row.template_list("CH_UL_%s" % ptype.capitalize(), "",
+                              scene, mirror_prop(ptype),
+                              scene, index_prop(ptype),
+                              rows=min(5, max(2, len(rows))))
+        else:
+            box = layout.box()
+            box.label(text="（还没有对象，点右侧 ＋ 新建）", icon='INFO')
+            row = layout.row()
         col = row.column(align=True)
         if with_add:
             op = col.operator("curve_hair.item_new", text="", icon='ADD')
