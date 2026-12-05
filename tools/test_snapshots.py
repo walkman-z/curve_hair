@@ -348,6 +348,61 @@ def main():
         check('能从自动备份回退', back_res == cur_res,
               f'{back_res} vs {cur_res}')
 
+    # ============ 10) 重命名快照
+    for t in list(bpy.data.texts):
+        if t.name.startswith(SN.TEXT_PREFIX):
+            bpy.data.texts.remove(t)
+    if bpy.data.objects.get('snapA') is None:
+        make_curve('snapA')
+    txt_r, _sr = SN.capture(note='原始备注')
+    old_name = txt_r.name
+    P(f'原快照名: {old_name}')
+    new_name = SN.rename_snapshot(txt_r, '新的备注')
+    P(f'改名后: {new_name}')
+    check('重命名成功', new_name is not None and new_name != old_name, str(new_name))
+    check('新名字含新备注', '新的备注' in (new_name or ''), str(new_name))
+    check('时间戳保留', old_name[len(SN.TEXT_PREFIX):][:15] in (new_name or ''),
+          f'{old_name} -> {new_name}')
+    meta = SN.parse_meta(bpy.data.texts.get(new_name))
+    check('payload 里的备注也更新了', meta.get('note') == '新的备注',
+          str(meta.get('note')))
+
+    # ============ 11) 清理旧快照
+    for t in list(bpy.data.texts):
+        if t.name.startswith(SN.TEXT_PREFIX):
+            bpy.data.texts.remove(t)
+    import time as _tm
+    made = []
+    for i in range(6):
+        t2, _s2 = SN.capture(note=f'手动{i}')
+        made.append(t2.name)
+        _tm.sleep(0.01)          # 保证时间戳不同
+    for i in range(4):
+        t3, _s3 = SN.capture(note=f'恢复前自动备份 {i}')
+        _tm.sleep(0.01)
+    all_snaps = SN.list_snapshots()
+    P(f'造了 {len(all_snaps)} 个快照（6 手动 + 4 自动）')
+    n_manual = sum(1 for _t, m in all_snaps if '自动备份' not in (m.get('note') or ''))
+    n_auto = sum(1 for _t, m in all_snaps if '自动备份' in (m.get('note') or ''))
+    check('手动快照 6 个', n_manual == 6, str(n_manual))
+    check('自动快照 4 个', n_auto == 4, str(n_auto))
+
+    # 只清自动备份，保留最新 2 个
+    removed = SN.cleanup_snapshots(keep=2, only_auto=True)
+    P(f'清理（只清自动，保留最新2）: 删了 {len(removed)} 个')
+    left = SN.list_snapshots()
+    left_manual = sum(1 for _t, m in left if '自动备份' not in (m.get('note') or ''))
+    left_auto = sum(1 for _t, m in left if '自动备份' in (m.get('note') or ''))
+    P(f'  剩余: 手动 {left_manual}, 自动 {left_auto}')
+    check('手动快照全保留', left_manual == 6, str(left_manual))
+    check('自动快照只保留最新2个', left_auto == 2, str(left_auto))
+
+    # 不限类型，保留最新 4 个
+    removed2 = SN.cleanup_snapshots(keep=4, only_auto=False)
+    left2 = SN.list_snapshots()
+    P(f'清理（全部类型，保留最新4）: 删了 {len(removed2)} 个，剩 {len(left2)}')
+    check('保留最新4个', len(left2) == 4, str(len(left2)))
+
     curve_hair.unregister()
 
 

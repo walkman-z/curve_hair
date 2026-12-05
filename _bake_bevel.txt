@@ -1,4 +1,4 @@
-PASS 倒角曲线识别出轮廓 <bpy_struct, Object("profBevel") at 0x000002862925F208>
+PASS 倒角曲线识别出轮廓 <bpy_struct, Object("profBevel") at 0x00000242A6E3C808>
 PASS 来源标记为 BEVEL BEVEL
 PASS 倒角路径算子 FINISHED {'FINISHED'}
 PASS 原曲线保留 

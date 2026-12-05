@@ -50,6 +50,7 @@ def _unpack(i):
 
 TEXT_PREFIX = 'hc_snap/'
 MAX_SNAPSHOTS = 50          # 超过这个数量时提示（不强制删）
+BAD_CHARS = frozenset(chr(c) for c in (92, 47, 58, 42, 63, 34, 60, 62, 124))  # \ / : * ? " < > |
 
 
 # ---------------------------------------------------------------- 序列化
@@ -733,7 +734,92 @@ def delete_snapshot(txt):
     return False
 
 
-# ---------------------------------------------------------------- 算子
+def rename_snapshot(txt, new_note):
+    """改快照的备注。
+
+    快照名格式是 hc_snap/<stamp>_<备注>。改名 = 保留时间戳部分，替换备注。
+    同时改写 payload 里的 note 字段（read 时优先用 payload 的 note）。
+    """
+    if txt is None or txt.name not in bpy.data.texts:
+        return None
+    new_note = (new_note or '').strip()
+    # 取出原名里的时间戳部分（hc_snap/ 之后、第一个 _ 之前的两段）
+    rest = txt.name[len(TEXT_PREFIX):]
+    parts = rest.split('_', 2)
+    if len(parts) >= 2:
+        stamp = f'{parts[0]}_{parts[1]}'
+    else:
+        stamp = rest
+    safe = ''.join(c for c in new_note if c not in BAD_CHARS).strip()[:30]
+    target = f'{TEXT_PREFIX}{stamp}' + (f'_{safe}' if safe else '')
+
+    # 先改 payload 里的 note（这样即使改名失败备注也更新了）
+    try:
+        data = load_payload(txt)
+        data['note'] = new_note
+        raw = json.dumps(data, ensure_ascii=False).encode('utf-8')
+        comp = zlib.compress(raw, 6)
+        txt.clear()
+        txt.write(base64.b64encode(comp).decode('ascii'))
+    except Exception:
+        pass
+
+    # 再改 Text 名字
+    old_name = txt.name
+    if target != old_name:
+        if bpy.data.texts.get(target) is not None:
+            return None          # 目标名已被占用
+        try:
+            txt.name = target
+        except Exception:
+            return old_name
+    return txt.name
+
+
+def cleanup_snapshots(keep=10, only_auto=False, min_age_hours=0):
+    """清理旧快照。
+
+    keep:         在【候选集合内】保留最新的 N 个（0 = 不限制）
+    only_auto:    候选只包含「自动备份」的，手动的一个不碰
+    min_age_hours: 只删超过这个小时数的（0 = 不限）
+
+    返回删除的名字列表。
+    """
+    import os as _os
+    snaps = list_snapshots()              # 已按名字倒序（新的在前）
+    if not snaps:
+        return []
+
+    # 先按条件筛出「候选」
+    cands = []
+    for txt, meta in snaps:
+        note = meta.get('note') or ''
+        if only_auto and '自动备份' not in note:
+            continue
+        cands.append((txt, meta))
+
+    # 候选里保留最新 keep 个，其余删除
+    doomed = []
+    for i, (txt, _meta) in enumerate(cands):
+        if keep and i < keep:
+            continue
+        if min_age_hours > 0:
+            try:
+                path = bpy.data.filepath
+                if path:
+                    age_h = (time.time() - _os.path.getmtime(path)) / 3600.0
+                    if age_h < min_age_hours:
+                        continue
+            except Exception:
+                pass
+        doomed.append(txt)
+
+    names = []
+    for txt in doomed:
+        names.append(txt.name)
+        delete_snapshot(txt)
+    return names
+
 
 class CH_OT_snapshot_create(bpy.types.Operator):
     """拍快照：把当前曲线状态存进 .blend（可选包含网格）"""
@@ -855,6 +941,91 @@ class CH_OT_snapshot_delete(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class CH_OT_snapshot_rename(bpy.types.Operator):
+    """重命名快照（改备注）"""
+    bl_idname = 'curve_hair.snapshot_rename'
+    bl_label = '重命名快照'
+    bl_options = {'REGISTER'}
+
+    name: bpy.props.StringProperty(default='')
+    note: bpy.props.StringProperty(name='备注', default='')
+
+    def invoke(self, context, event):
+        txt = bpy.data.texts.get(self.name)
+        if txt is not None:
+            meta = parse_meta(txt)
+            self.note = meta.get('note') or ''
+        return context.window_manager.invoke_props_dialog(self, width=320)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text='改这个快照的备注名：', icon='TEXT')
+        layout.prop(self, 'note', text='')
+
+    def execute(self, context):
+        txt = bpy.data.texts.get(self.name)
+        if txt is None:
+            self.report({'WARNING'}, '快照不存在')
+            return {'CANCELLED'}
+        new_name = rename_snapshot(txt, self.note)
+        if new_name is None:
+            self.report({'WARNING'}, '重命名失败：目标名已被占用')
+            return {'CANCELLED'}
+        self.report({'INFO'}, f'已重命名为「{new_name}」')
+        return {'FINISHED'}
+
+
+class CH_OT_snapshot_cleanup(bpy.types.Operator):
+    """清理旧快照"""
+    bl_idname = 'curve_hair.snapshot_cleanup'
+    bl_label = '清理旧快照'
+    bl_options = {'REGISTER'}
+
+    keep: bpy.props.IntProperty(
+        name='保留最新', default=10, min=1, max=200,
+        description='保留最近的这么多个快照，其余删掉')
+    only_auto: bpy.props.BoolProperty(
+        name='只清自动备份', default=True,
+        description='只删除「恢复前自动备份」生成的，手动拍的都保留')
+
+    def invoke(self, context, event):
+        snaps = list_snapshots()
+        n_auto = sum(1 for _t, m in snaps
+                     if '自动备份' in (m.get('note') or ''))
+        self.note_info = f'共 {len(snaps)} 个快照，其中自动备份 {n_auto} 个'
+        return context.window_manager.invoke_props_dialog(self, width=340)
+
+    def draw(self, context):
+        layout = self.layout
+        snaps = list_snapshots()
+        n_auto = sum(1 for _t, m in snaps
+                     if '自动备份' in (m.get('note') or ''))
+        layout.label(text=f'共 {len(snaps)} 个快照'
+                          f'（自动备份 {n_auto} 个）', icon='INFO')
+        layout.separator()
+        layout.prop(self, 'only_auto')
+        layout.prop(self, 'keep')
+        # 预览会删几个
+        doomed = 0
+        for i, (_t, m) in enumerate(snaps):
+            if self.only_auto and '自动备份' not in (m.get('note') or ''):
+                continue
+            if i < self.keep:
+                continue
+            doomed += 1
+        layout.separator()
+        layout.label(text=f'将删除 {doomed} 个',
+                     icon='ERROR' if doomed else 'CHECKMARK')
+
+    def execute(self, context):
+        names = cleanup_snapshots(keep=self.keep, only_auto=self.only_auto)
+        if not names:
+            self.report({'INFO'}, '没有需要清理的快照')
+        else:
+            self.report({'INFO'}, f'已清理 {len(names)} 个旧快照')
+        return {'FINISHED'}
+
+
 class CH_PT_snapshots(bpy.types.Panel):
     """版本快照（轻量版本控制）"""
     bl_idname = 'CH_PT_snapshots'
@@ -889,16 +1060,26 @@ class CH_PT_snapshots(bpy.types.Panel):
             sub.label(text=info[:30])
             op = row.operator('curve_hair.snapshot_restore', text='', icon='LOOP_BACK')
             op.name = txt.name
+            op = row.operator('curve_hair.snapshot_rename', text='', icon='SYNTAX_ON')
+            op.name = txt.name
             op = row.operator('curve_hair.snapshot_delete', text='', icon='X')
             op.name = txt.name
         if len(snaps) > 20:
             layout.label(text=f'… 共 {len(snaps)} 个（只显示最近 20 个）')
+
+        # ---- 清理
+        if len(snaps) > 1:
+            layout.separator()
+            row = layout.row(align=True)
+            row.operator('curve_hair.snapshot_cleanup', text='清理旧快照', icon='TRASH')
 
 
 classes = (
     CH_OT_snapshot_create,
     CH_OT_snapshot_restore,
     CH_OT_snapshot_delete,
+    CH_OT_snapshot_rename,
+    CH_OT_snapshot_cleanup,
     CH_PT_snapshots,
 )
 
