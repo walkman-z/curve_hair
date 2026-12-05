@@ -345,6 +345,50 @@ def main():
           '用户的集合' not in [x.name for x in m6.users_collection],
           str([x.name for x in m6.users_collection]))
 
+    # ============ 16) 组行收纳图标（move_to_group）也要连带轮廓和网格
+    HS.ensure_group('组行收纳')
+    c7 = make_curve('hair.grouprow')
+    prof7 = make_profile('prof.grouprow')
+    c7.data.bevel_mode = 'OBJECT'
+    c7.data.bevel_object = prof7
+    # 造一个带 hc_baked_from 的网格
+    me7 = bpy.data.meshes.new('hair.grouprow_mesh')
+    me7.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+                    [(0, 1), (1, 2), (2, 0)], [])
+    me7.update()
+    m7 = bpy.data.objects.new('hair.grouprow_mesh', me7)
+    sc.collection.objects.link(m7)
+    m7['hc_baked_from'] = 'hair.grouprow'
+
+    # 放在散落的用户集合里
+    loose = bpy.data.collections.new('散落集合')
+    sc.collection.children.link(loose)
+    for o in (c7, prof7, m7):
+        for cc in list(o.users_collection):
+            cc.objects.unlink(o)
+        loose.objects.link(o)
+
+    # 模拟：选中曲线 → 点组行收纳图标（走 move_to_group）
+    bpy.ops.object.select_all(action='DESELECT')
+    c7.select_set(True)
+    bpy.context.view_layer.objects.active = c7
+    res_m = bpy.ops.curve_hair.move_to_group('EXEC_DEFAULT',
+                                             group='组行收纳')
+    P(f'组行收纳: {res_m}')
+    check('组行收纳 FINISHED', res_m == {'FINISHED'}, str(res_m))
+    check('曲线进分组', [x.name for x in c7.users_collection] == ['HC_组行收纳'],
+          str([x.name for x in c7.users_collection]))
+    check('轮廓进轮廓集合',
+          [x.name for x in prof7.users_collection] == ['HC 轮廓'],
+          str([x.name for x in prof7.users_collection]))
+    check('网格进同一分组',
+          [x.name for x in m7.users_collection] == ['HC_组行收纳'],
+          str([x.name for x in m7.users_collection]))
+    check('三者都从散落集合移出',
+          all('散落集合' not in [x.name for x in o.users_collection]
+              for o in (c7, prof7, m7)),
+          str([[x.name for x in o.users_collection] for o in (c7, prof7, m7)]))
+
     curve_hair.unregister()
 
 

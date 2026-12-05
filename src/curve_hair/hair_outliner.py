@@ -8,6 +8,8 @@
 分组【不嵌套】，所以行渲染是两层：分组行 → 组内对象行。
 """
 
+import json
+
 import bpy
 
 from . import hair_sets as HS
@@ -253,9 +255,11 @@ class CH_OT_group_color(bpy.types.Operator):
 
 
 class CH_OT_move_to_group(bpy.types.Operator):
-    """把选中对象移到指定分组"""
+    """把选中对象收进指定分组（曲线的轮廓和网格一起处理）"""
     bl_idname = 'curve_hair.move_to_group'
-    bl_label = '移到分组'
+    bl_label = '收纳到分组'
+    bl_description = ('把选中的曲线/网格收进该分组。选中曲线时，'
+                      '它用的轮廓会进「HC 轮廓」集合，由它烘焙的网格跟同组')
     bl_options = {'REGISTER', 'UNDO'}
 
     group: bpy.props.StringProperty(default='')
@@ -266,16 +270,40 @@ class CH_OT_move_to_group(bpy.types.Operator):
         objs = [o for o in context.selected_objects
                 if o.type in {'CURVE', 'MESH'}]
         if not objs:
-            self.report({'WARNING'}, '先选中要移动的曲线或网格')
+            self.report({'WARNING'}, '先选中要收纳的曲线或网格')
             return {'CANCELLED'}
-        n = 0
+
+        # v0.51.0：走 migrate_object，而不是只搬对象本身。
+        # 之前用 move_object_to_group 只移动选中的那个对象，
+        # 曲线的轮廓和烘焙网格都不会跟过来（用户反馈的问题）。
+        nc = nm = np_ = 0
+        skipped = 0
         for ob in objs:
-            kind = HS.object_type(ob)
-            if kind == HS.T_PROFILE:
+            if HS.object_type(ob) == HS.T_PROFILE:
+                skipped += 1
                 continue        # 轮廓不归分组
-            if HS.move_object_to_group(ob, self.group):
-                n += 1
-        self.report({'INFO'}, f'已移动 {n} 个对象到「{self.group}」')
+            r = HS.migrate_object(ob, self.group)
+            if r is None:
+                skipped += 1
+                continue
+            nc += 1 if r.get('curve') else 0
+            nm += 1 if r.get('mesh') else 0
+            np_ += 1 if r.get('profile') else 0
+
+        parts = []
+        if nc:
+            parts.append(f'{nc} 条曲线')
+        if nm:
+            parts.append(f'{nm} 个网格')
+        if np_:
+            parts.append(f'{np_} 个轮廓')
+        if parts:
+            msg = f'已收纳 {"、".join(parts)} →「{self.group}」'
+            if skipped:
+                msg += f'（跳过 {skipped} 个）'
+            self.report({'INFO'}, msg)
+        else:
+            self.report({'WARNING'}, '没有可收纳的对象')
         return {'FINISHED'}
 
 
@@ -305,17 +333,36 @@ class CH_OT_migrate_selected(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     group: bpy.props.StringProperty(default='')
+    # v0.51.0：在 invoke 时把选中的对象名记下来。
+    # 弹窗关闭后 context.selected_objects 可能已丢失（尤其 EXEC 路径），
+    # execute 里重新取会得到空列表 → 报「没有可收纳的对象」。
+    targets: bpy.props.StringProperty(default='')
 
     def invoke(self, context, event):
         objs = HS.migratable_objects(context)
         if not objs:
             self.report({'WARNING'}, '先选中要收纳的曲线或网格')
             return {'CANCELLED'}
-        return context.window_manager.invoke_props_dialog(self, width=320)
+        self.targets = json.dumps([o.name for o in objs])
+        return context.window_manager.invoke_props_dialog(self, width=340)
+
+    def _targets(self, context):
+        """要收纳的对象：优先用 invoke 时记下的名字。"""
+        names = []
+        if self.targets:
+            try:
+                names = json.loads(self.targets)
+            except Exception:
+                names = []
+        if not names:
+            names = [o.name for o in HS.migratable_objects(context)]
+        return [bpy.data.objects[n] for n in names
+                if n in bpy.data.objects
+                and bpy.data.objects[n].type in {'CURVE', 'MESH'}]
 
     def draw(self, context):
         layout = self.layout
-        objs = HS.migratable_objects(context)
+        objs = self._targets(context)
         n_curve = sum(1 for o in objs if o.type == 'CURVE')
         n_mesh = sum(1 for o in objs if o.type == 'MESH')
         row = layout.row()
@@ -335,7 +382,15 @@ class CH_OT_migrate_selected(bpy.types.Operator):
             self.report({'WARNING'}, '请指定目标分组')
             return {'CANCELLED'}
         HS.ensure_group(name)
-        results = HS.migrate_selected(context, name)
+        objs = self._targets(context)
+        if not objs:
+            self.report({'WARNING'}, '没有可收纳的对象（选中丢失，请重新选择）')
+            return {'CANCELLED'}
+        results = {}
+        for ob in objs:
+            r = HS.migrate_object(ob, name)
+            if r:
+                results[ob.name] = r
         if not results:
             self.report({'WARNING'}, '没有可收纳的对象')
             return {'CANCELLED'}
