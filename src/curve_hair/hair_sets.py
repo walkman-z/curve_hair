@@ -18,10 +18,11 @@ import bpy
 # ---------------------------------------------------------------- 标记常量
 
 ROOT_NAME = 'HC 头发'            # 根集合名
-GROUP_TAG = 'hc_group'           # 分组集合上：组名（便于改名后识别）
+GROUP_PREFIX = 'HC_'             # 分组集合名前缀（避免和用户的集合撞名）
+GROUP_TAG = 'hc_group'           # 分组集合上：组名【不含前缀】
 GROUP_ID = 'hc_group_id'         # 分组集合上：稳定 id（改名不影响）
 TYPE_TAG = 'hc_type'             # 对象上：'curve' / 'mesh' / 'profile'
-GROUP_OF = 'hc_group_of'         # 对象上：所属分组集合名
+GROUP_OF = 'hc_group_of'         # 对象上：所属分组的【短名】
 
 PROFILES_COLL_NAME = 'HC 轮廓'    # 轮廓专用集合（永不显示）
 
@@ -67,6 +68,37 @@ def _hide_collection_objects(col):
         _set_visible(ob, False)
 
 
+def coll_name(short_name):
+    """短名 → 集合真名（带前缀）。"""
+    short_name = (short_name or '').strip()
+    if not short_name:
+        return ''
+    if short_name.startswith(GROUP_PREFIX):
+        return short_name          # 已经是真名
+    return GROUP_PREFIX + short_name
+
+
+def short_name(coll_or_name):
+    """集合真名 → 短名（去前缀）。也接受短名本身。"""
+    name = coll_or_name.name if hasattr(coll_or_name, 'name') else str(coll_or_name or '')
+    if name.startswith(GROUP_PREFIX):
+        return name[len(GROUP_PREFIX):]
+    return name
+
+
+def find_group_coll(short_name):
+    """按短名找分组集合（只认带标记的，绝不返回用户的同名集合）。"""
+    want = coll_name(short_name)
+    col = bpy.data.collections.get(want)
+    if col is not None and col.get(GROUP_TAG):
+        return col
+    # 名字被占但标记不在（比如用户手动改了名）：按标记扫
+    for c in bpy.data.collections:
+        if c.get(GROUP_TAG) == short_name:
+            return c
+    return None
+
+
 def group_collections():
     """所有分组集合（根集合下、带 hc_group 标记的子集合），按名字排序。"""
     root = root_collection(create=False)
@@ -78,48 +110,72 @@ def group_collections():
 
 
 def group_names():
-    return [c.name for c in group_collections()]
+    """所有分组的短名（不含前缀），按短名排序。"""
+    out = [c.get(GROUP_TAG) or short_name(c) for c in group_collections()]
+    out.sort()
+    return out
 
 
-def get_group(name):
-    if not name:
+def get_group(short_name):
+    """按短名取分组集合。"""
+    if not short_name:
         return None
-    return bpy.data.collections.get(name)
+    return find_group_coll(short_name)
 
 
 def ensure_group(name):
-    """取得或创建分组集合。返回集合对象。"""
-    name = (name or '').strip()
-    if not name:
+    """取得或创建分组集合。返回集合对象（失败返回 None）。
+
+    安全规则（v0.43.1，修两个会破坏用户数据的 bug）：
+      1) 只用【带前缀】的名字（HC_前发），绝不占用用户的同名集合
+      2) 绝不把已存在的集合从用户的父集合里搬走
+         —— 名字被非插件集合占着时，编号避让（HC_前发.001 → HC_前发 (2)）
+    """
+    short = short_name((name or '').strip())
+    if not short:
         return None
     root = root_collection(create=True)
-    col = bpy.data.collections.get(name)
-    if col is None:
-        col = bpy.data.collections.new(name)
-        root.children.link(col)
-    elif col.name not in root.children and not col.get('hc_profiles'):
-        # 已存在同名集合但在别处：挪到根集合下
-        for other in list(bpy.data.collections):
-            if col.name in other.children:
-                other.children.unlink(col)
-        root.children.link(col)
-    col[GROUP_TAG] = name
-    if GROUP_ID not in col.keys():
-        col[GROUP_ID] = name
+    if root is None:
+        return None
+
+    # 已存在（带标记）→ 直接返回
+    existing = find_group_coll(short)
+    if existing is not None:
+        existing[GROUP_TAG] = short
+        if GROUP_ID not in existing.keys():
+            existing[GROUP_ID] = short
+        return existing
+
+    # 建新的：名字带前缀；撞名就编号避让，绝不复用别人的集合
+    base = GROUP_PREFIX + short
+    cand = base
+    i = 2
+    while bpy.data.collections.get(cand) is not None:
+        cand = f'{base} ({i})'
+        i += 1
+    col = bpy.data.collections.new(cand)
+    root.children.link(col)
+    col[GROUP_TAG] = short
+    col[GROUP_ID] = short
+    col['hc_visible'] = True
     return col
 
 
 def remove_group(name, move_to_root=True):
     """删除分组集合。组内对象默认上移到根集合（不删对象）。"""
-    col = bpy.data.collections.get(name)
-    if col is None or not col.get(GROUP_TAG):
+    col = find_group_coll(short_name(name))
+    if col is None:
         return False
+    short = col.get(GROUP_TAG) or short_name(col)
     root = root_collection(create=False)
     if move_to_root and root is not None:
         for ob in list(col.objects):
             if ob.name not in root.objects:
                 root.objects.link(ob)
             col.objects.unlink(ob)
+            # 清掉归属标记（否则残留旧组名，UI 会误判）
+            if ob.get(GROUP_OF) == short:
+                del ob[GROUP_OF]
     bpy.data.collections.remove(col)
     return True
 
@@ -156,8 +212,9 @@ def group_of_object(ob):
     if ob is None:
         return None
     for c in ob.users_collection:
-        if c.get(GROUP_TAG):
-            return c.name
+        tag = c.get(GROUP_TAG)
+        if tag:
+            return tag
     return None
 
 
@@ -171,7 +228,7 @@ def move_object_to_group(ob, group_name):
             c.objects.unlink(ob)
     if ob.name not in col.objects:
         col.objects.link(ob)
-    ob[GROUP_OF] = group_name
+    ob[GROUP_OF] = short_name(group_name)
     return True
 
 
@@ -228,18 +285,39 @@ def group_visible(group_name):
 def set_visible_by_type(kind, on, only_in_group=None):
     """按对象类型批量显隐（用于「只看网格 / 只看曲线」）。
 
-    only_in_group: 限定分组名；None = 所有分组。
+    v0.43.1：同时处理【不在任何分组里】的对象（例如刚建还没归组的曲线），
+    否则它们不会跟随视图模式切换。隐藏的分组整体跳过（尊重组眼睛）。
     """
     n = 0
-    for g in group_collections() if only_in_group is None else [get_group(only_in_group)]:
+    if only_in_group is not None:
+        g = get_group(only_in_group)
+        targets = [g] if g is not None else []
+        include_loose = False
+    else:
+        targets = group_collections()
+        include_loose = True
+
+    for g in targets:
         if g is None:
             continue
-        if not group_visible(g.name):
+        if not group_visible(g.get(GROUP_TAG) or short_name(g)):
             continue        # 分组本身是隐藏的，不动
         for ob in g.objects:
             if object_type(ob) == kind:
                 _set_visible(ob, on)
                 n += 1
+
+    if include_loose:
+        # 散落在根集合/场景里、没进分组的同类型对象
+        for ob in bpy.data.objects:
+            if object_type(ob) != kind:
+                continue
+            if group_of_object(ob) is not None:
+                continue        # 已在分组里，上面处理过
+            if ob.get(TYPE_TAG) == T_PROFILE:
+                continue        # 轮廓恒定隐藏，不受视图模式影响
+            _set_visible(ob, on)
+            n += 1
     return n
 
 

@@ -73,6 +73,15 @@ class CH_OT_group_add(bpy.types.Operator):
     name: bpy.props.StringProperty(name='名称', default='新分组')
 
     def invoke(self, context, event):
+        # 默认名自动递增，避免重复点「新建分组」时静默复用同名集合
+        existing = set(HS.group_names())
+        if not self.name or self.name in existing:
+            base = '新分组'
+            i = 2
+            self.name = base if base not in existing else f'{base} {i}'
+            while self.name in existing:
+                i += 1
+                self.name = f'{base} {i}'
         return context.window_manager.invoke_props_dialog(self, width=280)
 
     def execute(self, context):
@@ -80,8 +89,8 @@ class CH_OT_group_add(bpy.types.Operator):
         if not name:
             self.report({'WARNING'}, '分组名不能为空')
             return {'CANCELLED'}
-        if name == HS.PROFILES_COLL_NAME:
-            self.report({'WARNING'}, f'「{name}」是保留名')
+        if name == HS.PROFILES_COLL_NAME or name.startswith(HS.GROUP_PREFIX):
+            self.report({'WARNING'}, f'「{name}」是保留名（分组前缀为 {HS.GROUP_PREFIX}）')
             return {'CANCELLED'}
         col = HS.ensure_group(name)
         if col is None:
@@ -135,19 +144,19 @@ class CH_OT_group_rename(bpy.types.Operator):
         new = (self.name or '').strip()
         if not old or not new or old == new:
             return {'CANCELLED'}
-        if new == HS.PROFILES_COLL_NAME:
+        if new == HS.PROFILES_COLL_NAME or new.startswith(HS.GROUP_PREFIX):
             self.report({'WARNING'}, f'「{new}」是保留名')
             return {'CANCELLED'}
         col = HS.get_group(old)
         if col is None:
             return {'CANCELLED'}
-        # 组内对象的归属标记跟着改
+        # 组内对象的归属标记跟着改（存短名）
         for ob in list(col.objects):
             ob[HS.GROUP_OF] = new
         col[HS.GROUP_TAG] = new
         col[HS.GROUP_ID] = new
         try:
-            col.name = new
+            col.name = HS.coll_name(new)      # 真名带前缀
         except Exception as e:
             self.report({'WARNING'}, f'改名失败：{e}')
             return {'CANCELLED'}
@@ -322,7 +331,7 @@ class CH_OT_view_mode(bpy.types.Operator):
 
 def _draw_group_row(layout, context, col, flt):
     """一个分组行：箭头 | 眼睛 | 色板 | 名字 | 移动到此组 | 删除"""
-    name = col.name
+    name = col.get(HS.GROUP_TAG) or HS.short_name(col)   # 短名（不含前缀）
     if not _matches_filter(name, flt):
         return False
 

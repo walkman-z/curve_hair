@@ -94,15 +94,18 @@ def main():
 
     # ============ 2) 分组增删改
     col = HS.ensure_group('前发')
-    check('新建分组', col is not None and col.name == '前发')
-    check('分组有标记', bool(col.get(HS.GROUP_TAG)))
-    check('分组在根集合下', '前发' in root.children)
+    check('新建分组', col is not None and col.name == 'HC_前发',
+          col.name if col else '')
+    check('集合名带 HC_ 前缀', col.name.startswith('HC_'), col.name)
+    check('分组标记存短名', col.get(HS.GROUP_TAG) == '前发',
+          str(col.get(HS.GROUP_TAG)))
+    check('分组在根集合下', col.name in root.children)
 
     HS.ensure_group('侧发')
     HS.ensure_group('后发')
     names = HS.group_names()
-    P(f'分组列表: {names}')
-    check('分组按名字排序', names == sorted(['前发', '侧发', '后发']), str(names))
+    P(f'分组列表（短名）: {names}')
+    check('group_names 返回短名', names == sorted(['前发', '侧发', '后发']), str(names))
 
     # 删除分组不删对象
     c1 = make_curve('hair.test')
@@ -113,6 +116,8 @@ def main():
     check('删组后曲线还在', bpy.data.objects.get('hair.test') is not None)
     check('删组后曲线回到根集合', 'hair.test' in bpy.data.objects
           and bpy.data.collections[HS.ROOT_NAME].objects.get('hair.test') is not None)
+    check('删组后残留标记已清', c1.get(HS.GROUP_OF) is None,
+          str(c1.get(HS.GROUP_OF)))
 
     # ============ 3) 单分组
     HS.ensure_group('A组')
@@ -120,8 +125,8 @@ def main():
     c2 = make_curve('hair.multi')
     HS.move_object_to_group(c2, 'A组')
     HS.move_object_to_group(c2, 'B组')
-    groups_of = [c.name for c in c2.users_collection if c.get(HS.GROUP_TAG)]
-    P(f'对象所属分组集合: {groups_of}')
+    groups_of = [c.get(HS.GROUP_TAG) for c in c2.users_collection if c.get(HS.GROUP_TAG)]
+    P(f'对象所属分组（短名）: {groups_of}')
     check('单分组：只在一个组里', len(groups_of) == 1 and groups_of[0] == 'B组',
           str(groups_of))
 
@@ -205,8 +210,52 @@ def main():
                                          group='待改名', name='新名字')
     col2 = HS.get_group('新名字')
     check('改名成功', col2 is not None, str(HS.group_names()))
+    check('改名后集合真名带前缀', col2.name == 'HC_新名字',
+          col2.name if col2 else '')
     check('改名后对象标记跟着改',
           c3.get(HS.GROUP_OF) == '新名字', str(c3.get(HS.GROUP_OF)))
+
+    # ============ 8) 前缀隔离：绝不动用户的同名集合
+    user_col = bpy.data.collections.new('用户的前发')
+    sc.collection.children.link(user_col)
+    g = HS.ensure_group('用户的前发')
+    check('不占用用户同名集合', g != user_col, f'{g.name} vs {user_col.name}')
+    check('插件集合带前缀', g.name == 'HC_用户的前发', g.name)
+    check('用户集合没被标记', not user_col.get(HS.GROUP_TAG))
+    check('用户集合仍在原位置', '用户的前发' in sc.collection.children)
+    check('用户集合内容不受影响', len(user_col.objects) == 0)
+
+    # ============ 9) 不把已存在的集合从用户父集合里搬走
+    sub = bpy.data.collections.new('HC_侧发_已存在')
+    user_col.children.link(sub)
+    g2 = HS.ensure_group('侧发_已存在')
+    check('撞名时编号避让', g2.name != 'HC_侧发_已存在', g2.name)
+    check('用户的集合没被搬走', 'HC_侧发_已存在' in user_col.children)
+    check('> 新集合在根下', g2.name in HS.root_collection().children, g2.name)
+    check('短名标记正确', g2.get(HS.GROUP_TAG) == '侧发_已存在',
+          str(g2.get(HS.GROUP_TAG)))
+    bpy.data.collections.remove(sub)
+
+    # ============ 10) 视图模式也管不在分组里的对象
+    loose = make_curve('hair.loose')
+    HS.tag_object(loose, HS.T_CURVE)
+    check('散落曲线不属于任何分组', HS.group_of_object(loose) is None)
+    HS.apply_view_mode('MESH')
+    check('MESH 模式下散落曲线被隐藏', loose.hide_viewport is True)
+    HS.apply_view_mode('CURVE')
+    check('CURVE 模式下散落曲线显示', loose.hide_viewport is False)
+
+    # ============ 11) 隐藏的组不被视图模式强制显示
+    HS.ensure_group('隐藏测试')
+    hc = make_curve('hair.hidden')
+    HS.move_object_to_group(hc, '隐藏测试')
+    HS.tag_object(hc, HS.T_CURVE, '隐藏测试')
+    HS.set_group_visible('隐藏测试', False)
+    check('组已隐藏', hc.hide_viewport is True)
+    HS.apply_view_mode('BOTH')
+    check('BOTH 模式不覆盖已隐藏的组', hc.hide_viewport is True)
+    HS.apply_view_mode('CURVE')
+    check('CURVE 模式也不覆盖已隐藏的组', hc.hide_viewport is True)
 
     curve_hair.unregister()
 
