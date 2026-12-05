@@ -1,0 +1,33 @@
+快照 #1: 2 曲线, 1 网格
+
+快照内容: 曲线 ['objA', 'objB'], 网格 ['objMesh']
+PASS 列出曲线 ['objA', 'objB']
+PASS 列出网格 ['objMesh']
+
+签出 objA: restored
+PASS 签出返回 restored restored
+PASS objA 已还原 0.1
+PASS objB 未受影响（仍是 9.0） 9.0
+PASS 网格未受影响 9.0
+签出 objMesh: restored
+PASS 网格签出成功 restored
+PASS 网格顶点已还原 0.0
+PASS objB 仍未受影响 9.0
+
+签出快照里没有的 objC: None
+PASS 不在快照里返回 None None
+PASS objB 已删除 
+签出已删除的 objB: created
+PASS 已删除对象能重建 created
+PASS 重建的对象存在 
+PASS 重建的曲线数据正确 0.2
+
+批量签出: {'objA': 'restored', 'objMesh': 'restored'}
+PASS 批量签出两个 {'objA': 'restored', 'objMesh': 'restored'}
+PASS objA 还原 0.1
+PASS objMesh 还原 0.0
+PASS 签出算子 FINISHED {'FINISHED'}
+PASS 算子签出后 objA 已还原 0.1
+PASS 无快照时签出被拒绝 
+
+RESULT 20 passed, 0 failed

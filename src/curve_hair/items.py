@@ -77,16 +77,14 @@ def active_group(context, ptype):
 
 
 def display_rows(context, ptype):
-    """列表当前显示的物品名（分组过滤 + 名称排序），UIList 与行选择共用。"""
-    g = active_group(context, ptype)
-    rows = []
-    for name in item_names(ptype):
-        obj = bpy.data.objects.get(name)
-        if obj is None:
-            continue
-        og = item_group_name(obj, ptype)
-        if g == 'ALL' or (g == 'NONE' and not og) or og == g:
-            rows.append(name)
+    """列表当前显示的物品名（名称排序）。
+
+    v0.47.0：不再按旧的分组过滤 —— 分组 UI 已移除，分组统一走「发型集合」大纲。
+    这里刻意忽略 scene 上可能残留的 hc_group_active_* 值，否则老文件里的
+    残留状态会让列表被静默过滤且无法恢复。
+    """
+    rows = [name for name in item_names(ptype)
+            if bpy.data.objects.get(name) is not None]
     return sorted(rows, key=str.lower)
 
 

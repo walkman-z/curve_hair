@@ -8,9 +8,6 @@ import bpy
 
 from .items import (
     TYPE_SPECS,
-    item_group_name,
-    root_children_names,
-    active_group,
     display_rows,
     active_item,
     mirror_prop,
@@ -48,8 +45,7 @@ class _ItemListMixin:
             layout.label(text=item.name, icon='ERROR')
             return
         selected = obj.select_get()
-        g = item_group_name(obj, self.ptype)
-        gtext = f"  「{g}」" if g else ""
+        gtext = ""          # v0.47.0：分组信息改在大纲里显示
         extra = ""
         if self.ptype in ("profile", "haircurve"):
             extra = f"  ({usage_count(obj)})"
@@ -60,58 +56,18 @@ class _ItemListMixin:
         op.name = item.name
 
 
-class _GroupMenuMixin:
-    ptype = "profile"
-
-    def draw(self, context):
-        layout = self.layout
-        g = active_group(context, self.ptype)
-
-        def item(name, label):
-            icn = 'CHECKMARK' if g == name else 'BLANK1'
-            op = layout.operator("curve_hair.group_set", text=label, icon=icn)
-            op.ptype = self.ptype
-            op.name = name
-
-        item('ALL', "全部")
-        item('NONE', "未分组")
-        layout.separator()
-        for name in root_children_names(self.ptype):
-            item(name, name)
-
-
-class _AssignMenuMixin:
-    ptype = "profile"
-
-    def draw(self, context):
-        layout = self.layout
-        names = root_children_names(self.ptype)
-        if not names:
-            layout.label(text="（暂无分组，先点 ＋ 新增）", icon='INFO')
-            return
-        for name in names:
-            op = layout.operator("curve_hair.item_assign_group", text=name,
-                                 icon='FILE_FOLDER')
-            op.ptype = self.ptype
-            op.name = name
-
-
 def _make_ui_classes():
-    """按类型生成 UIList / 分组菜单 / 指定分组菜单类。"""
+    """按类型生成 UIList 类。
+
+    v0.47.0：去掉了旧的「分组菜单 / 指定分组菜单」——分组管理统一走
+    「发型集合」大纲（hair_sets / hair_outliner）。
+    """
     out = {}
     for ptype in TYPE_SPECS:
         cap = ptype.capitalize()
         out["ul_" + ptype] = type(
             "CH_UL_%s" % cap, (_ItemListMixin, bpy.types.UIList),
             {"bl_idname": "CH_UL_%s" % cap, "ptype": ptype})
-        out["gm_" + ptype] = type(
-            "CH_MT_group_%s" % cap, (_GroupMenuMixin, bpy.types.Menu),
-            {"bl_idname": "CH_MT_group_%s" % cap, "bl_label": "分组",
-             "ptype": ptype})
-        out["am_" + ptype] = type(
-            "CH_MT_assign_%s" % cap, (_AssignMenuMixin, bpy.types.Menu),
-            {"bl_idname": "CH_MT_assign_%s" % cap, "bl_label": "指定分组",
-             "ptype": ptype})
     return out
 
 
@@ -228,20 +184,6 @@ class CH_PT_main(bpy.types.Panel):
 
     def _draw_common(self, context, layout, ptype, with_add=True):
         scene = context.scene
-
-        g = active_group(context, ptype)
-        glabel = {"ALL": "全部", "NONE": "未分组"}.get(g, g)
-        row = layout.row(align=True)
-        row.menu("CH_MT_group_%s" % ptype.capitalize(),
-                 text=f"分组: {glabel}", icon='DOWNARROW_HLT')
-        op = row.operator("curve_hair.group_new", text="", icon='ADD')
-        op.ptype = ptype
-        row = layout.row(align=True)
-        row.menu("CH_MT_assign_%s" % ptype.capitalize(), text="指定分组")
-        op = row.operator("curve_hair.item_remove_group", text="从分组移除")
-        op.ptype = ptype
-        op = row.operator("curve_hair.group_delete", text="删除分组")
-        op.ptype = ptype
 
         row = layout.row()
         row.template_list("CH_UL_%s" % ptype.capitalize(), "",
@@ -435,6 +377,11 @@ class CH_PT_main(bpy.types.Panel):
                              text="转为网格（加锐边/缝合边）", icon='MOD_MESHDEFORM')
                 box.label(text=f"生成「{act.name}_mesh」，原曲线自动隐藏；再次执行会覆盖",
                           icon='INFO')
+
+
+def _PT_main_draw_common(self, context, layout, ptype):
+    """测试用：面板 _draw_common 的模块级入口（Panel 类无法直接实例化）。"""
+    return CH_PT_main._draw_common(self, context, layout, ptype)
 
 
 classes = (
