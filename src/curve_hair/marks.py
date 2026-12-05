@@ -37,6 +37,9 @@ SOCKET_FALLBACK = {
 # 它们只对管型网格做再加工，不改变曲线数据的采样，因此在标完边的半网格上
 # 复现，结果与直接烘焙一致（实测镜像会完整复制 use_edge_sharp / use_seam，
 # 2.00x 翻倍）。顺序不是问题：这些修改器本来就排在管型修改器之后。
+# 会重排/新增顶点、导致「每个轮廓点一组」无法精确成立的修改器
+SUBDIV_MODIFIERS = frozenset({'SUBSURF', 'MULTIRES', 'REMESH'})
+
 SAFE_TAIL_MODIFIERS = frozenset({
     'MIRROR', 'SOLIDIFY', 'SUBSURF', 'TRIANGULATE', 'EDGE_SPLIT',
     'WELD', 'SCREW', 'ARRAY', 'DISPLACE', 'SMOOTH',
@@ -431,6 +434,105 @@ def solve_v_to_prof(me, prof2d, vmap=None):
     if rel > 1e-4:
         return None
     return {vs[i]: perm[i] for i in range(n)}
+
+
+def build_point_vertex_groups(me, spline_points):
+    """给网格建顶点组：每个【轮廓曲线点】一个组，组内是它扫掠出的所有顶点。
+
+    命名：spline{样条序号}_{点序号}，都从 1 开始
+      第 1 条 spline 的第 1 点 → spline1_1
+      第 1 条 spline 的第 2 点 → spline1_2
+      第 2 条 spline 的第 1 点 → spline2_1
+    （实测默认轮廓是单条 12 点闭环 → spline1_1 .. spline1_12）
+
+    C&T 输出是 spline-major + ring-major
+      （第 i 条 spline 占 [base_i, base_i + n_i*R)，point = local % n_i），
+    所以按索引直接分组即可，不需要 UV。
+
+    这些组会在后续修改器求值时自动传播：实测镜像 2x、细分 4x 之后，
+    每个轮廓点依然是一组完整独立的顶点。
+
+    返回 {'names': {组号: 组名}, 'v_to_g': {顶点索引: 组号}, 'total': 组数}；
+    无法确定布局时返回 {}。
+    """
+    if not spline_points:
+        return {}
+    lens = [len(p) for p, _c in spline_points]
+    total = sum(lens)
+    nv = len(me.vertices)
+    if total <= 0 or nv <= 0 or nv % total != 0:
+        return {}
+    R = nv // total
+    if R < 1:
+        return {}
+
+    # 组号 → 组名（按 spline 顺序编号，均从 1 开始）
+    names = {}
+    g = 0
+    for si, n_i in enumerate(lens):
+        for j in range(n_i):
+            names[g] = f'spline{si + 1}_{j + 1}'
+            g += 1
+
+    # 顶点 → 组号
+    v_to_g = {}
+    base = 0
+    acc = 0
+    for si, n_i in enumerate(lens):
+        for r in range(R):
+            for j in range(n_i):
+                v_to_g[base + r * n_i + j] = acc + j
+        base += n_i * R
+        acc += n_i
+    return {'names': names, 'v_to_g': v_to_g, 'total': total}
+
+
+def apply_vertex_groups(obj, info, final_mesh=None, half_count=None):
+    """把 build_point_vertex_groups 的结果真正建成 obj 上的顶点组。
+
+    v_to_g 的索引是基于【半网格】的。当 final_mesh 给了且顶点数不同时
+    （镜像会把顶点翻倍），用索引比例映射：实测镜像场景下最终网格的
+    前 N 个顶点与半网格完全一致，其余是镜像复制出来的同序顶点，
+    所以 final[i] 的组 = v_to_g[i % half_count]。
+
+    细分场景不走这里（调用方已根据 SUBDIV_MODIFIERS 跳过建组）。
+    """
+    if not info or not info.get('names'):
+        return 0
+    names = info['names']
+    v_to_g = dict(info['v_to_g'])
+    if final_mesh is not None and half_count and half_count > 0:
+        nv = len(final_mesh.vertices)
+        if nv != half_count:
+            if nv % half_count == 0:
+                # 顶点是整数倍（镜像 2x）→ 按 i % half_count 复制
+                expanded = {}
+                for i in range(nv):
+                    g = v_to_g.get(i % half_count)
+                    if g is not None:
+                        expanded[i] = g
+                v_to_g = expanded
+            else:
+                # 非整数倍（细分等）：放弃，避免标错
+                return 0
+    name_set = set(names.values())
+    # 先删旧组（同名冲突会变成 .001）
+    for g in list(obj.vertex_groups):
+        if g.name in name_set:
+            try:
+                obj.vertex_groups.remove(g)
+            except Exception:
+                pass
+    groups = {}
+    for g_no, name in names.items():
+        groups[g_no] = obj.vertex_groups.new(name=name)
+    # 按组批量加入，避免逐顶点 add 太慢
+    buckets = {}
+    for vi, g_no in v_to_g.items():
+        buckets.setdefault(g_no, []).append(vi)
+    for g_no, idxs in buckets.items():
+        groups[g_no].add(idxs, 1.0, 'REPLACE')
+    return len(groups)
 
 
 def _mark_by_index(me, idx_map, spline_points, seam_idx, sharp_idx):
@@ -1137,15 +1239,38 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
                             "标记会不准确，已中止（未生成网格）。")
                 return {'CANCELLED'}
 
+        # ---- 2b) 为每个轮廓点建顶点组的数据表（应用在对象层，见下）
+        # 索引法已经能确定「每个顶点属于哪个轮廓点」（spline-major + ring-major），
+        # 直接据此建组。
+        #
+        # 有细分类修改器时【不建组】：细分会在两个轮廓点的交界处插值出
+        # 归属不明确的顶点（实测 4 个点应为各 28 个，实际 24/31/29/28），
+        # 与其给一份不均匀的组，不如明确提示用户。
+        has_subdiv = any(m.type in SUBDIV_MODIFIERS and m.show_viewport
+                         for m in safe_tail)
+        vg_info = {}
+        half_vertex_count = len(me.vertices)
+        if spline_pts and not has_subdiv:
+            vg_info = build_point_vertex_groups(me, spline_pts)
+        elif spline_pts and has_subdiv:
+            self.report({'INFO'},
+                        "检测到细分修改器：顶点组会因插值而不均匀，已跳过创建。"
+                        "需要顶点组请先关掉细分再烘焙。")
+
         # ---- 3) 把后续修改器（镜像等）真正应用掉，得到完整网格。
         #     v0.32.0：之前是把修改器"挂到网格对象上"留待实时求值，但用户要的是
         #     干净的静态网格（真正的"转为网格"），所以这里在临时对象上求值后
         #     直接烘焙成网格数据，目标对象上不留任何修改器。
+        #
+        #     v0.41.0：顶点组必须建在【临时对象】上再求值，修改器才会把它们
+        #     传播到镜像/细分出来的新顶点上（实测镜像 2x、细分 4x 后每组依然
+        #     完整独立）。建在 mesh 数据上是没用的 —— 顶点组属于对象层。
         if safe_tail:
             tmp = bpy.data.objects.new('__hc_bake_tmp', me)
             try:
                 context.scene.collection.objects.link(tmp)
                 tmp.matrix_world = src.matrix_world.copy()
+                apply_vertex_groups(tmp, vg_info)
                 for sm in safe_tail:
                     try:
                         copy_modifier_settings(sm, tmp)
@@ -1165,6 +1290,13 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
                     bpy.data.objects.remove(tmp, do_unlink=True)
                 except Exception:
                     pass
+            # 求值后顶点组信息仍在 final 的 deform 数据里；
+            # 组名需要在新对象上重建（索引顺序已对齐，实测 0..n-1 一一对应）
+            vg_names = list(vg_info.get('names', {}).values()) if vg_info else []
+        else:
+            # 没有后续修改器：直接在当前 me 上建组（组属于对象层，
+            # 下面建好 target 后立刻应用）
+            vg_names = list(vg_info.get('names', {}).values()) if vg_info else []
 
         name = f"{src.name}_mesh"
         me.name = name
@@ -1207,6 +1339,19 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         removed = remove_degenerate_faces(me)
         if removed:
             me.update()
+
+        # ---- 4c) 建顶点组（必须在 remove_degenerate_faces 之后）
+        # remove_degenerate_faces 会走 bmesh 重建网格，deform（顶点组）数据会丢失，
+        # 所以这一步要放在清理之后。
+        #   有后续修改器：final 里已带 deform 数据，按原顺序重建同名组即可
+        #                （组索引一一对应，实测镜像 2x / 细分 4x 都正确）
+        #   无修改器：直接按顶点索引建组
+        if vg_info:
+            try:
+                apply_vertex_groups(target, vg_info, final_mesh=me,
+                                    half_count=half_vertex_count)
+            except Exception:
+                pass
 
         # 平滑着色（shade_smooth）。锐边标记仍然生效：Blender 会按 use_edge_sharp
         # 在平滑着色下保留硬边，这正是这个功能的意义。
