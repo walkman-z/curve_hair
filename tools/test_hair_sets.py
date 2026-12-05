@@ -389,6 +389,54 @@ def main():
               for o in (c7, prof7, m7)),
           str([[x.name for x in o.users_collection] for o in (c7, prof7, m7)]))
 
+    # ============ 17) 临时隐藏（H 键）的网格，只看网格时要能显示
+    HS.ensure_group('隐藏测试组')
+    c8 = make_curve('hair.hid')
+    me8 = bpy.data.meshes.new('hair.hid_mesh')
+    me8.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+                    [(0, 1), (1, 2), (2, 0)], [])
+    me8.update()
+    m8 = bpy.data.objects.new('hair.hid_mesh', me8)
+    sc.collection.objects.link(m8)
+    m8['hc_baked_from'] = 'hair.hid'
+
+    HS.migrate_object(c8, '隐藏测试组')
+    check('网格已收纳', HS.group_of_object(m8) == '隐藏测试组',
+          str(HS.group_of_object(m8)))
+
+    # 模拟用户在大纲里按 H 临时隐藏网格
+    m8.hide_set(True)
+    check('网格处于临时隐藏', m8.hide_get() is True)
+    check('hide_viewport 仍是 False', m8.hide_viewport is False)
+
+    # 切「只看网格」
+    HS.apply_view_mode('MESH')
+    P(f'只看网格后: hide_viewport={m8.hide_viewport} '
+      f'hide_get={m8.hide_get()} visible_get={m8.visible_get()}')
+    check('临时隐藏已清除', m8.hide_get() is False)
+    check('网格真的可见', m8.visible_get() is True)
+    check('曲线已隐藏', c8.hide_viewport is True)
+
+    # 反向：切回全部，被临时隐藏过的也应显示
+    HS.apply_view_mode('BOTH')
+    check('切回全部后网格仍可见', m8.visible_get() is True)
+    check('切回全部后曲线可见', c8.visible_get() is True)
+
+    # ============ 18) 没有 hc_type 标记的老对象也能被视图模式处理
+    old_mesh = bpy.data.objects.new('old_untagged_mesh',
+                                    bpy.data.meshes.new('old_untagged_mesh'))
+    sc.collection.objects.link(old_mesh)
+    check('老网格没有 hc_type', old_mesh.get(HS.TYPE_TAG) is None)
+    check('object_type 按类型回退为 mesh',
+          HS.object_type(old_mesh) == HS.T_MESH,
+          str(HS.object_type(old_mesh)))
+    HS.apply_view_mode('MESH')
+    check('老网格在只看网格时可见',
+          old_mesh.hide_viewport is False, str(old_mesh.hide_viewport))
+    HS.apply_view_mode('CURVE')
+    check('老网格在只看曲线时隐藏',
+          old_mesh.hide_viewport is True, str(old_mesh.hide_viewport))
+
     curve_hair.unregister()
 
 

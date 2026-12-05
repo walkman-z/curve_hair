@@ -212,7 +212,11 @@ def remove_group(name, move_to_root=True):
 # ---------------------------------------------------------------- 对象归属
 
 def object_type(ob):
-    """对象的分类：curve / mesh / profile；未知返回 None。"""
+    """对象的分类：curve / mesh / profile；未知返回 None。
+
+    v0.53.0：加了按 ob.type 的回退 —— 老文件里的对象没有 hc_type 标记，
+    之前会返回 None 导致「只看网格」跳过它们（用户反馈网格不显示）。
+    """
     if ob is None:
         return None
     t = ob.get(TYPE_TAG)
@@ -224,6 +228,11 @@ def object_type(ob):
     if ob.get('hc_baked_from'):
         return T_MESH
     if ob.type == 'CURVE' and ob.get('hc_haircurve'):
+        return T_CURVE
+    # 最后按数据类型兜底（保证视图模式能作用于所有同类对象）
+    if ob.type == 'MESH':
+        return T_MESH
+    if ob.type == 'CURVE':
         return T_CURVE
     return None
 
@@ -287,11 +296,25 @@ def move_object_to_profiles(ob):
 # ---------------------------------------------------------------- 显示控制
 
 def _set_visible(ob, on, render=True):
-    """对象级显隐。同时维护 hide_render（HairMesh 漏了这点）。"""
+    """对象级显隐。
+
+    v0.53.0：必须同时处理【三种】隐藏状态，缺一个都会「设了不生效」：
+      1) ob.hide_viewport  —— 「禁用」开关（Outliner 的显示器图标）
+      2) ob.hide_get()     —— 「临时隐藏」（Outliner 的眼睛 / 视图里按 H）
+         —— 和 hide_viewport 是两套独立存储，实测只设 hide_viewport=False
+            时 visible_get() 仍为 False（物体看不见）
+      3) ob.hide_render    —— 渲染可见性
+    """
     try:
         ob.hide_viewport = not on
     except Exception:
         pass
+    # 临时隐藏：显示时必须清掉，否则再怎么设 hide_viewport 都看不见
+    if on:
+        try:
+            ob.hide_set(False)
+        except Exception:
+            pass
     if render:
         try:
             ob.hide_render = not on
