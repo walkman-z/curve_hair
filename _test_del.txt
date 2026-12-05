@@ -1,0 +1,39 @@
+
+[1] 主轮廓 5 点删 3 个后: [5]（应仍 5）
+PASS 主轮廓删到剩 2 点被拒绝 [5]
+
+[2] 主轮廓 5 点删 2 个后: [3]（应 3）
+PASS 主轮廓删到 3 点允许 [3]
+
+[3] 初始: [5, 2]
+    删 s1 一点后: [5, 1]（应 [5, 1]）
+PASS 2 点 spline 删 1 点允许（旧代码会拦住） [5, 1]
+
+[4] 删空 s1 后: spline数=1 点数=[5]
+PASS 删空 spline → 整条移除 [5]
+PASS 主轮廓不受影响 [5]
+
+[5] 1 点 spline 删掉后: spline数=1 点数=[5]
+PASS 1 点 spline 可删空并移除 [5]
+
+[6] 初始: [5, 2, 3]
+    同时删后: spline数=3 点数=[4, 1, 2]
+PASS 多 spline 同时删点生效 [4, 1, 2]
+
+[7] 删掉活动 spline 后: 剩 1 条, active_k=0
+PASS 删掉活动 spline 后 active_k 有效 0
+
+[8] _remove_spline 后: [5]
+PASS _remove_spline 能删掉 1 点 spline [5]
+[9] 删 s1 后: [5]
+PASS 删后只剩 1 条 [5]
+    撤销后: [5, 2]
+PASS 撤销恢复被删的 spline [5, 2]
+[10] 删 2 点后: [3]
+PASS 删点生效 [3]
+     撤销后: [5]
+PASS 撤销恢复点数 [5]
+[11] active_k=5 按 C: 不崩溃
+PASS active_k 越界时按 C 不崩溃 
+
+RESULT 14 passed, 0 failed

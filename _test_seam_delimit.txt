@@ -2,11 +2,11 @@ PASS 找到 hair.back
 N=8 | seam=[2, 4] sharp=[0, 2, 4, 6] | 来源=TUBE
 Caps = True
 PASS 烘焙 FINISHED {'FINISHED'}
-网格 hair.back_mesh: 顶点 19010 面 18848
+网格 hair.back_mesh: 顶点 18995 面 18832
 PASS 没有非四边形面（Caps 塞子已清理） 0 个
-网格对角线 1.2259 | 退化阈值 1.23e-03
+网格对角线 1.2249 | 退化阈值 1.22e-03
 PASS 没有退化面 0 个
-PASS 网格里有缝合边 4712 条
+PASS 网格里有缝合边 4708 条
 全部 V 值（8 个）: [0.145, 0.282, 0.373, 0.46, 0.629, 0.8, 0.902, 1.0]
 PASS V 值个数 = N 8 vs 8
 

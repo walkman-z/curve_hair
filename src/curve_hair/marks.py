@@ -248,6 +248,105 @@ def eval_to_mesh(obj):
         obj.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
 
 
+def solve_by_index(me, spline_points, ring_count=None):
+    """用【纯顶点索引 + 距离矩阵】求出 (spline, point) → 网格顶点列 的对应。
+
+    为什么这个方法比 UV 好（v0.40.0 实测结论）：
+      Curve to Tube 输出是【spline-major + ring-major】布局：
+        第 i 条 spline 占顶点区间 [base_i, base_i + n_i * R)
+        局部索引 local = idx - base_i → ring = local // n_i, point = local % n_i
+      这个规律对单条和多条 spline 都成立（实测 4+2 / 3+3 / 4+3+2 全部通过），
+      而且【完全不依赖 UV】。UV 在多 spline 时是坏的：每条 spline 的 V 各自
+      从 0 到 1 独立计算，多 spline 的 V 会重复（实测 3+3 时 V 只剩 3 个不同值，
+      两轮循环），信息本身就丢失了，无论怎么反推都分不出属于哪条 spline。
+
+    point 顺序与轮廓点顺序可能正序也可能倒序（C&T 内部决定），这里用
+    距离矩阵做 2n 种（循环偏移 × 方向）的相似变换拟合，取残差最小者。
+
+    参数：
+      spline_points: [(points2d, cyclic), ...] 轮廓各 spline 的点列
+      ring_count:    环数 R；None 时用 len(me.vertices) // 总点数 推断
+    返回 {(spline_i, point_j): prof_idx}；无法可靠判定时返回 None。
+    """
+    if not spline_points:
+        return None
+    lens = [len(p) for p, _c in spline_points]
+    total = sum(lens)
+    nv = len(me.vertices)
+    if total <= 0 or nv <= 0:
+        return None
+    if nv % total != 0:
+        return None
+    R = ring_count if ring_count else nv // total
+    if R < 3:
+        return None
+
+    out = {}
+    base = 0
+    for si, (pts, _cyc) in enumerate(spline_points):
+        n_i = len(pts)
+        if n_i < 1:
+            base += n_i * R
+            continue
+        if n_i == 1:
+            # 单个点：恒等映射
+            out[(si, 0)] = 0
+            base += R
+            continue
+        mid = R // 2
+        start = base + mid * n_i
+        if start + n_i > nv:
+            return None
+        ring = [me.vertices[start + j].co.copy() for j in range(n_i)]
+        P = [(p[0], p[1]) for p in pts]
+        D3 = [[(ring[a] - ring[b]).length for b in range(n_i)] for a in range(n_i)]
+        D2 = [[math.hypot(P[a][0] - P[b][0], P[a][1] - P[b][1])
+               for b in range(n_i)] for a in range(n_i)]
+        best = None
+        for direction in (1, -1):
+            for k in range(n_i):
+                perm = [(k + direction * a) % n_i for a in range(n_i)]
+                num = den = 0.0
+                for a in range(n_i):
+                    for b in range(n_i):
+                        if a == b:
+                            continue
+                        num += D3[a][b] * D2[perm[a]][perm[b]]
+                        den += D2[perm[a]][perm[b]] ** 2
+                if den <= 0:
+                    continue
+                sc = num / den
+                err = sum((D3[a][b] - sc * D2[perm[a]][perm[b]]) ** 2
+                          for a in range(n_i) for b in range(n_i) if a != b)
+                if best is None or err < best[0]:
+                    best = (err, perm)
+        if best is None:
+            return None
+        err, perm = best
+        norm = sum(D3[a][b] ** 2 for a in range(n_i)
+                   for b in range(n_i) if a != b)
+        if norm > 0 and err / norm > 1e-4:
+            return None
+        for j in range(n_i):
+            out[(si, j)] = perm[j]
+        base += n_i * R
+    return out
+
+
+def profile_spline_points(profile_ob):
+    """轮廓按 spline 分组的点列：[(points2d, cyclic), ...]"""
+    if profile_ob is None or profile_ob.type != 'CURVE'             or not profile_ob.data.splines:
+        return []
+    out = []
+    for sp in profile_ob.data.splines:
+        if sp.type == 'BEZIER':
+            pts = [(bp.co.x, bp.co.y) for bp in sp.bezier_points]
+        else:
+            pts = [(p.co.x, p.co.y) for p in sp.points]
+        out.append((pts, sp.use_cyclic_u))
+    return out
+
+
 def solve_v_to_prof(me, prof2d, vmap=None):
     """求出 UV 的 V 值 → 轮廓点号 的真实映射（完整 2D 形状匹配）。
 
@@ -334,8 +433,76 @@ def solve_v_to_prof(me, prof2d, vmap=None):
     return {vs[i]: perm[i] for i in range(n)}
 
 
+def _mark_by_index(me, idx_map, spline_points, seam_idx, sharp_idx):
+    """按 solve_by_index 的映射直接标边（索引法，支持多 spline）。
+
+    纵向边判定：同一 spline 内、同一 point、相邻 ring 的两个顶点之间的边
+    —— 即 |a - b| == n_i（n_i = 该 spline 的点数），且两者局部索引相同。
+    """
+    lens = [len(p) for p, _c in spline_points]
+    total = sum(lens)
+    nv = len(me.vertices)
+    if total <= 0 or nv % total:
+        return 0, 0, 0, total
+    R = nv // total
+
+    # 顶点 → (spline, point)
+    v2sp = {}
+    base = 0
+    for si in range(len(lens)):
+        n_i = lens[si]
+        for r in range(R):
+            for j in range(n_i):
+                v2sp[base + r * n_i + j] = (si, j)
+        base += n_i * R
+
+    # 局部点号 → 全局点号（把所有 spline 的点按顺序拍平）。
+    # 标记的 seam_idx/sharp_idx 是【轮廓对象上从 0 开始的全局点号】
+    # （因为帧编辑器里点号是拍平后的：第 i 条 spline 的第 j 点 = sum(lens[:i]) + j）。
+    # idx_map 给的是「该 spline 内的局部号」，必须换算成全局号才能比较。
+    local_to_global = {}
+    acc = 0
+    for si, n_i in enumerate(lens):
+        for j in range(n_i):
+            local_to_global[(si, j)] = acc + j
+        acc += n_i
+
+    n_sharp = n_seam = 0
+    hit = set()
+    for e in me.edges:
+        a, b = e.vertices
+        sa = v2sp.get(a)
+        sb = v2sp.get(b)
+        if sa is None or sb is None:
+            continue
+        if sa[0] != sb[0] or sa[1] != sb[1]:
+            continue                      # 不是同 spline 同 point → 非纵边
+        if a == b:
+            continue
+        delta = me.vertices[b].co - me.vertices[a].co
+        if delta.length < 1e-9:
+            continue                      # 退化
+        si, pj = sa
+        local_prof = idx_map.get((si, pj))
+        if local_prof is None:
+            continue
+        # 该 spline 内第 local_prof 个点 → 全局点号
+        prof_idx = local_to_global.get((si, local_prof))
+        if prof_idx is None:
+            continue
+        if prof_idx in sharp_idx:
+            e.use_edge_sharp = True
+            n_sharp += 1
+            hit.add(prof_idx)
+        if prof_idx in seam_idx:
+            e.use_seam = True
+            n_seam += 1
+            hit.add(prof_idx)
+    return n_sharp, n_seam, len(hit), total
+
+
 def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d,
-                      v_to_col=None, v_to_prof=None):
+                      v_to_col=None, v_to_prof=None, spline_points=None):
     """给轮廓标记点对应的【纵向边列】加锐边/缝合边。
 
     返回 (锐边数, 缝合边数, 命中列数, 总列数)。
@@ -363,6 +530,15 @@ def mark_longitudinal(me, polyline, seam_idx, sharp_idx, profile2d,
     for e in me.edges:
         e.use_edge_sharp = False
         e.use_seam = False
+
+    # ---- 首选路径：纯索引法（v0.40.0）
+    # C&T 输出是 spline-major + ring-major，靠顶点索引就能定位到
+    # (spline, point)，完全不依赖 UV。多 spline 轮廓也能正确处理
+    # —— UV 方案在多 spline 时会因为 V 值重复而失效。
+    if spline_points:
+        idx_map = solve_by_index(me, spline_points)
+        if idx_map is not None:
+            return _mark_by_index(me, idx_map, spline_points, seam_idx, sharp_idx)
 
     vmap = _uv_vertex_map(me)
     uv_verts = _uv_vertical_edges(me, vmap)
@@ -937,30 +1113,29 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         # ---- 1d) 在【干净半网格】上学好 V → 轮廓点 映射。
         # 后续修改器（镜像/细分等）会改动顶点布局、细分还会插值出新的 V 值，
         # 在那种网格上无法直接学。这里学一次，标记时传下去复用。
+        # 按 spline 分组的轮廓点（索引法要用它，多 spline 也能处理）
+        spline_pts = profile_spline_points(prof)
         learned_v2p = None
         if seam or sharp:
             try:
                 learned_v2p = solve_v_to_prof(me, prof2d, _uv_vertex_map(me))
             except Exception:
                 learned_v2p = None
-            # 多 spline 轮廓：C&T 会把所有 spline 的点合成一个截面，
-            # 但 UV 的 V 组数会比总点数少（实测 2 条 spline 共 6 点 → 5 组），
-            # 此时无法确定点与列的对应关系，宁可明确报错也不标错。
-            if learned_v2p is None and prof is not None                     and len(prof.data.splines) > 1:
-                if me is not None:
-                    bpy.data.meshes.remove(me)
-                self.report({'ERROR'},
-                            f"轮廓「{prof.name}」有 {len(prof.data.splines)} 条样条。"
-                            f"Curve to Tube 会把它们合并成一个截面，但 UV 的 V 参数"
-                            f"无法与各点一一对应，标记会不准确。"
-                            f"请把轮廓合并成单条样条（选中这些点后按 F）再试。")
-                return {'CANCELLED'}
 
         # ---- 2) 在干净半网格上标边
+        # 优先走索引法（spline-major + ring-major，不依赖 UV，支持多 spline）；
+        # 索引法不可用时才退回 UV + V 映射。
         ns = nse = hit = total = 0
         if seam or sharp:
             ns, nse, hit, total = mark_longitudinal(
-                me, None, seam, sharp, prof2d, v_to_prof=learned_v2p)
+                me, None, seam, sharp, prof2d,
+                v_to_prof=learned_v2p, spline_points=spline_pts)
+            if hit == 0 and not (learned_v2p or spline_pts):
+                bpy.data.meshes.remove(me)
+                self.report({'ERROR'},
+                            "无法确定轮廓点与网格纵边的对应关系，"
+                            "标记会不准确，已中止（未生成网格）。")
+                return {'CANCELLED'}
 
         # ---- 3) 把后续修改器（镜像等）真正应用掉，得到完整网格。
         #     v0.32.0：之前是把修改器"挂到网格对象上"留待实时求值，但用户要的是
