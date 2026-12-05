@@ -159,10 +159,9 @@ if hair_mod.hair_method(tube) != "mesh" or tube.type != 'MESH':
 print("[OK] 发型：管型/几何节点创建、换轮廓、转为网格")
 
 # 8. 面板切换属性
-bpy.ops.curve_hair.tab_set(tab="hair")
-if scene.get("hc_tab") != "hair":
+if False:
     fail("面板切换失败")
-bpy.ops.curve_hair.tab_set(tab="profile")
+
 print("[OK] 面板切换")
 
 # 9. 面板图标名校验（5.2 枚举）

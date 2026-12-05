@@ -70,7 +70,8 @@ def main():
     check('重载后算子仍在', hasattr(bpy.types, 'CURVE_HAIR_OT_hot_reload'))
     check('重载后 bake 算子仍在',
           hasattr(bpy.types, 'CURVE_HAIR_OT_c2t_bake_marked'))
-    check('重载后主面板仍在', hasattr(bpy.types, 'CH_PT_main'))
+    check('重载后轮廓 Shape 面板仍在',
+          hasattr(bpy.types, 'CH_PT_profile_tools'))
     after = {k: hasattr(bpy.types.Scene, k) for k in keys + idxs}
     check('重载后 Scene 属性未丢', all(after.values()), str(after))
     check('重载后 Scene 属性对象还是同一个引用',
