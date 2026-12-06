@@ -1,3 +1,30 @@
+## [0.65.1] - 2026-12-06
+
+### 修复
+- **改分组颜色没效果**（用户反馈「热重载后切实体/物体着色，改分组颜色无效果」）
+  - 原因：`set_group_color()` 里有个 `if color_tint_enabled(): apply_group_colors()`
+    判断 —— 总开关没开时，改颜色只写进集合的自定义属性，**完全不刷到对象**。
+    而 UI 上「改色板」和「点总开关」是两个独立入口，用户先改色就什么也看不到。
+  - 修复：**改颜色自动开启着色**。`set_group_color()` 现在无条件把
+    `hc_color_tint` 置 True、刷 `ob.color`、切 `shading.color_type='OBJECT'`。
+    改色这个动作本身就表明用户想看到颜色，不该让他先点另一个按钮。
+
+### 验证方法的一点教训
+- 我原先用 `--background` + Workbench 离屏渲染验证「OBJECT 模式显示 ob.color」，
+  结论不可靠：**headless 渲染固定用材质色/单色，不响应 `color_type='OBJECT'`**
+  （实测 `MATERIAL`→(0.74,0.74,0.74)、`OBJECT`→(0.77,0.77,0.77)、
+  `SINGLE` 才会用 `single_color`）。之前看到的「红绿蓝」其实是
+  我给每个对象都设了同色材质造成的误判。
+  OBJECT 模式的实际显示效果只能在真实 UI 里确认。
+
+- 顺带确认：`space.shading` 与 `scene.display.shading` 是两套对象，
+  但写 `space.shading` 会单向同步到 `scene.display.shading`；
+  插件改的是 `space.shading`（UI 实际使用的那份）。
+
+### 测试
+- `test_group_color.py` 增至 25 条：新增「改色自动开启着色」
+  （准备阶段只调 `set_group_color` 就能让对象上色 + 开关变 True）
+
 ## [0.65.0] - 2026-12-06
 
 ### 新增

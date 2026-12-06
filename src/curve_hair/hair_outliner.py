@@ -397,7 +397,7 @@ def _draw_group_row(layout, context, col, flt):
     if op is not None:
         op.group = name
 
-    # 色板
+    # 色板（改颜色会自动开启「分组着色」并切到实体/物体着色）
     color = tuple(col.get('hc_color', (0.5, 0.6, 1.0)))
     op = _op(row, 'curve_hair.group_color', text='', icon='COLOR')
     if op is not None:

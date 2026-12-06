@@ -68,12 +68,10 @@ def main():
 
     sc = bpy.context.scene
 
-    # ============ 准备：两个分组 + 不同颜色
-    P('\n=== 准备')
+    # ============ 准备：两个分组先建对象，再设颜色
+    P('--- 准备')
     HS.ensure_group('前发')
     HS.ensure_group('后发')
-    HS.set_group_color('前发', (1.0, 0.2, 0.2))     # 红
-    HS.set_group_color('后发', (0.2, 0.4, 1.0))     # 蓝
 
     c1 = mkcurve('gc.front_c', 0.0)
     HS.migrate_object(c1, '前发')
@@ -91,11 +89,25 @@ def main():
     user_ob.color = (0.3, 0.3, 0.3, 1.0)
     user_col_before = col_of(user_ob)
 
-    # ============ 1) 默认关闭
-    P('\n=== 1) 默认状态')
-    check('默认不启用着色', HS.color_tint_enabled() is False,
+    # 设颜色（v0.65.1：这会自动开启着色并刷到对象上）
+    HS.set_group_color('前发', (1.0, 0.2, 0.2))     # 红
+    HS.set_group_color('后发', (0.2, 0.4, 1.0))     # 蓝
+
+    # ============ 1) 改色自动开启（v0.65.1）
+    # 注意：上面「准备」阶段调 set_group_color 就已经自动开启了着色
+    # —— 这正是 v0.65.1 修的 UX：改颜色不用先点总开关。
+    P('--- 1) 改色自动开启')
+    check('准备阶段改色后已自动开启着色',
+          HS.color_tint_enabled() is True, str(HS.color_tint_enabled()))
+    check('改色后颜色已刷到对象', col_of(c1) == (1.0, 0.2, 0.2),
+          str(col_of(c1)))
+
+    # 关掉开关、清色，验证关闭状态
+    HS.set_color_tint(False)
+    for _o in (c1, m1, c2):
+        _o.color = (1.0, 1.0, 1.0, 1.0)
+    check('关闭后开关为关', HS.color_tint_enabled() is False,
           str(HS.color_tint_enabled()))
-    check('默认不改对象颜色', col_of(c1) == (1.0, 1.0, 1.0), str(col_of(c1)))
 
     # ============ 2) 打开着色
     P('\n=== 2) 打开分组着色')

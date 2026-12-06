@@ -722,16 +722,26 @@ def group_color(group_name):
 
 
 def set_group_color(group_name, color):
-    """写分组颜色；若着色开关是开的，立刻刷到对象上。"""
-    col = get_group(group_name)
+    """写分组颜色，并立刻刷到对象上。
+
+    v0.65.1：改颜色本身就说明用户想看到颜色 —— 自动开启着色总开关
+    （以及把实体着色切到「物体」）。之前要用户先点总开关再改色，
+    顺序反了就会觉得「改颜色没效果」。
+    """
+    col = get_group(short_name(group_name))
     if col is None:
         return False
     try:
         col['hc_color'] = [float(color[0]), float(color[1]), float(color[2])]
     except Exception:
         return False
-    if color_tint_enabled():
-        apply_group_colors()
+    # 自动启用（幂等）
+    try:
+        bpy.context.scene[COLOR_TINT_KEY] = True
+    except Exception:
+        pass
+    apply_group_colors()
+    set_view_color_type('OBJECT')
     return True
 
 
