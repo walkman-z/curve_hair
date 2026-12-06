@@ -135,8 +135,14 @@ def main():
         if d > 3.14159:
             d = abs(d - 6.2831853)
         check(f'{nm} rotZ = {rz:.4f}', d < 1e-5, f'{got_rz:.6f}')
-        check(f'{nm} scale = 1', all(abs(v - 1.0) < 1e-9 for v in ob.scale),
-              str(tuple(ob.scale)))
+        # v0.66.5：按「图片全高 = 身高」自动缩放
+        want_s = 1.64 / RF.IMAGE_DISPLAY_SIZE
+        check(f'{nm} scale 按身高算（{want_s:.4f}）',
+              all(abs(v - want_s) < 1e-6 for v in ob.scale),
+              f'{tuple(round(v,4) for v in ob.scale)} 期望 {want_s:.4f}')
+        vis_h = ob.empty_display_size * ob.scale.y
+        check(f'{nm} 显示高度 = 身高 1.64',
+              abs(vis_h - 1.64) < 1e-4, f'{vis_h:.4f}')
         check(f'{nm} 挂了图片', ob.data is not None,
               getattr(ob.data, 'name', None))
         check(f'{nm} 图片中心对齐',
@@ -171,6 +177,8 @@ def main():
     z0 = round(h - band, 4)
     want = {(-round(w, 4), 0.0, z0), (round(w, 4), 0.0, z0),
             (-round(w, 4), 0.0, h), (round(w, 4), 0.0, h)}
+    check('条带总宽 4m', abs(2 * RF.PLANE_HALF_WIDTH - 4.0) < 1e-9,
+          str(2 * RF.PLANE_HALF_WIDTH))
     check('顶点坐标正确（1cm 条带，顶部 1.64）', set(co) == want,
           f'{set(co)} vs {want}')
     check('两个顶点在条带底部 z=1.63',
@@ -220,6 +228,10 @@ def main():
     check('back 空物体已建但无图片', r3['back'].data is None,
           getattr(r3['back'].data, 'name', None))
     check('身高平面命名 1.7m', r3['plane'].name == '1.7m', r3['plane'].name)
+    want_s17 = 1.7 / RF.IMAGE_DISPLAY_SIZE
+    check('只有 front 时也按身高缩放',
+          abs(r3['front'].scale.x - want_s17) < 1e-6,
+          f'{r3["front"].scale.x:.4f} vs {want_s17:.4f}')
     bpy.context.view_layer.update()
     for nm, want in (('frontref', (0.0, 2.0, 0.0)),
                      ('sideref', (-2.0, 0.0, 0.0)),

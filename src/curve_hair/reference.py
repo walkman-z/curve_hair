@@ -26,8 +26,9 @@ REF_DIR_KEY = 'hc_ref_dir'         # scene：上次选的参考图文件夹
 REF_HEIGHT_KEY = 'hc_ref_height'   # scene：上次填的身高
 REF_COLL_NAME = '三视图'
 CENTER_NAME = 'refcenter'
-PLANE_HALF_WIDTH = 0.1367      # 参照文件里 1.61m 平面的半宽
+PLANE_HALF_WIDTH = 2.0         # 身高参考条带半宽（总宽 4m，横跨参考图视野）
 HEIGHT_BAND = 0.01             # 身高条带高度 1cm（顶部对齐指定身高）
+IMAGE_DISPLAY_SIZE = 5.0       # Image Empty 的 display_size（显示边长基准）
 IMAGE_NAMES = ('front', 'side', 'back')
 
 
@@ -97,12 +98,19 @@ def _load_image(path):
         return None
 
 
-def _make_ref_empty(name, col, parent, location, rot_z, image):
-    """创建一个显示图片的空物体（朝向原点）。"""
+def _make_ref_empty(name, col, parent, location, rot_z, image,
+                    height=None):
+    """创建一个显示图片的空物体（朝向原点）。
+
+    height 给定时按「图片全高 = 身高」自动算 scale：
+        scale = height / display_size
+    依据：Image Empty 的显示高度 = display_size × scale（边长）。
+    注：不做 alpha 内容边界分析 —— 按图片全高算，简单可预测。
+    """
     ob = bpy.data.objects.new(name, None)
     col.objects.link(ob)
     ob.empty_display_type = 'IMAGE'
-    ob.empty_display_size = 5.0
+    ob.empty_display_size = IMAGE_DISPLAY_SIZE
     if image is not None:
         ob.data = image          # ImageEmpty：直接挂 Image 数据块
     ob.empty_image_offset = (-0.5, -0.5)     # 图片中心对齐空物体原点
@@ -115,7 +123,11 @@ def _make_ref_empty(name, col, parent, location, rot_z, image):
     ob.location = location
     # 先绕 X 轴立起来，再绕 Z 轴转向原点
     ob.rotation_euler = (1.5707963, 0.0, rot_z)
-    ob.scale = (1.0, 1.0, 1.0)
+    if height is not None and height > 0:
+        sc = float(height) / IMAGE_DISPLAY_SIZE
+    else:
+        sc = 1.0
+    ob.scale = (sc, sc, sc)
     ob.hide_render = True        # 参考图不该进渲染
     return ob
 
@@ -182,17 +194,20 @@ def create_reference_setup(folder, height, ):
     # frontref：世界 +Y 2m，rotX90°
     made['front'] = _make_ref_empty(
         'frontref', ref_col, center,
-        (0.0, 2.0, 0.0), 0.0, _load_image(imgs['front']))
+        (0.0, 2.0, 0.0), 0.0, _load_image(imgs['front']),
+        height=height)
     # backref：世界 -Y 2m，rotX90° + rotZ180°
     made['back'] = _make_ref_empty(
         'backref', ref_col, center,
         (0.0, -2.0, 0.0), 3.14159265,
-        _load_image(imgs['back']) if 'back' in imgs else None)
+        _load_image(imgs['back']) if 'back' in imgs else None,
+        height=height)
     # sideref：世界 -X 2m，rotX90° + rotZ90°
     made['side'] = _make_ref_empty(
         'sideref', ref_col, center,
         (-2.0, 0.0, 0.0), 1.5707963,
-        _load_image(imgs['side']) if 'side' in imgs else None)
+        _load_image(imgs['side']) if 'side' in imgs else None,
+        height=height)
 
     # ---- 身高参考平面
     plane_name = f'{float(height):g}m'      # 1.61 → '1.61m'，1.6 → '1.6m'
