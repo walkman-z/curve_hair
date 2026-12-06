@@ -114,31 +114,39 @@ def set_subdiv_levels(levels, render_levels=None):
     return n, skipped
 
 
-def add_subdiv_all(levels=1, render_levels=None):
-    """给所有缺细分的网格添加；已有的更新层级。返回 (新增数, 更新数)。"""
-    created = updated = 0
+def set_subdiv_uniform(levels, render_levels=None):
+    """统一的细分设置（v0.60.0：对应面板 0/1/2/3 四个按钮）。
+
+    levels == 0  → 移除所有细分修改器
+    levels  > 0  → 确保有细分修改器并把层级设为该值（缺的自动添加）
+
+    返回 {'removed': n, 'created': n, 'updated': n}
+    """
+    levels = int(levels)
+    if render_levels is None:
+        render_levels = max(levels, 1)
+    removed = created = updated = 0
     for ob in managed_meshes():
-        c, _m = add_subdiv(ob, levels, render_levels)
-        if c:
+        m = find_subdiv(ob)
+        if levels <= 0:
+            if m is not None:
+                try:
+                    ob.modifiers.remove(m)
+                    removed += 1
+                except Exception:
+                    pass
+            continue
+        if m is None:
+            m = ob.modifiers.new('Subdivision', SUBDIV_TYPE)
             created += 1
         else:
             updated += 1
-    return created, updated
-
-
-def remove_subdiv_all():
-    """移除所有网格上的细分修改器。返回移除的对象数。"""
-    n = 0
-    for ob in managed_meshes():
-        m = find_subdiv(ob)
-        if m is None:
-            continue
         try:
-            ob.modifiers.remove(m)
-            n += 1
+            m.levels = levels
+            m.render_levels = int(render_levels)
         except Exception:
             pass
-    return n
+    return {'removed': removed, 'created': created, 'updated': updated}
 
 
 # ---------------------------------------------------------------- 着色
@@ -316,54 +324,26 @@ def auto_smooth_angle(ob):
 # ---------------------------------------------------------------- 算子
 
 class CH_OT_mesh_subdiv(bpy.types.Operator):
-    """统一设置所有管理网格的细分层级"""
+    """统一设置所有管理网格的细分层级（0 = 无细分）"""
     bl_idname = 'curve_hair.mesh_subdiv'
     bl_label = '设置细分层级'
-    bl_description = '把所有插件管理网格的细分修改器设为该层级（无细分的跳过）'
+    bl_description = ('统一设置所有插件管理网格的细分：0 = 移除细分修改器，'
+                      '1/2/3 = 设置对应层级（缺细分的自动添加）')
     bl_options = {'REGISTER', 'UNDO'}
 
     levels: bpy.props.IntProperty(name='层级', default=1, min=0, max=6)
     render_levels: bpy.props.IntProperty(name='渲染层级', default=2, min=0, max=6)
 
     def execute(self, context):
-        n, skipped = set_subdiv_levels(self.levels, self.render_levels)
-        self.report({'INFO'}, f'已设置 {n} 个网格的细分层级'
-                              f'（跳过 {skipped} 个没有细分的）')
-        return {'FINISHED'}
-
-
-class CH_OT_mesh_subdiv_add(bpy.types.Operator):
-    """为所有网格添加细分修改器（已有的更新层级）"""
-    bl_idname = 'curve_hair.mesh_subdiv_add'
-    bl_label = '添加细分'
-    bl_description = '给所有插件管理网格添加细分修改器；已有细分的更新层级'
-    bl_options = {'REGISTER', 'UNDO'}
-
-    levels: bpy.props.IntProperty(name='层级', default=1, min=0, max=6)
-    render_levels: bpy.props.IntProperty(name='渲染层级', default=2, min=0, max=6)
-
-    def execute(self, context):
-        created, updated = add_subdiv_all(self.levels, self.render_levels)
-        self.report({'INFO'}, f'新增细分 {created} 个，更新 {updated} 个')
-        return {'FINISHED'}
-
-
-class CH_OT_mesh_subdiv_remove(bpy.types.Operator):
-    """移除所有网格上的细分修改器"""
-    bl_idname = 'curve_hair.mesh_subdiv_remove'
-    bl_label = '移除细分'
-    bl_description = '移除所有插件管理网格上的细分修改器'
-    bl_options = {'REGISTER', 'UNDO'}
-
-    def invoke(self, context, event):
-        return context.window_manager.invoke_confirm(
-            self, event, title='移除细分',
-            message='移除所有管理网格上的细分修改器？此操作可用 Ctrl+Z 撤销',
-            confirm_text='移除')
-
-    def execute(self, context):
-        n = remove_subdiv_all()
-        self.report({'INFO'}, f'已移除 {n} 个网格的细分修改器')
+        if self.levels <= 0:
+            r = set_subdiv_uniform(0)
+            self.report({'INFO'},
+                        f'已移除 {r["removed"]} 个网格的细分修改器')
+            return {'FINISHED'}
+        r = set_subdiv_uniform(self.levels, self.render_levels)
+        self.report({'INFO'},
+                    f'细分 {self.levels}：新增 {r["created"]} 个、'
+                    f'更新 {r["updated"]} 个')
         return {'FINISHED'}
 
 
@@ -396,8 +376,6 @@ class CH_OT_mesh_shade(bpy.types.Operator):
 
 classes = (
     CH_OT_mesh_subdiv,
-    CH_OT_mesh_subdiv_add,
-    CH_OT_mesh_subdiv_remove,
     CH_OT_mesh_shade,
 )
 

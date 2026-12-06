@@ -72,50 +72,57 @@ def main():
           sorted(meshes) == ['mt.a', 'mt.b'], str(meshes))
     check('不含未收纳对象', 'mt.outside' not in meshes)
 
-    # ============ 1) 细分添加
-    P('\n--- 细分')
-    check('初始无细分', not MT.has_subdiv(a) if hasattr(MT, 'has_subdiv')
-          else MT.find_subdiv(a) is None)
-    created, updated = MT.add_subdiv_all(levels=2, render_levels=3)
-    check('两个都新增细分', created == 2 and updated == 0,
-          f'created={created} updated={updated}')
+    # ============ 1) 细分 0/1/2/3 四档（v0.60.0）
+    P('--- 细分（0/1/2/3）')
+    check('初始无细分', MT.find_subdiv(a) is None)
+
+    # 0 档：无细分 → 不动
+    r0 = MT.set_subdiv_uniform(0)
+    check('0 档：无可移除的', r0['removed'] == 0, str(r0))
+    check('0 档后仍无细分', MT.find_subdiv(a) is None)
+
+    # 2 档：缺的自动添加
+    r2 = MT.set_subdiv_uniform(2, 3)
+    check('2 档：两个都新增', r2['created'] == 2 and r2['updated'] == 0, str(r2))
     has, lv, rlv = MT.subdiv_info(a)
     check('层级已设 2/3', has and lv == 2 and rlv == 3, f'{has} {lv} {rlv}')
     check('修改器类型是 SUBSURF',
-          MT.find_subdiv(a).type == 'SUBSURF',
-          MT.find_subdiv(a).type)
+          MT.find_subdiv(a).type == 'SUBSURF', MT.find_subdiv(a).type)
+    check('b 也是 2 档', MT.subdiv_info(b)[1] == 2, str(MT.subdiv_info(b)))
     check('未收纳对象没有细分',
           MT.find_subdiv(outside) is None,
           str([m.type for m in outside.modifiers]))
 
-    # ============ 2) 统一层级
-    n, skipped = MT.set_subdiv_levels(3, 3)
-    check('统一层级改到 3', n == 2, f'n={n} skipped={skipped}')
+    # 3 档：已有的算更新
+    r3 = MT.set_subdiv_uniform(3, 3)
+    check('3 档：两个都是更新',
+          r3['created'] == 0 and r3['updated'] == 2, str(r3))
     check('a 层级为 3', MT.subdiv_info(a)[1] == 3, str(MT.subdiv_info(a)))
-    check('b 层级为 3', MT.subdiv_info(b)[1] == 3, str(MT.subdiv_info(b)))
 
-    # b 移除细分后再统一层级 → 应被跳过
-    b.modifiers.remove(MT.find_subdiv(b))
-    n2, skipped2 = MT.set_subdiv_levels(2, 2)
-    check('只改有细分的', n2 == 1 and skipped2 == 1,
-          f'n={n2} skipped={skipped2}')
+    # 1 档
+    r1 = MT.set_subdiv_uniform(1, 1)
+    check('1 档：两个都是更新', r1['updated'] == 2, str(r1))
+    check('a 层级为 1', MT.subdiv_info(a)[1] == 1, str(MT.subdiv_info(a)))
 
-    # 重新加回（已有 a 时应算更新）
-    created2, updated2 = MT.add_subdiv_all(levels=1, render_levels=2)
-    check('补回缺失的细分、更新已有的',
-          created2 == 1 and updated2 == 1,
-          f'created={created2} updated={updated2}')
-
-    # ============ 3) 移除细分
-    removed = MT.remove_subdiv_all()
-    check('移除两个细分的', removed == 2, str(removed))
+    # 0 档：全部移除
+    rz = MT.set_subdiv_uniform(0)
+    check('0 档：移除两个', rz['removed'] == 2, str(rz))
     check('a 已无细分', MT.find_subdiv(a) is None)
+    check('b 已无细分', MT.find_subdiv(b) is None)
     check('未收纳对象仍无细分（本来就没有）',
           MT.find_subdiv(outside) is None)
 
+    # 混合状态 → 再点 2 档应补齐缺失的
+    MT.set_subdiv_uniform(2)
+    b.modifiers.remove(MT.find_subdiv(b))
+    rmix = MT.set_subdiv_uniform(2)
+    check('混合状态点 2 档：补 1 个、更新 1 个',
+          rmix['created'] == 1 and rmix['updated'] == 1, str(rmix))
+
+
     # ============ 4) 着色：平滑
     P('\n--- 着色')
-    MT.add_subdiv_all(levels=1)
+    MT.set_subdiv_uniform(1)
     r = MT.set_shade('SMOOTH')
     check('平滑作用于 2 个网格', r['changed'] == 2, str(r))
     check('a 面全平滑', all(p.use_smooth for p in a.data.polygons))
@@ -170,7 +177,7 @@ def main():
           MT.shade_state(a))
 
     # ============ 8) 细分与自动平滑共存
-    MT.add_subdiv_all(levels=1)
+    MT.set_subdiv_uniform(1)
     MT.set_shade('AUTO', angle=0.5)
     kinds = [m.type for m in a.modifiers]
     check('细分和自动平滑可以共存',
@@ -269,8 +276,8 @@ def main():
 
     rec = _L2()
     HO.draw_mesh_tools(rec, _Ctx(sc))
-    check('正常时画出细分层级按钮',
-          rec.rec.count('curve_hair.mesh_subdiv') == 3,
+    check('正常时画出 0/1/2/3 四个细分按钮',
+          rec.rec.count('curve_hair.mesh_subdiv') == 4,
           str([x for x in rec.rec if 'subdiv' in x]))
     check('正常时画出着色按钮',
           rec.rec.count('curve_hair.mesh_shade') == 3,

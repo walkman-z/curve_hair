@@ -509,29 +509,29 @@ def draw_mesh_tools(layout, context):
         col.label(text='还没有受管网格', icon='INFO')
         return
 
-    # ---- 细分
+    # ---- 细分（v0.60.0：0/1/2/3 四档。0 = 移除细分修改器）
     has_subdiv = [ob for ob in meshes if MT.find_subdiv(ob) is not None]
     row = box.row(align=True)
     row.label(text=f'细分：{len(has_subdiv)}/{len(meshes)}',
               icon='MOD_SUBSURF')
     row = box.row(align=True)
-    levels = 1
-    render_levels = 2
-    if has_subdiv:
-        _f, levels, render_levels = MT.subdiv_info(has_subdiv[0])
-    for lv in (1, 2, 3):
+
+    # 当前档位：所有网格的层级一致时才点亮，否则一个都不点亮
+    cur_level = None
+    if len(has_subdiv) == len(meshes) and has_subdiv:
+        lvs = {MT.subdiv_info(ob)[1] for ob in has_subdiv}
+        if len(lvs) == 1:
+            cur_level = lvs.pop()
+    elif not has_subdiv:
+        cur_level = 0
+
+    for lv in (0, 1, 2, 3):
         op = _op(row, 'curve_hair.mesh_subdiv', text=str(lv),
-                 depress=(levels == lv))
+                 depress=(cur_level == lv))
         if op is None:
             continue
         op.levels = lv
-        op.render_levels = max(lv, 2)
-    row = box.row(align=True)
-    op = _op(row, 'curve_hair.mesh_subdiv_add', text='添加细分', icon='ADD')
-    if op is not None:
-        op.levels = levels
-        op.render_levels = render_levels
-    _op(row, 'curve_hair.mesh_subdiv_remove', text='', icon='REMOVE')
+        op.render_levels = max(lv, 1)
 
     # ---- 着色
     cur = MT.common_shade_state()
@@ -647,7 +647,8 @@ class CH_PT_sets(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = '曲线头发'
-    bl_order = -1
+    # v0.60.0：排到「轮廓 Shape」下面、且保持顺序稳定
+    bl_order = 0
 
     def draw(self, context):
         draw_outliner(self.layout, context)

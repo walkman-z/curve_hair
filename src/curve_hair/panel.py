@@ -21,7 +21,8 @@ class CH_PT_profile_tools(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = '曲线头发'
-    bl_order = 1
+    # v0.60.0：移到「发型集合」上面（原来是 1，排在它下面）
+    bl_order = -2
 
     def draw(self, context):
         layout = self.layout
