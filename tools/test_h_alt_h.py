@@ -84,18 +84,27 @@ def main():
     check('H 后自检一致（H 已在开关体系里）', not HS.check_consistency(),
           str(HS.check_consistency()))
 
-    # ---- 2) 插件操作不得冲掉用户的 H（这是本次的核心）
-    for mode in ('MESH', 'CURVE', 'HIDEALL', 'MESH'):
-        HS.apply_view_mode(mode)
-    check('切遍视图模式后 H 仍生效', m.visible_get() is False,
-          f'visible={m.visible_get()} hc_obj_hidden={m.get(HS.OBJ_HIDDEN)}')
+    # ---- 2) v0.59.0：视图模式改成【强制】语义，会清掉个体开关。
+    #     优先级变化（按用户最新要求）：
+    #       组眼睛 / 收纳 / resync  → 仍尊重 H（不冲掉用户的决定）
+    #       视图模式按钮           → 强制按类型一刀切，清掉 H 标记
     HS.set_group_visible('H键测试组', False)
     HS.set_group_visible('H键测试组', True)
-    check('切组眼睛后 H 仍生效', m.visible_get() is False,
+    check('切组眼睛后 H 仍生效（组操作尊重用户）', m.visible_get() is False,
           f'visible={m.visible_get()}')
     HS.resync_all()
-    check('resync 后 H 仍生效', m.visible_get() is False,
+    check('resync 后 H 仍生效（resync 尊重用户）', m.visible_get() is False,
           f'visible={m.visible_get()}')
+    # 视图模式强制：H 标记被清，网格重新显示
+    HS.apply_view_mode('MESH')
+    check('强制视图模式清掉 H 标记', m.get(HS.OBJ_HIDDEN) is None,
+          str(m.get(HS.OBJ_HIDDEN)))
+    check('强制视图模式下网格显示', m.visible_get() is True,
+          f'visible={m.visible_get()}')
+    # 重新按一次 H，供后续用例使用
+    m.hide_set(True)
+    HS.capture_user_hide()
+    check('再次 H 后仍被捕捉', HS.object_hidden(m) is True)
 
     # ---- 3) 用户按 Alt+H（清 hide_get）
     m.hide_set(False)

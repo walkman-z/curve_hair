@@ -336,8 +336,13 @@ class CH_OT_view_mode(bpy.types.Operator):
                                  default=HS.DEFAULT_VIEW_MODE)
 
     def execute(self, context):
+        # 写 scene 属性会触发 _view_mode_set → 里面已调 apply_view_mode。
+        # 但如果值没变，Blender 不会走 setter —— 那种情况下也得强制执行一次
+        # （用户可能手动改了显隐，再点同一个按钮期望复位）。
+        was = HS.current_view_mode()
         context.scene[VIEW_MODE_KEY] = self.mode
-        HS.apply_view_mode(self.mode)
+        if HS.current_view_mode() == was:
+            HS.apply_view_mode(self.mode)
         label = dict((k, lab) for k, lab, _d in HS.VIEW_MODES)[self.mode]
         self.report({'INFO'}, f'视图模式：{label}')
         return {'FINISHED'}

@@ -418,6 +418,64 @@ def sync_object_visibility(ob, group_name=None, explicit=False):
             pass
 
 
+def mode_allows(ob, mode=None):
+    """【纯类型判定】当前视图模式允许这个对象显示吗？
+
+    只看对象本身（类型 / 是否独立网格 / 是否轮廓），不看组眼睛、
+    不看对象眼睛、不看 hide_get —— 那是各开关自己的事。
+
+    视图模式按钮改成了【强制】语义（v0.59.0）：点一下就把所有对象
+    按这里的结果一刀切，并把个体开关一并清掉。
+    """
+    if ob is None:
+        return False
+    kind = object_type(ob)
+    if kind == T_PROFILE:
+        return False
+
+    if mode is None:
+        mode = current_view_mode()
+    if mode == 'HIDEALL':
+        return False
+    # 独立网格（无源曲线的饰品）在任何非全隐藏模式都显示
+    if is_standalone_mesh(ob):
+        return True
+    if mode == 'MESH':
+        return kind == T_MESH
+    if mode == 'CURVE':
+        return kind == T_CURVE
+    return True
+
+
+def clear_individual_overrides(ob):
+    """清掉对象的「个体不想显示」状态（对象眼睛 + 用户 H 标记）。
+
+    视图模式强制切换时调用 —— 否则个体开关会压住强制结果，
+    出现「刚点完只看网格，某个网格还是看不见」。
+    """
+    if ob is None:
+        return False
+    changed = False
+    if ob.get(OBJ_HIDDEN):
+        try:
+            del ob[OBJ_HIDDEN]
+            changed = True
+        except Exception:
+            pass
+    try:
+        if ob.hide_get():
+            ob.hide_set(False)
+            changed = True
+    except Exception:
+        pass
+    if changed:
+        try:
+            _last_hide_get[ob.name] = False
+        except Exception:
+            pass
+    return changed
+
+
 def desired_visible(ob, group_name=None):
     """【单一真相】该对象此刻应该可见吗？
 
@@ -554,20 +612,39 @@ def apply_view_mode(mode):
     直接调用本函数（测试、或收纳时同步）读不到当前模式。
     v0.55.0：整场重算，而不是分类型开关 —— set_visible_by_type 只处理
     匹配类型的对象，若某个对象类型判定变了（标记丢失/改类型），就会
-    残留上一轮的隐藏状态。这里对每个插件对象都按 desired_visible 重算一遍。
+    残留上一轮的隐藏状态。
+    v0.59.0：【改为强制语义】。点按钮就是「按类型一刀切」：
+      · 清掉所有对象的个体开关（对象眼睛 hc_obj_hidden + 用户 H 标记）
+      · 把分组眼睛全部打开（组眼睛是另一把开关，不清掉它就压住强制结果）
+      · 再按 mode_allows() 逐个写显隐
+    这样点「只看网格」一定能得到「只剩网格」（饰品等独立网格也显示），
+    不会出现「点了但某个对象还是看不见」。
+
+    注意：这个函数是【用户按钮】的入口。插件内部需要「尊重当前开关」的
+    场合（收纳、per-group 同步、快照恢复）继续用 sync_object_visibility，
+    那个走 desired_visible 的综合判定。
     """
     try:
         bpy.context.scene[VIEW_MODE_KEY] = mode
     except Exception:
         pass
 
-    # 先落盘模式，逐对象重算（隐藏的分组会被 desired_visible 自动跳过）
     for g in group_collections():
         short = g.get(GROUP_TAG) or short_name(g)
+        # 组眼睛一并打开，否则隐藏组里的对象不会被强制显示
+        try:
+            g['hc_visible'] = True
+        except Exception:
+            pass
         for ob in g.objects:
-            sync_object_visibility(ob, short)
+            clear_individual_overrides(ob)
+            _set_visible(ob, mode_allows(ob, mode))
 
-    # 轮廓恒定隐藏（只是确保一下，正常情况已经是隐藏的）
+    # 轮廓恒定隐藏（也清掉个体标记，避免它们干扰后续判定）
+    pc = profiles_collection(create=False)
+    if pc is not None:
+        for ob in pc.objects:
+            clear_individual_overrides(ob)
     hide_profiles()
 
 

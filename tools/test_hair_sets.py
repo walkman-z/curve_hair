@@ -258,10 +258,12 @@ def main():
     HS.tag_object(hc, HS.T_CURVE, '隐藏测试')
     HS.set_group_visible('隐藏测试', False)
     check('组已隐藏', hc.hide_viewport is True)
-    HS.apply_view_mode('MESH')
-    check('MESH 模式不覆盖已隐藏的组', hc.hide_viewport is True)
+    # v0.59.0：视图模式改为强制 —— 会把组眼睛一并打开再按类型显隐
     HS.apply_view_mode('CURVE')
-    check('CURVE 模式也不覆盖已隐藏的组', hc.hide_viewport is True)
+    check('强制模式会打开组眼睛', HS.group_visible('隐藏测试') is True,
+          str(HS.group_visible('隐藏测试')))
+    check('曲线在只看曲线下显示', hc.hide_viewport is False,
+          str(hc.hide_viewport))
 
     # ============ 12) 网格独立收纳（有些发型用网格做的，没有源曲线）
     HS.ensure_group('网格组')
@@ -425,8 +427,8 @@ def main():
     HS.apply_view_mode('MESH')
     P(f'只看网格后: hide_viewport={m8.hide_viewport} '
       f'hide_get={m8.hide_get()} visible_get={m8.visible_get()}')
-    # 以用户为准：用户 H 过的对象，切视图模式也不该被点亮
-    check('H 过的对象切视图模式仍不显示', m8.visible_get() is False,
+    # v0.59.0：视图模式改为强制 —— H 标记被清掉，网格重新显示
+    check('强制视图模式清掉 H 标记并显示', m8.visible_get() is True,
           f'visible={m8.visible_get()} hc_obj_hidden={m8.get(HS.OBJ_HIDDEN)}')
     check('曲线已隐藏', c8.hide_viewport is True)
 
@@ -436,9 +438,9 @@ def main():
     check('显式打开后网格可见', m8.visible_get() is True,
           f'visible={m8.visible_get()} hide_get={m8.hide_get()}')
 
-    # 切到「只看网格」后网格仍可见（开关是持久的，不会被视图模式冲掉）
+    # v0.59.0：视图模式强制，不再看个体开关
     HS.apply_view_mode('MESH')
-    check('切到只看网格后网格仍可见', m8.visible_get() is True)
+    check('切到只看网格后网格可见', m8.visible_get() is True)
 
     # ============ 18) 没有 hc_type 标记的老对象也能被视图模式处理
     old_mesh = bpy.data.objects.new('old_untagged_mesh',
@@ -594,8 +596,11 @@ def main():
           bool(cf.get(HS.OBJ_HIDDEN, False)) is True,
           f'hc_obj_hidden={cf.get(HS.OBJ_HIDDEN)} '
           f'hide_viewport={cf.hide_viewport}')
+    # v0.59.0：强制语义下 H 标记被清，对象按类型重新显示
     HS.apply_view_mode('CURVE')
-    check('切视图模式不会点亮 H 过的对象', cf.visible_get() is False,
+    check('强制视图模式清掉 H 标记', cf.get(HS.OBJ_HIDDEN) is None,
+          str(cf.get(HS.OBJ_HIDDEN)))
+    check('曲线在只看曲线下显示', cf.visible_get() is True,
           f'visible={cf.visible_get()}')
     # 显式打开后应当真的可见
     HS.set_object_hidden(cf, False)
@@ -668,25 +673,23 @@ def main():
     check('开组眼睛后一致性自检为空', not HS.check_consistency(),
           str(HS.check_consistency()))
 
-    # c) 反向：只看曲线模式下开组眼睛，网格仍隐藏
+    # c) 反向：只看曲线 → 网格隐藏、曲线显示（强制按类型）
     HS.apply_view_mode('CURVE')
-    HS.set_group_visible('一致组', False)
-    HS.set_group_visible('一致组', True)
-    check('只看曲线：网格仍隐藏',
+    check('只看曲线：网格隐藏、曲线显示',
           HS.is_hidden(km) is True and HS.is_hidden(kc) is False,
           f'mesh_hidden={HS.is_hidden(km)} curve_hidden={HS.is_hidden(kc)}')
 
-    # d) 组隐藏时，切视图模式不能把对象点亮
-    HS.apply_view_mode('MESH')
+    # d) v0.59.0：隐藏组在强制视图模式下会被打开（组眼睛一并打开）
     HS.set_group_visible('一致组', False)
-    for mode in ('MESH', 'CURVE', 'HIDEALL', 'MESH'):
-        HS.apply_view_mode(mode)
-    check('隐藏组在任意视图模式下都保持隐藏',
-          HS.is_hidden(kc) and HS.is_hidden(km),
-          f'curve={HS.is_hidden(kc)} mesh={HS.is_hidden(km)}')
-    check('隐藏组一致性自检为空', not HS.check_consistency(),
+    check('组已隐藏', HS.is_hidden(kc) is True)
+    HS.apply_view_mode('MESH')
+    check('强制模式打开组眼睛', HS.group_visible('一致组') is True,
+          str(HS.group_visible('一致组')))
+    check('强制模式下网格显示、曲线隐藏',
+          HS.is_hidden(km) is False and HS.is_hidden(kc) is True,
+          f'curve_hidden={HS.is_hidden(kc)} mesh_hidden={HS.is_hidden(km)}')
+    check('强制后一致性自检为空', not HS.check_consistency(),
           str(HS.check_consistency()))
-    HS.set_group_visible('一致组', True)
 
     # e) 轮廓在任何操作后都不显示
     prof_e = make_profile('cons.profile')
@@ -730,13 +733,11 @@ def main():
           str(HS.is_hidden(km)))
     check('对象开关关上后自检一致', not HS.check_consistency(),
           str(HS.check_consistency()))
-    for mode in ('MESH', 'CURVE', 'HIDEALL', 'MESH'):
-        HS.apply_view_mode(mode)
-    check('对象开关跨视图模式保留', HS.desired_visible(km, '一致组') is False,
-          f'desired={HS.desired_visible(km, "一致组")} '
-          f'hc_obj_hidden={km.get(HS.OBJ_HIDDEN)}')
-    HS.set_object_hidden(km, False)
-    check('对象开关打开后恢复可见', HS.is_hidden(km) is False,
+    # v0.59.0：视图模式强制会清掉对象开关
+    HS.apply_view_mode('MESH')
+    check('强制模式清掉对象眼睛开关', km.get(HS.OBJ_HIDDEN) is None,
+          str(km.get(HS.OBJ_HIDDEN)))
+    check('强制模式下网格可见', HS.is_hidden(km) is False,
           str(HS.is_hidden(km)))
 
     # j) Alt+H 不会复活插件隐藏的对象（hide_viewport 仍压着）

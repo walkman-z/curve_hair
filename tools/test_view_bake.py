@@ -286,6 +286,67 @@ def main():
         check('可烘焙曲线仍在目标里',
               hair1.name in t2, str(t2))
 
+    # ============ 5) v0.59.0：视图模式改为【强制】语义
+    P('\n--- 强制视图模式')
+    HS.ensure_group('强制组')
+    fc = mk_poly_curve('force.curve')
+    HS.move_object_to_group(fc, '强制组')
+    HS.tag_object(fc, HS.T_CURVE, '强制组')
+
+    fm = mk_mesh('force.mesh')
+    fm['hc_baked_from'] = 'force.curve'      # 烘焙网格
+    HS.move_object_to_group(fm, '强制组')
+    HS.tag_object(fm, HS.T_MESH, '强制组')
+
+    fa = mk_mesh('force.alone')              # 独立网格（饰品）
+    HS.move_object_to_group(fa, '强制组')
+    HS.tag_object(fa, HS.T_MESH, '强制组')
+
+    # 制造各种「个体不想显示」的状态，验证强制会清掉
+    HS.set_object_hidden(fm, True)
+    fc.hide_set(True)
+    HS.set_group_visible('强制组', False)
+
+    HS.apply_view_mode('MESH')
+    check('强制 MESH：曲线隐藏', fc.hide_viewport is True, str(fc.hide_viewport))
+    check('强制 MESH：烘焙网格显示（清掉对象开关）',
+          fm.hide_viewport is False and fm.get(HS.OBJ_HIDDEN) is None,
+          f'hide={fm.hide_viewport} flag={fm.get(HS.OBJ_HIDDEN)}')
+    check('强制 MESH：独立网格显示', fa.hide_viewport is False)
+    check('强制 MESH：组眼睛被打开', HS.group_visible('强制组') is True)
+    check('强制 MESH：H 标记被清', fc.hide_get() is False, str(fc.hide_get()))
+    check('强制 MESH 后一致性为空', not HS.check_consistency(),
+          str(HS.check_consistency()))
+
+    HS.apply_view_mode('CURVE')
+    check('强制 CURVE：曲线显示', fc.hide_viewport is False)
+    check('强制 CURVE：烘焙网格隐藏', fm.hide_viewport is True)
+    check('强制 CURVE：独立网格仍显示（饰品）',
+          fa.hide_viewport is False, str(fa.hide_viewport))
+    check('强制 CURVE 后一致性为空', not HS.check_consistency(),
+          str(HS.check_consistency()))
+
+    HS.apply_view_mode('HIDEALL')
+    check('强制 HIDEALL：曲线隐藏', fc.hide_viewport is True)
+    check('强制 HIDEALL：烘焙网格隐藏', fm.hide_viewport is True)
+    check('强制 HIDEALL：独立网格也隐藏', fa.hide_viewport is True)
+    check('强制 HIDEALL 后一致性为空', not HS.check_consistency(),
+          str(HS.check_consistency()))
+
+    # 反复切换结果稳定（幂等）
+    HS.apply_view_mode('MESH')
+    state1 = (fc.hide_viewport, fm.hide_viewport, fa.hide_viewport)
+    HS.apply_view_mode('MESH')
+    state2 = (fc.hide_viewport, fm.hide_viewport, fa.hide_viewport)
+    check('重复点同一模式结果稳定', state1 == state2, f'{state1} vs {state2}')
+
+    # 强制只影响插件对象，不碰用户对象
+    user = mk_mesh('force.user')
+    user.hide_viewport = False
+    HS.apply_view_mode('CURVE')
+    check('强制不碰非插件对象', user.hide_viewport is False,
+          str(user.hide_viewport))
+
     HS.apply_view_mode('MESH')
     curve_hair.unregister()
 
