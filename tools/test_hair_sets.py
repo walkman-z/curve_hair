@@ -590,6 +590,102 @@ def main():
           prof_g.hide_viewport is True and prof_g.hide_get() is True,
           f'hide_viewport={prof_g.hide_viewport} hide_get={prof_g.hide_get()}')
 
+    # ============ 21) 视图层与开关状态一致性（v0.55.0）
+    P('\n=== 21) 视图层 ⇄ 开关状态一致性')
+    HS.ensure_group('一致组')
+
+    def _mk(nm, kind):
+        if kind == 'MESH':
+            mm = bpy.data.meshes.new(nm)
+            mm.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+                           [(0, 1), (1, 2), (2, 0)], [])
+            mm.update()
+            oo = bpy.data.objects.new(nm, mm)
+        else:
+            cc = bpy.data.curves.new(nm, 'CURVE')
+            cc.dimensions = '3D'
+            ss = cc.splines.new('POLY')
+            ss.points.add(1)
+            for i in range(2):
+                ss.points[i].co = (0.5, 0, i * 0.4, 1)
+            oo = bpy.data.objects.new(nm, cc)
+        sc.collection.objects.link(oo)
+        HS.move_object_to_group(oo, '一致组')
+        HS.tag_object(oo, HS.T_CURVE if kind == 'CURVE' else HS.T_MESH,
+                      '一致组')
+        return oo
+
+    kc = _mk('cons.curve', 'CURVE')
+    km = _mk('cons.mesh', 'MESH')
+
+    # a) 每个模式切换后，所有对象实际显隐 == desired_visible
+    for mode in ('BOTH', 'MESH', 'CURVE', 'BOTH'):
+        HS.apply_view_mode(mode)
+        bad = HS.check_consistency()
+        check(f'[{mode}] 一致性自检为空', not bad, str(bad))
+
+    # b) 组眼睛打开时，视图模式仍然生效（关键回归：以前开组眼睛会点亮所有类型）
+    HS.apply_view_mode('MESH')
+    HS.set_group_visible('一致组', False)
+    HS.set_group_visible('一致组', True)
+    check('开组眼睛后曲线仍隐藏（尊重只看网格）',
+          HS.is_hidden(kc) is True and HS.desired_visible(kc, '一致组') is False,
+          f'hidden={HS.is_hidden(kc)} desired={HS.desired_visible(kc, "一致组")}')
+    check('开组眼睛后网格可见',
+          HS.is_hidden(km) is False, str(HS.is_hidden(km)))
+    check('开组眼睛后一致性自检为空', not HS.check_consistency(),
+          str(HS.check_consistency()))
+
+    # c) 反向：只看曲线模式下开组眼睛，网格仍隐藏
+    HS.apply_view_mode('CURVE')
+    HS.set_group_visible('一致组', False)
+    HS.set_group_visible('一致组', True)
+    check('只看曲线：网格仍隐藏',
+          HS.is_hidden(km) is True and HS.is_hidden(kc) is False,
+          f'mesh_hidden={HS.is_hidden(km)} curve_hidden={HS.is_hidden(kc)}')
+
+    # d) 组隐藏时，切视图模式不能把对象点亮
+    HS.apply_view_mode('BOTH')
+    HS.set_group_visible('一致组', False)
+    for mode in ('BOTH', 'MESH', 'CURVE', 'BOTH'):
+        HS.apply_view_mode(mode)
+    check('隐藏组在任意视图模式下都保持隐藏',
+          HS.is_hidden(kc) and HS.is_hidden(km),
+          f'curve={HS.is_hidden(kc)} mesh={HS.is_hidden(km)}')
+    check('隐藏组一致性自检为空', not HS.check_consistency(),
+          str(HS.check_consistency()))
+    HS.set_group_visible('一致组', True)
+
+    # e) 轮廓在任何操作后都不显示
+    prof_e = make_profile('cons.profile')
+    HS.move_object_to_profiles(prof_e)
+    for mode in ('BOTH', 'MESH', 'CURVE', 'BOTH'):
+        HS.apply_view_mode(mode)
+        if not HS.is_hidden(prof_e):
+            break
+    check('轮廓在任何视图模式后都隐藏', HS.is_hidden(prof_e) is True,
+          f'hide_viewport={prof_e.hide_viewport} hide_get={prof_e.hide_get()}')
+
+    # f) resync_all() 能把手动搞乱的状态归位
+    HS.apply_view_mode('MESH')
+    # 模拟绕过规则把曲线强行点亮（三种隐藏状态全清，否则 is_hidden 仍为 True）
+    HS._set_visible(kc, True)
+    check('手动破坏后状态不一致', bool(HS.check_consistency()),
+          str(HS.check_consistency()))
+    fixed = HS.resync_all()
+    check('resync_all 修正了状态', not HS.check_consistency(),
+          f'修正 {fixed} 个 | {HS.check_consistency()}')
+
+    # g) check_consistency 能发现 hide_get 造成的隐性不一致
+    HS.apply_view_mode('BOTH')
+    kc.hide_set(True)             # 只在临时隐藏，hide_viewport 仍是 False
+    bad_g = HS.check_consistency()
+    check('自检能发现 H 键临时隐藏的不一致',
+          any(b['name'] == kc.name for b in bad_g), str(bad_g))
+    HS.resync_all()
+    check('resync 清掉了临时隐藏', HS.is_hidden(kc) is False,
+          str(HS.is_hidden(kc)))
+
     HS.apply_view_mode('BOTH')
     curve_hair.unregister()
 

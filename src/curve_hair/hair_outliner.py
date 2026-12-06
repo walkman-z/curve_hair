@@ -395,29 +395,33 @@ def _changed_set():
 
 
 def _draw_object_row(layout, context, ob, group_name, changed=frozenset()):
-    """组内对象行：类型图标 + 名字 + 眼睛 + 显隐切换。
+    """组内对象行：类型图标 + 名字 + 眼睛。
 
     相对最新快照有变动的对象，名字后面标一个 ● 提示。
+
+    v0.55.0：眼睛图标改成反映【有效可见性】（含 hide_get 临时隐藏），
+    之前只看 hide_viewport/hide_render，用户按 H 临时隐藏后图标仍显示
+    「可见」，和视口里看到的不一致。
     """
     row = layout.row(align=True)
     row.label(text='', icon='BLANK1')       # 缩进
     kind = HS.object_type(ob)
     icon = {'curve': 'CURVE_DATA', 'mesh': 'MESH_DATA',
             'profile': 'MOD_CURVE'}.get(kind, 'OBJECT_DATA')
-    hidden = ob.hide_viewport or ob.hide_render
+    visible = not HS.is_hidden(ob)
     is_changed = ob.name in changed
     if is_changed:
         icon = 'GREASEPENCIL'               # 有改动：用不同图标
     sub = row.row(align=True)
     sub.alignment = 'LEFT'
-    sub.active = not hidden
+    sub.active = visible
     label = ob.name + ('  ●' if is_changed else '')
     op = sub.operator('curve_hair.select_object', text=label, icon=icon,
                       emboss=False)
     op.name = ob.name
     # 眼睛
     op = row.operator('curve_hair.object_toggle_visible', text='',
-                      icon='HIDE_OFF' if not hidden else 'HIDE_ON', emboss=False)
+                      icon='HIDE_OFF' if visible else 'HIDE_ON', emboss=False)
     op.name = ob.name
 
 
@@ -445,7 +449,14 @@ class CH_OT_select_object(bpy.types.Operator):
 
 
 class CH_OT_object_toggle_visible(bpy.types.Operator):
-    """切换对象显隐"""
+    """切换单个对象的显隐（手动覆盖）
+
+    v0.55.0：这是【手动一次性覆盖】，只改对象实际显隐，不改分组/视图模式
+    开关。下一次切组眼睛或视图模式时会按 desired_visible 重算，自动归位。
+
+    读取当前状态时必须包含 hide_get()（H 键临时隐藏），否则临时隐藏的
+    对象会被判成「可见」，点一下就变成再隐藏一次，点不动。
+    """
     bl_idname = 'curve_hair.object_toggle_visible'
     bl_label = '切换对象显隐'
     bl_options = {'REGISTER', 'UNDO'}
@@ -456,12 +467,8 @@ class CH_OT_object_toggle_visible(bpy.types.Operator):
         ob = bpy.data.objects.get(self.name)
         if ob is None:
             return {'CANCELLED'}
-        on = bool(ob.hide_viewport or ob.hide_render)
-        try:
-            ob.hide_viewport = not on
-            ob.hide_render = not on
-        except Exception:
-            pass
+        visible = not HS.is_hidden(ob)
+        HS._set_visible(ob, not visible)    # 可见 → 隐藏；隐藏 → 显示
         return {'FINISHED'}
 
 

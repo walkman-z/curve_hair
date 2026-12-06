@@ -6,7 +6,10 @@
 - 【单分组】：一个对象只属于一个分组集合（移动时先 unlink 所有旧集合再 link）。
 - 【不嵌套】：分组平铺在根集合下。
 - 【轮廓统一放一个集合】，永不显示/渲染，但仍可在帧编辑器里编辑。
-- 显示切换走【对象级 hide_viewport + hide_render】（不用 collection 的 hide 标志）。
+- 显示切换走【对象级 hide_viewport + hide_set + hide_render】（不用 collection 的 hide 标志）。
+- 【单一真相】所有显隐写入都必须经过 desired_visible() 推导（v0.55.0）。
+  组眼睛、视图模式、对象行眼睛只改各自的开关状态，再由它统一算出该不该可见，
+  避免两套逻辑各写一遍导致视图层和开关状态对不上。
 
 为什么不用 collection 的 hide 标志（HairMesh 实测踩过）：
     禁用 active collection 会让 Blender 把它从 active 里踢出去，行为不可控。
@@ -57,15 +60,19 @@ def profiles_collection(create=True):
         col = bpy.data.collections.new(PROFILES_COLL_NAME)
         root.children.link(col)
         col['hc_profiles'] = True
-    if col is not None:
-        _hide_collection_objects(col)
     return col
 
 
-def _hide_collection_objects(col):
-    """轮廓集合永远不显示也不渲染。"""
+def hide_profiles():
+    """把轮廓集合里的所有对象隐藏掉（显式调用，不做成 getter 的副作用）。"""
+    col = profiles_collection(create=False)
+    if col is None:
+        return 0
+    n = 0
     for ob in col.objects:
         _set_visible(ob, False)
+        n += 1
+    return n
 
 
 def coll_name(short_name):
@@ -334,52 +341,74 @@ def current_view_mode():
         return 'BOTH'
 
 
+def desired_visible(ob, group_name=None):
+    """【单一真相】该对象此刻应该可见吗？
+
+    所有显隐写入都必须从这里推导，不允许各自拍脑袋。规则（全部满足才可见）：
+      1. 不是轮廓（轮廓永远隐藏）
+      2. 所属分组可见（组眼睛；不属于分组时视为可见）
+      3. 视图模式允许该类型
+         BOTH  → 曲线和网格都可见
+         MESH  → 只有网格可见
+         CURVE → 只有曲线可见
+      4. 不在轮廓集合里（兜底：即使 hc_type 标记丢了也不能露出来）
+    """
+    if ob is None:
+        return False
+
+    kind = object_type(ob)
+    if kind == T_PROFILE:
+        return False
+
+    # 兜底：轮廓集合里的任何东西都不显示，防止标记丢失时露馅
+    pc = profiles_collection(create=False)
+    if pc is not None:
+        try:
+            if ob.name in pc.objects:
+                return False
+        except Exception:
+            pass
+
+    gname = group_name if group_name is not None else group_of_object(ob)
+    if gname and not group_visible(gname):
+        return False
+
+    mode = current_view_mode()
+    if mode == 'MESH':
+        return kind == T_MESH
+    if mode == 'CURVE':
+        return kind == T_CURVE
+    return True
+
+
 def sync_object_visibility(ob, group_name=None):
-    """按【分组显隐】+【当前视图模式】同步一个对象的可见性。
+    """把对象的实际显隐对齐到 desired_visible() 的判定。
 
     收纳进来的对象必须立刻跟随现有状态，否则会出现：
       - 分组是隐藏的，但新收进来的对象还显示着
       - 切到「只看网格」了，新收进来的曲线还显示着
-
-    规则（满足全部才显示）：
-      1. 分组本身可见（组眼睛）
-      2. 视图模式允许该类型（MESH 模式只看网格 / CURVE 模式只看曲线 / BOTH 全看）
-      3. 轮廓永远隐藏
     """
     if ob is None:
         return
-    kind = object_type(ob)
-    if kind == T_PROFILE:
-        _set_visible(ob, False)
-        return
-
-    gname = group_name or group_of_object(ob)
-    group_on = group_visible(gname) if gname else True
-    if not group_on:
-        _set_visible(ob, False)
-        return
-
-    mode = current_view_mode()
-    if mode == 'MESH' and kind != T_MESH:
-        _set_visible(ob, False)
-        return
-    if mode == 'CURVE' and kind != T_CURVE:
-        _set_visible(ob, False)
-        return
-    _set_visible(ob, True)
+    _set_visible(ob, desired_visible(ob, group_name))
 
 
 def set_group_visible(group_name, on):
-    """显示/隐藏一个分组：组内所有对象一起切换（级联靠遍历实现，我们不做嵌套）。"""
+    """显示/隐藏一个分组：组内所有对象一起切换（级联靠遍历实现，我们不做嵌套）。
+
+    v0.55.0：先写组状态 `hc_visible`，再按 desired_visible 逐个同步 ——
+    打开组眼睛不等于无脑点亮：当前若是「只看网格」，组里的曲线仍应隐藏。
+    这样组眼睛和视图模式两个开关不会互相覆盖。
+    """
     col = get_group(group_name)
     if col is None:
         return 0
+    # 先落盘组状态，desired_visible 才能读到新值
+    col['hc_visible'] = bool(on)
     n = 0
     for ob in col.objects:
-        _set_visible(ob, on)
+        sync_object_visibility(ob, short_name(group_name))
         n += 1
-    # 记住分组自己的状态（面板上显示）
-    col['hc_visible'] = bool(on)
     return n
 
 
@@ -391,14 +420,10 @@ def group_visible(group_name):
 
 
 def set_visible_by_type(kind, on, only_in_group=None):
-    """按对象类型批量显隐（「只看网格 / 只看曲线」）。
+    """按对象类型批量显隐（内部工具，生产代码已不再使用）。
 
-    v0.53.1：严格限定在【插件管理的分组集合】内 —— 绝不碰场景里其它
-    网格/曲线（用户的模型、衣服、身体等）。之前的实现会遍历整个场景，
-    把不相干的东西也一起隐藏了，这是错的。
-
-    only_in_group: 只处理指定分组；None = 所有分组。
-    隐藏的分组整体跳过（尊重组眼睛）。
+    v0.55.0：显隐统一由 desired_visible() 推导，本函数保留只为兼容外部
+    脚本；插件内部一律走 sync_object_visibility / apply_view_mode。
     """
     n = 0
     if only_in_group is not None:
@@ -413,8 +438,6 @@ def set_visible_by_type(kind, on, only_in_group=None):
         if not group_visible(g.get(GROUP_TAG) or short_name(g)):
             continue        # 分组本身是隐藏的，不动
         for ob in g.objects:
-            if ob.get(TYPE_TAG) == T_PROFILE:
-                continue        # 轮廓恒定隐藏，不参与视图模式
             if object_type(ob) == kind:
                 _set_visible(ob, on)
                 n += 1
@@ -433,29 +456,92 @@ def apply_view_mode(mode):
 
     v0.54.0：自己把模式记到 scene 上 —— 之前只在 UI 的 setter 里写，
     直接调用本函数（测试、或收纳时同步）读不到当前模式。
+    v0.55.0：整场重算，而不是分类型开关 —— set_visible_by_type 只处理
+    匹配类型的对象，若某个对象类型判定变了（标记丢失/改类型），就会
+    残留上一轮的隐藏状态。这里对每个插件对象都按 desired_visible 重算一遍。
     """
     try:
         bpy.context.scene[VIEW_MODE_KEY] = mode
     except Exception:
         pass
-    if mode == 'MESH':
-        set_visible_by_type(T_CURVE, False)
-        set_visible_by_type(T_MESH, True)
-    elif mode == 'CURVE':
-        set_visible_by_type(T_MESH, False)
-        set_visible_by_type(T_CURVE, True)
-    else:
-        set_visible_by_type(T_CURVE, True)
-        set_visible_by_type(T_MESH, True)
+
+    # 先落盘模式，逐对象重算（隐藏的分组会被 desired_visible 自动跳过）
+    for g in group_collections():
+        short = g.get(GROUP_TAG) or short_name(g)
+        for ob in g.objects:
+            sync_object_visibility(ob, short)
+
     # 轮廓恒定隐藏（只是确保一下，正常情况已经是隐藏的）
+    hide_profiles()
+
+
+# ---------------------------------------------------------------- 一致性自检
+
+def is_hidden(ob):
+    """对象当前实际是否处于隐藏状态（三种状态任一为隐藏即算隐藏）。"""
+    if ob is None:
+        return True
+    try:
+        if ob.hide_viewport or ob.hide_render or ob.hide_get():
+            return True
+    except Exception:
+        pass
+    return not ob.visible_get()
+
+
+def check_consistency():
+    """自检：插件管的每个对象，实际显隐是否等于 desired_visible()。
+
+    返回不一致记录列表 [{'name', 'kind', 'desired', 'actual', 'group'}]，
+    空列表 = 视图层和开关状态完全一致。
+
+    这是「保证视图层始终和我们的显隐开关状态一致」的可执行判据：
+    任何显隐写入后都可以调它来验证，不必靠肉眼比对大纲图标。
+    """
+    bad = []
+    for g in group_collections():
+        short = g.get(GROUP_TAG) or short_name(g)
+        for ob in g.objects:
+            want = desired_visible(ob, short)
+            actual = not is_hidden(ob)
+            if want != actual:
+                bad.append({
+                    'name': ob.name,
+                    'kind': object_type(ob),
+                    'group': short,
+                    'desired': want,
+                    'actual': actual,
+                })
     pc = profiles_collection(create=False)
     if pc is not None:
         for ob in pc.objects:
-            if not ob.hide_get() or not ob.hide_viewport:
-                _set_visible(ob, False)
+            if not is_hidden(ob):
+                bad.append({
+                    'name': ob.name,
+                    'kind': T_PROFILE,
+                    'group': PROFILES_COLL_NAME,
+                    'desired': False,
+                    'actual': True,
+                })
+    return bad
 
 
-# ---------------------------------------------------------------- 迁移
+def resync_all():
+    """把场景里所有插件对象重算一遍显隐，并返回修正条数。
+
+    用于：打开旧文件、快照恢复后、或用户手动搞乱显隐后一键归位。
+    """
+    n = 0
+    for g in group_collections():
+        short = g.get(GROUP_TAG) or short_name(g)
+        for ob in g.objects:
+            before = not is_hidden(ob)
+            sync_object_visibility(ob, short)
+            if (not is_hidden(ob)) != before:
+                n += 1
+    hide_profiles()
+    return n
+
 
 def migrate_object(ob, group_name):
     """把任意头发对象收进分组。
