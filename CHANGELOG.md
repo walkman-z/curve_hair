@@ -1,3 +1,41 @@
+## [0.62.1] - 2026-12-06
+
+### 修复（review v0.62.0 新功能发现）
+- **改个名字就会触发强制显示**（严重）
+  - 原因：`_known_object_names` 用**对象名**做键。改名后旧名失效，
+    对象被当成「新建的」→ `hide_viewport` 被强制改回 False、
+    还打上 `JUST_ADOPTED` 标记。只看网格模式下给曲线改名，它会突然冒出来。
+  - 修复：改用 `ob.as_pointer()` 做键（`_oid()`）。顺带解决
+    「删除后同名重建被漏掉」的问题 —— 名字相同但指针不同，能正确识别。
+  - `_last_hide_get`（H 捕获快照）也一并改为指针键，同样避免改名误判。
+
+- **打开已有文件会把所有插件对象点亮**
+  - 原因：`register()` 里的 `prime_known_objects()` 只在插件启用那一刻
+    登记名单；`load_post` 换文件后名单没重建，场景里所有对象都不在名单里，
+    被 `adopt_new_objects` 当成「新建的」全部强制显示，直接冲掉视图模式状态。
+  - 修复：新增 `on_load_post()` 挂 `load_post`，打开/新建文件后重建名单
+    并清空 `_last_hide_get`。
+
+- **烘焙产生的网格没登记**：`c2t_bake_marked` 生成的网格会被下一次
+  depsgraph 更新当成新对象（虽然结果碰巧无害，但会误打 `JUST_ADOPTED`）。
+  烘焙尾部补 `HS._remember(src, target)` + `HS.prime_user_hide()`。
+
+- **`register()` 阶段访问 `bpy.data` 崩溃**（回归，冒烟测试抓到）
+  - 插件 `register()` 执行时 Blender 还在加载扩展，`bpy.data` 是
+    `_RestrictData`，没有 `collections` / `objects` 属性。
+    `prime_known_objects()` 直接访问导致 `AttributeError`，
+    整个插件加载失败（`SMOKE FAIL: 启用扩展失败`）。
+  - 修复：新增 `_data_ready()` 守卫；`prime_known_objects` /
+    `adopt_new_objects` / `capture_user_hide` / `prime_user_hide`
+    在数据未就绪时安全返回。
+
+### 测试
+- `test_adopt_new.py` 增至 35 条，新增 review 回归 8 条：
+  改名不被当成新对象、删除后同名重建能被采纳、同名重建指针与旧对象不同、
+  prime 后既有对象不会被当成新建、既有隐藏状态不被改动
+- 已注入 v0.62.0 的实现（`_oid` 返回名字）验证会变红，4 条失败精确复现
+- 冒烟测试拦截了 `_RestrictData` 崩溃
+
 ## [0.62.0] - 2026-12-06
 
 ### 新增

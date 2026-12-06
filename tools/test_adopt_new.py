@@ -95,8 +95,8 @@ def main():
     adopted = HS.adopt_new_objects()
     P(f'  显式采纳结果: {adopted}')
     check('复制体已被纳入管理（handler 或显式调用）',
-          dup.name in HS._known_object_names or dup.name in adopted,
-          f'known={dup.name in HS._known_object_names} adopted={adopted}')
+          HS._oid(dup) in HS._known_object_ids or dup.name in adopted,
+          f'known={HS._oid(dup) in HS._known_object_ids} adopted={adopted}')
 
     d = info(dup)
     P(f'  复制体状态: {d}')
@@ -161,8 +161,8 @@ def main():
     adopted2 = HS.adopt_new_objects()
     P(f'  显式采纳结果: {adopted2}')
     check('分离体已被纳入管理',
-          sepob.name in HS._known_object_names or sepob.name in adopted2,
-          f'known={sepob.name in HS._known_object_names} adopted={adopted2}')
+          HS._oid(sepob) in HS._known_object_ids or sepob.name in adopted2,
+          f'known={HS._oid(sepob) in HS._known_object_ids} adopted={adopted2}')
 
     s2 = info(sepob)
     P(f'  分离体状态: {s2}')
@@ -206,6 +206,63 @@ def main():
     n1 = len(HS.adopt_new_objects())
     n2 = len(HS.adopt_new_objects())
     check('第二次采纳无新对象', n1 == 0 and n2 == 0, f'{n1}, {n2}')
+
+    # ============ 6) v0.62.1 review 回归：改名 / 换文件 / 同名重建
+    P('--- review 回归')
+
+    # 6a) 改名不能被当成新对象（用名字做键时的 bug）
+    P('')
+    rn = mkcurve('adopt.rename', 1)
+    HS.migrate_object(rn, '纳管组')
+    HS.apply_view_mode('MESH')
+    HS.prime_known_objects()
+    check('改名前置为隐藏', rn.hide_viewport is True, str(rn.hide_viewport))
+    rn.name = 'adopt.renamed'
+    HS.adopt_new_objects()
+    check('改名不会被当成新对象（不被强制显示）',
+          rn.hide_viewport is True and not rn.get(HS.JUST_ADOPTED),
+          f'hide_vp={rn.hide_viewport} just={rn.get(HS.JUST_ADOPTED)}')
+
+    # 6b) 删除后同名重建要能被采纳（指针键能区分不同对象）
+    P('')
+    old = mkcurve('adopt.samename', 1)
+    HS.migrate_object(old, '纳管组')
+    HS.prime_known_objects()
+    old_pid = HS._oid(old)
+    HS.apply_view_mode('MESH')
+    old.hide_viewport = True
+    bpy.data.objects.remove(old, do_unlink=True)
+    # 同名重建，但【不走】move_object_to_group（直接进组集合，模拟外部创建）
+    reborn = mkcurve('adopt.samename', 1)
+    gcol = HS.get_group('纳管组')
+    for cc in list(reborn.users_collection):
+        cc.objects.unlink(reborn)
+    gcol.objects.link(reborn)
+    reborn['hc_type'] = 'curve'
+    reborn['hc_group_of'] = '纳管组'
+    reborn.hide_viewport = True
+    check('重建对象指针与旧对象不同', HS._oid(reborn) != old_pid,
+          f'{old_pid} vs {HS._oid(reborn)}')
+    adopted6 = HS.adopt_new_objects()
+    check('同名重建能被采纳', reborn.name in adopted6, str(adopted6))
+    check('同名重建被强制可见', reborn.hide_viewport is False,
+          str(reborn.hide_viewport))
+
+    # 6c) 换文件后不应把已有对象全点亮（load_post 重建名单）
+    P('')
+    HS.apply_view_mode('MESH')
+    existing = [o for o in HS._all_plugin_objects()]
+    check('换文件前有插件对象', len(existing) > 0, str(len(existing)))
+    # 模拟 load_post：重新 prime（这才是正确行为）
+    HS.prime_known_objects()
+    # 把某些对象设为隐藏，模拟文件里保存的状态
+    for o in existing:
+        o.hide_viewport = True
+    adopted_load = HS.adopt_new_objects()
+    check('prime 后既有对象不会被当成新建', not adopted_load, str(adopted_load))
+    still_hidden = all(o.hide_viewport for o in existing
+                       if o in HS._all_plugin_objects())
+    check('既有对象的隐藏状态未被改动', still_hidden)
 
     HS.apply_view_mode('MESH')
     curve_hair.unregister()

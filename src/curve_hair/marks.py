@@ -1420,6 +1420,15 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         target.select_set(True)
         context.view_layer.objects.active = target
 
+        # v0.62.1：登记源曲线和新网格，避免被 adopt_new_objects 当成
+        # 「用户新建的」而强制显示（烘焙后源曲线本该是隐藏的）。
+        try:
+            from . import hair_sets as HS
+            HS._remember(src, target)
+            HS.prime_user_hide()
+        except Exception:
+            pass
+
         verb = '已更新' if reused else '已生成'
         if not (seam or sharp):
             self.report({'INFO'}, f"{verb}网格「{target.name}」"

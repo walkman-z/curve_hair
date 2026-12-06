@@ -414,10 +414,12 @@ def sync_object_visibility(ob, group_name=None, explicit=False):
     # 自己改过 hide_get（explicit 模式）就必须更新捕获快照，
     # 否则下一轮 capture_user_hide 会把这次改动当成用户操作。
     if explicit:
-        try:
-            _last_hide_get[ob.name] = bool(ob.hide_get())
-        except Exception:
-            pass
+        pid = _oid(ob)
+        if pid is not None:
+            try:
+                _last_hide_get[pid] = bool(ob.hide_get())
+            except Exception:
+                pass
 
 
 def mode_allows(ob, mode=None):
@@ -471,10 +473,12 @@ def clear_individual_overrides(ob):
     except Exception:
         pass
     if changed:
-        try:
-            _last_hide_get[ob.name] = False
-        except Exception:
-            pass
+        pid = _oid(ob)
+        if pid is not None:
+            try:
+                _last_hide_get[pid] = False
+            except Exception:
+                pass
     return changed
 
 
@@ -739,11 +743,9 @@ def resync_all():
 def _remember(*objs):
     """把这些对象登记为已知（插件自己搬动/创建的后不该被当新对象再采纳）。"""
     for o in objs:
-        if o is not None:
-            try:
-                _known_object_names.add(o.name)
-            except Exception:
-                pass
+        pid = _oid(o) if o is not None else None
+        if pid is not None:
+            _known_object_ids.add(pid)
 
 
 def migrate_object(ob, group_name):
@@ -883,7 +885,7 @@ def migrate_selected(context, group_name):
 #   而 hide_get 只有用户操作会写（插件批量操作只碰 hide_viewport/hide_render，
 #   实测两层完全隔离），所以观察它不会误伤插件的自身操作。
 
-_last_hide_get = {}         # 对象名 → 上一轮 hide_get()
+_last_hide_get = {}         # 对象指针 → 上一轮 hide_get()（v0.62.1 起不用名字）
 
 
 def _pending_objs():
@@ -926,6 +928,8 @@ def capture_user_hide():
     只处理插件管的非轮廓对象；轮廓本来就永久隐藏，不参与。
     """
     global _last_hide_get
+    if not _data_ready():
+        return []
     changed = []
     for ob in _pending_objs():
         if object_type(ob) == T_PROFILE:
@@ -934,10 +938,11 @@ def capture_user_hide():
             cur = bool(ob.hide_get())
         except Exception:
             continue
-        prev = _last_hide_get.get(ob.name)
+        pid = _oid(ob)
+        prev = _last_hide_get.get(pid)
         if prev is not None and cur == prev:
             continue
-        _last_hide_get[ob.name] = cur
+        _last_hide_get[pid] = cur
 
         has_flag = bool(ob.get(OBJ_HIDDEN, False))
         if cur and not has_flag:
@@ -966,9 +971,14 @@ def prime_user_hide():
     """
     global _last_hide_get
     _last_hide_get = {}
+    if not _data_ready():
+        return
     for ob in _pending_objs():
+        pid = _oid(ob)
+        if pid is None:
+            continue
         try:
-            _last_hide_get[ob.name] = bool(ob.hide_get())
+            _last_hide_get[pid] = bool(ob.hide_get())
         except Exception:
             pass
 
@@ -989,33 +999,78 @@ def prime_user_hide():
 # 所以这里只需要做一件事：发现新出现的插件对象时，把它的显隐对齐到
 # 当前视图模式，让它立刻可见可操作。分组归属已经天然继承了，无需处理。
 
-_known_object_names = set()
+_known_object_ids = set()       # 对象 as_pointer()，不是名字
+
+
+def _oid(ob):
+    """对象的稳定标识（内存指针）。
+
+    v0.62.1：不能用 name —— 改名后旧名失效，对象会被当成新对象再次采纳
+    （实测：只看网格模式下给曲线改名，它会被强制显示并打上 JUST_ADOPTED）。
+    用指针还能顺带解决「删除后同名重建」被漏掉的问题。
+    """
+    try:
+        return ob.as_pointer()
+    except Exception:
+        return None
+
+
+def _data_ready():
+    """bpy.data 是否可用。
+
+    插件 register() 执行时 Blender 还在加载扩展，bpy.data 是 _RestrictData
+    （没有 collections/objects）。任何访问数据的操作都必须先过这里，
+    否则 register 直接抛异常、整个插件加载失败（v0.62.1 踩过）。
+    """
+    try:
+        _ = bpy.data.collections
+        return True
+    except Exception:
+        return False
 
 
 def _all_plugin_objects():
     """当前场景里所有插件管的对象（分组内的 + 根集合里带标记的）。"""
+    if not _data_ready():
+        return []
     out = []
     seen = set()
     for g in group_collections():
         for ob in g.objects:
-            if ob.name not in seen:
-                seen.add(ob.name)
-                out.append(ob)
+            pid = _oid(ob)
+            if pid is None or pid in seen:
+                continue
+            seen.add(pid)
+            out.append(ob)
     root = root_collection(create=False)
     if root is not None:
         for ob in root.objects:
-            if ob.name in seen:
+            pid = _oid(ob)
+            if pid is None or pid in seen:
                 continue
             if ob.get(TYPE_TAG) or ob.get('hc_baked_from'):
-                seen.add(ob.name)
+                seen.add(pid)
                 out.append(ob)
     return out
 
 
 def prime_known_objects():
-    """记录当前已知的插件对象名（插件自己创建对象后调用，避免误判为“新对象”）。"""
-    global _known_object_names
-    _known_object_names = {ob.name for ob in _all_plugin_objects()}
+    """记录当前已知的插件对象（插件自己创建对象后、切换文件后调用）。
+
+    v0.62.1：改用对象指针做键；另外在 load_post 时也必须重新 prime，
+    否则打开已有文件后所有对象都不在名单里，会被当成「新建的」全部点亮。
+
+    register() 阶段 bpy.data 还不可用，此时直接跳过（不报错）。
+    """
+    global _known_object_ids
+    if not _data_ready():
+        _known_object_ids = set()
+        return
+    _known_object_ids = set()
+    for ob in _all_plugin_objects():
+        pid = _oid(ob)
+        if pid is not None:
+            _known_object_ids.add(pid)
 
 
 def adopt_new_objects():
@@ -1030,16 +1085,20 @@ def adopt_new_objects():
       · 清掉继承来的隐藏状态 —— 用户刚复制/分离出来，一定要看得见
       · 按当前视图模式同步显隐
     """
-    global _known_object_names
+    global _known_object_ids
+    if not _data_ready():
+        return []
     current = {}
     for ob in _all_plugin_objects():
-        current[ob.name] = ob
+        pid = _oid(ob)
+        if pid is not None:
+            current[pid] = ob
 
-    new_names = [n for n in current if n not in _known_object_names]
+    new_ids = [pid for pid in current if pid not in _known_object_ids]
     adopted = []
-    for name in new_names:
-        ob = current[name]
-        _known_object_names.add(name)
+    for pid in new_ids:
+        ob = current[pid]
+        _known_object_ids.add(pid)
         try:
             kind = object_type(ob)
             if not ob.get(TYPE_TAG) and kind:
@@ -1076,10 +1135,12 @@ def adopt_new_objects():
                 pass
             # 同步捕获快照，避免下一轮把这次改动误判成用户按 H
             try:
-                _last_hide_get[ob.name] = bool(ob.hide_get())
+                pid2 = _oid(ob)
+                if pid2 is not None:
+                    _last_hide_get[pid2] = bool(ob.hide_get())
             except Exception:
                 pass
-            adopted.append(name)
+            adopted.append(ob.name)
         except Exception:
             pass
     return adopted
@@ -1097,9 +1158,25 @@ def on_depsgraph_update(scene, depsgraph):
         pass
 
 
+def on_load_post(*_args):
+    """打开/新建文件后重建「已知对象」名单。
+
+    v0.62.1：不做这一步的话，换文件后场景里所有插件对象都不在名单里，
+    会被 adopt_new_objects 当成「新建的」而全部强制显示 ——
+    直接把用户的视图模式状态冲掉。
+    """
+    try:
+        prime_known_objects()
+        _last_hide_get.clear()
+    except Exception:
+        pass
+
+
 def register():
     if on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(on_depsgraph_update)
+    if on_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(on_load_post)
     prime_known_objects()
 
 
@@ -1107,4 +1184,6 @@ def unregister():
     global _last_hide_get
     if on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(on_depsgraph_update)
+    if on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(on_load_post)
     _last_hide_get = {}
