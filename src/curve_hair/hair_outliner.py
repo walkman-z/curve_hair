@@ -341,6 +341,9 @@ class CH_OT_view_mode(bpy.types.Operator):
         # 【不会】触发 bpy.props 注册的 set()。这里如果只写 key 再指望
         # _view_mode_set，显隐就完全不动（v0.59.0 的 bug，用户报「切换不起作用」）。
         HS.apply_view_mode(self.mode)
+        # v0.61.0：细分/着色区的内容跟着模式变（网格↔曲线、全隐藏时隐藏），
+        # 所以切完必须重绘，否则面板还是上一模式的样子。
+        _redraw_all()
         label = dict((k, lab) for k, lab, _d in HS.VIEW_MODES)[self.mode]
         self.report({'INFO'}, f'视图模式：{label}')
         return {'FINISHED'}
@@ -496,29 +499,43 @@ def _op(layout, idname, **kw):
 
 
 def draw_mesh_tools(layout, context):
-    """网格统一管理区：细分修改器 + 着色（作用于所有管理网格）。"""
+    """细分 / 着色管理区。
+
+    v0.61.0：作用对象跟着【当前视图模式】走，不再是固定的网格：
+      MESH  → 管受管网格的细分 + 显示着色
+      CURVE → 管受管曲线的细分（曲线没有面级平滑，不显示着色）
+      HIDEALL → 整个区不显示
+    """
     from . import mesh_tools as MT
 
-    meshes = MT.managed_meshes()
+    mode = HS.current_view_mode()
+    if mode == 'HIDEALL':
+        return          # 全隐藏模式不提供细分/着色功能
+
+    targets = MT.subdiv_targets(mode)
+    is_curve = (mode == 'CURVE')
+    kind_label = '曲线' if is_curve else '网格'
+    kind_icon = 'CURVE_DATA' if is_curve else 'MESH_DATA'
+
     box = layout.box()
     row = box.row(align=True)
-    row.label(text=f'网格管理（{len(meshes)} 个）', icon='MESH_DATA')
-    if not meshes:
+    row.label(text=f'{kind_label}管理（{len(targets)} 个）', icon=kind_icon)
+    if not targets:
         col = box.column(align=True)
         col.active = False
-        col.label(text='还没有受管网格', icon='INFO')
+        col.label(text=f'还没有受管{kind_label}', icon='INFO')
         return
 
-    # ---- 细分（v0.60.0：0/1/2/3 四档。0 = 移除细分修改器）
-    has_subdiv = [ob for ob in meshes if MT.find_subdiv(ob) is not None]
+    # ---- 细分（0/1/2/3 四档。0 = 移除细分修改器）
+    has_subdiv = [ob for ob in targets if MT.find_subdiv(ob) is not None]
     row = box.row(align=True)
-    row.label(text=f'细分：{len(has_subdiv)}/{len(meshes)}',
+    row.label(text=f'细分：{len(has_subdiv)}/{len(targets)}',
               icon='MOD_SUBSURF')
     row = box.row(align=True)
 
-    # 当前档位：所有网格的层级一致时才点亮，否则一个都不点亮
+    # 当前档位：所有对象层级一致时才点亮，否则一个都不点亮
     cur_level = None
-    if len(has_subdiv) == len(meshes) and has_subdiv:
+    if len(has_subdiv) == len(targets) and has_subdiv:
         lvs = {MT.subdiv_info(ob)[1] for ob in has_subdiv}
         if len(lvs) == 1:
             cur_level = lvs.pop()
@@ -533,22 +550,25 @@ def draw_mesh_tools(layout, context):
         op.levels = lv
         op.render_levels = max(lv, 1)
 
-    # ---- 着色
+    # ---- 着色（只有网格才有面级平滑；曲线不显示这一块）
+    if not MT.shade_available(mode):
+        return
+
     cur = MT.common_shade_state()
     row = box.row(align=True)
     row.label(text='着色', icon='SHADING_SOLID')
     row = box.row(align=True)
-    for mode, lab, icon in (
+    for m, lab, icon in (
         ('SMOOTH', '平滑', 'MOD_SMOOTH'),
         ('FLAT', '平直', 'MOD_LATTICE'),
         ('AUTO', '自动', 'SHADING_SOLID'),
     ):
         op = _op(row, 'curve_hair.mesh_shade', text=lab,
-                 icon=icon, depress=(cur == mode))
+                 icon=icon, depress=(cur == m))
         if op is None:
             continue
-        op.mode = mode
-        op.angle = MT.auto_smooth_angle(meshes[0]) or 30.0
+        op.mode = m
+        op.angle = MT.auto_smooth_angle(targets[0]) or 30.0
 
 
 def draw_outliner(layout, context):

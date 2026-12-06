@@ -44,10 +44,60 @@ def managed_meshes():
     return out
 
 
+def managed_curves():
+    """插件管理的全部发型曲线（分组集合内、非轮廓）。
+
+    v0.61.0：曲线也能加细分修改器（实测有效 —— 普通曲线 13→71 顶点、
+    带倒角 288→4512、C&T 之后 39→602）。视图模式切到「只看曲线」时，
+    0/1/2/3 档管的就是这些曲线的细分。
+    """
+    out = []
+    seen = set()
+    for g in HS.group_collections():
+        for ob in g.objects:
+            if ob.type != 'CURVE':
+                continue
+            if HS.object_type(ob) == HS.T_PROFILE:
+                continue
+            if ob.name in seen:
+                continue
+            seen.add(ob.name)
+            out.append(ob)
+    out.sort(key=lambda o: o.name)
+    return out
+
+
+def subdiv_targets(mode=None):
+    """当前视图模式下，细分按钮该管哪些对象。
+
+      MESH  → 受管网格（含独立网格饰品）
+      CURVE → 受管发型曲线
+      其它  → 空（全隐藏模式不提供细分功能）
+    """
+    if mode is None:
+        mode = HS.current_view_mode()
+    if mode == 'MESH':
+        return managed_meshes()
+    if mode == 'CURVE':
+        return managed_curves()
+    return []
+
+
+def shade_available(mode=None):
+    """着色功能只在「只看网格」下提供。
+
+    曲线没有面级平滑开关（只有样条 use_smooth，语义不同），
+    着色对曲线没有意义，所以只在网格模式下显示。
+    """
+    if mode is None:
+        mode = HS.current_view_mode()
+    return mode == 'MESH'
+
+
 # ---------------------------------------------------------------- 细分
 
 def find_subdiv(ob):
-    """对象上第一个细分修改器。"""
+    """对象上第一个细分修改器（网格和曲线都适用）。"""
     if ob is None:
         return None
     for m in ob.modifiers:
@@ -64,28 +114,22 @@ def subdiv_info(ob):
     return True, int(m.levels), int(m.render_levels)
 
 
-def add_subdiv(ob, levels=1, render_levels=None, on_top=True):
+def add_subdiv(ob, levels=1, render_levels=None):
     """给对象添加细分修改器；已有则只更新层级。
 
-    返回 (新建?, 修改器)。
-
-    放在修改器栈【末尾】：
-      · 烘焙出的网格上可能已挂着「Smooth by Angle」，细分排它后面更符合直觉
-        （先细分再按角度判平滑）
-      · 网格对象上一般只剩 Smooth by Angle，追加到末尾不会打乱别的
+    返回 (新建?, 修改器)。网格和曲线都支持 —— 追加到修改器栈【末尾】：
+      · 网格上可能已挂着「Smooth by Angle」，细分排它后面更符合直觉
+      · 曲线上必须排在 Curve to Tube【之后】，否则细分的是原始曲线而非管体
+        （实测 C&T→SUBSURF 39→602 顶点正常；顺序反了细化的是曲线本身）
     """
-    if ob is None or ob.type != 'MESH':
+    if ob is None or ob.type not in {'MESH', 'CURVE'}:
         return False, None
     if render_levels is None:
-        render_levels = max(levels, 2)
+        render_levels = max(levels, 1)
     m = find_subdiv(ob)
     created = False
     if m is None:
         m = ob.modifiers.new('Subdivision', SUBDIV_TYPE)
-        if not on_top:
-            while ob.modifiers[-1] != m:
-                bpy.ops.object.modifier_move_up(
-                    {'object': ob}, modifier=m.name)
         created = True
     m.levels = int(levels)
     m.render_levels = int(render_levels)
@@ -114,11 +158,16 @@ def set_subdiv_levels(levels, render_levels=None):
     return n, skipped
 
 
-def set_subdiv_uniform(levels, render_levels=None):
-    """统一的细分设置（v0.60.0：对应面板 0/1/2/3 四个按钮）。
+def set_subdiv_uniform(levels, render_levels=None, mode=None):
+    """统一的细分设置（面板 0/1/2/3 四个按钮）。
 
     levels == 0  → 移除所有细分修改器
     levels  > 0  → 确保有细分修改器并把层级设为该值（缺的自动添加）
+
+    作用对象由【当前视图模式】决定（v0.61.0）：
+      MESH  → 受管网格
+      CURVE → 受管发型曲线
+      其它  → 不做任何事（全隐藏模式不提供细分功能）
 
     返回 {'removed': n, 'created': n, 'updated': n}
     """
@@ -126,7 +175,7 @@ def set_subdiv_uniform(levels, render_levels=None):
     if render_levels is None:
         render_levels = max(levels, 1)
     removed = created = updated = 0
-    for ob in managed_meshes():
+    for ob in subdiv_targets(mode):
         m = find_subdiv(ob)
         if levels <= 0:
             if m is not None:
@@ -324,25 +373,31 @@ def auto_smooth_angle(ob):
 # ---------------------------------------------------------------- 算子
 
 class CH_OT_mesh_subdiv(bpy.types.Operator):
-    """统一设置所有管理网格的细分层级（0 = 无细分）"""
+    """统一设置细分层级（作用对象由当前视图模式决定）"""
     bl_idname = 'curve_hair.mesh_subdiv'
     bl_label = '设置细分层级'
-    bl_description = ('统一设置所有插件管理网格的细分：0 = 移除细分修改器，'
-                      '1/2/3 = 设置对应层级（缺细分的自动添加）')
+    bl_description = ('统一设置细分：0 = 移除细分修改器，1/2/3 = 设置对应层级'
+                      '（缺细分的自动添加）。只看网格时管网格，只看曲线时管曲线')
     bl_options = {'REGISTER', 'UNDO'}
 
     levels: bpy.props.IntProperty(name='层级', default=1, min=0, max=6)
     render_levels: bpy.props.IntProperty(name='渲染层级', default=2, min=0, max=6)
 
     def execute(self, context):
+        mode = HS.current_view_mode()
+        kind = '曲线' if mode == 'CURVE' else '网格'
+        if not subdiv_targets(mode):
+            self.report({'WARNING'},
+                        '当前视图模式下没有可操作的对象（全隐藏模式不提供细分）')
+            return {'CANCELLED'}
         if self.levels <= 0:
-            r = set_subdiv_uniform(0)
+            r = set_subdiv_uniform(0, mode=mode)
             self.report({'INFO'},
-                        f'已移除 {r["removed"]} 个网格的细分修改器')
+                        f'已移除 {r["removed"]} 个{kind}的细分修改器')
             return {'FINISHED'}
-        r = set_subdiv_uniform(self.levels, self.render_levels)
+        r = set_subdiv_uniform(self.levels, self.render_levels, mode=mode)
         self.report({'INFO'},
-                    f'细分 {self.levels}：新增 {r["created"]} 个、'
+                    f'{kind}细分 {self.levels}：新增 {r["created"]} 个、'
                     f'更新 {r["updated"]} 个')
         return {'FINISHED'}
 
@@ -364,6 +419,9 @@ class CH_OT_mesh_shade(bpy.types.Operator):
 
     def execute(self, context):
         import math
+        if not shade_available(HS.current_view_mode()):
+            self.report({'WARNING'}, '着色只在「只看网格」模式下可用')
+            return {'CANCELLED'}
         angle_rad = None if self.mode != 'AUTO' else math.radians(self.angle)
         r = set_shade(self.mode, angle=angle_rad)
         label = {'SMOOTH': '平滑', 'FLAT': '平直', 'AUTO': '自动平滑'}[self.mode]

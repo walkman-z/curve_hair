@@ -283,6 +283,139 @@ def main():
           rec.rec.count('curve_hair.mesh_shade') == 3,
           str([x for x in rec.rec if 'shade' in x]))
 
+    # ============ 9b) v0.61.0：曲线也管细分，按视图模式切换目标
+    P('--- 曲线细分 / 模式切换')
+
+    def mkcurve(nm):
+        import bpy as B
+        cc = B.data.curves.new(nm, 'CURVE')
+        cc.dimensions = '3D'
+        ss = cc.splines.new('POLY')
+        ss.points.add(1)
+        for i in range(2):
+            ss.points[i].co = (0.5, 0, i * 0.4, 1)
+        oo = B.data.objects.new(nm, cc)
+        sc.collection.objects.link(oo)
+        return oo
+
+    cv = mkcurve('mt.curve')
+    HS.move_object_to_group(cv, '网格管理组')
+    HS.tag_object(cv, HS.T_CURVE, '网格管理组')
+
+    # 目标列表按模式切换
+    HS.apply_view_mode('MESH')
+    t_mesh = [o.name for o in MT.subdiv_targets('MESH')]
+    check('MESH 模式目标是网格', 'mt.a' in t_mesh and 'mt.curve' not in t_mesh,
+          str(t_mesh))
+    HS.apply_view_mode('CURVE')
+    t_curve = [o.name for o in MT.subdiv_targets('CURVE')]
+    check('CURVE 模式目标是曲线', 'mt.curve' in t_curve and 'mt.a' not in t_curve,
+          str(t_curve))
+    check('HIDEALL 模式无目标', not MT.subdiv_targets('HIDEALL'),
+          str([o.name for o in MT.subdiv_targets('HIDEALL')]))
+
+    # 着色可用性
+    check('MESH 模式着色可用', MT.shade_available('MESH') is True)
+    check('CURVE 模式着色不可用', MT.shade_available('CURVE') is False)
+    check('HIDEALL 模式着色不可用', MT.shade_available('HIDEALL') is False)
+
+    # 曲线细分：0/1/2/3 生效
+    check('曲线初始无细分', MT.find_subdiv(cv) is None)
+    # 先记下网格当前的细分状态（前面的用例可能给网格加过）
+    mesh_subdiv_before = MT.subdiv_info(a)
+    r_c2 = MT.set_subdiv_uniform(2, 2, mode='CURVE')
+    check('曲线设 2 档：新增 1 个', r_c2['created'] == 1, str(r_c2))
+    check('曲线有细分且层级 2',
+          MT.subdiv_info(cv)[0] and MT.subdiv_info(cv)[1] == 2,
+          str(MT.subdiv_info(cv)))
+    check('曲线细分修改器类型 SUBSURF',
+          MT.find_subdiv(cv).type == 'SUBSURF')
+    # 曲线细分不应影响网格（层级保持不变）
+    check('设曲线细分不动网格', MT.subdiv_info(a) == mesh_subdiv_before,
+          f'{mesh_subdiv_before} -> {MT.subdiv_info(a)}')
+
+    # 网格细分不应影响曲线
+    MT.set_subdiv_uniform(1, 1, mode='MESH')
+    check('设网格细分不动曲线层级', MT.subdiv_info(cv)[1] == 2,
+          str(MT.subdiv_info(cv)))
+
+    # 曲线 0 档移除
+    r_c0 = MT.set_subdiv_uniform(0, mode='CURVE')
+    check('曲线 0 档移除', r_c0['removed'] == 1, str(r_c0))
+    check('曲线已无细分', MT.find_subdiv(cv) is None)
+
+    # 曲线细分必须排在 Curve to Tube【之后】（否则细化的是原始曲线）
+    # 这里用修改器顺序断言：细分追加在栈末尾
+    MT.set_subdiv_uniform(1, 1, mode='CURVE')
+    idx = [i for i, m in enumerate(cv.modifiers) if m.type == 'SUBSURF']
+    check('曲线细分在修改器栈末尾',
+          idx and idx[0] == len(cv.modifiers) - 1,
+          str([m.type for m in cv.modifiers]))
+
+    # 面板内容随模式切换
+    class _Op2(object):
+        def __setattr__(self, k, v):
+            object.__setattr__(self, k, v)
+
+    class _LP(object):
+        def __init__(self, rec=None):
+            self.rec = rec if rec is not None else []
+
+        def row(self, align=False):
+            return _LP(self.rec)
+
+        def column(self, align=False):
+            return _LP(self.rec)
+
+        def box(self):
+            return _LP(self.rec)
+
+        def separator(self):
+            pass
+
+        def label(self, text='', icon='NONE'):
+            self.rec.append(('label', text))
+
+        def operator(self, idname, **kw):
+            self.rec.append(('op', idname))
+            return _Op2()
+
+        def prop(self, *a, **k):
+            pass
+
+    class _CP(object):
+        def __init__(self, scene):
+            self.scene = scene
+
+    from curve_hair import hair_outliner as HO
+
+    HS.apply_view_mode('MESH')
+    r1 = _LP()
+    HO.draw_mesh_tools(r1, _CP(sc))
+    l1 = [x[1] for x in r1.rec if x[0] == 'label']
+    o1 = [x[1] for x in r1.rec if x[0] == 'op']
+    check('MESH 模式标题是「网格管理」',
+          any('网格管理' in t for t in l1), str(l1))
+    check('MESH 模式显示着色按钮',
+          'curve_hair.mesh_shade' in o1, str(o1))
+
+    HS.apply_view_mode('CURVE')
+    r2 = _LP()
+    HO.draw_mesh_tools(r2, _CP(sc))
+    l2 = [x[1] for x in r2.rec if x[0] == 'label']
+    o2 = [x[1] for x in r2.rec if x[0] == 'op']
+    check('CURVE 模式标题是「曲线管理」',
+          any('曲线管理' in t for t in l2), str(l2))
+    check('CURVE 模式不显示着色按钮',
+          'curve_hair.mesh_shade' not in o2, str(o2))
+    check('CURVE 模式仍显示细分按钮',
+          o2.count('curve_hair.mesh_subdiv') == 4, str(o2))
+
+    HS.apply_view_mode('HIDEALL')
+    r3 = _LP()
+    HO.draw_mesh_tools(r3, _CP(sc))
+    check('HIDEALL 模式整个区不绘制', not r3.rec, str(r3.rec))
+
     HS.apply_view_mode('MESH')
     curve_hair.unregister()
 
