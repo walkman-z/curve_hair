@@ -165,15 +165,24 @@ def main():
     check('恰好 4 个顶点', len(me.vertices) == 4, str(len(me.vertices)))
     check('只有 1 个面', len(me.polygons) == 1, str(len(me.polygons)))
     co = [tuple(round(v, 4) for v in vert.co) for vert in me.vertices]
-    P(f'  顶点: {co}')
     w = RF.PLANE_HALF_WIDTH
-    want = {(-round(w, 4), 0.0, 0.0), (round(w, 4), 0.0, 0.0),
-            (-round(w, 4), 0.0, 1.64), (round(w, 4), 0.0, 1.64)}
-    check('顶点坐标正确（高度 1.64）', set(co) == want,
+    h = 1.64
+    band = RF.HEIGHT_BAND
+    z0 = round(h - band, 4)
+    want = {(-round(w, 4), 0.0, z0), (round(w, 4), 0.0, z0),
+            (-round(w, 4), 0.0, h), (round(w, 4), 0.0, h)}
+    check('顶点坐标正确（1cm 条带，顶部 1.64）', set(co) == want,
           f'{set(co)} vs {want}')
-    check('两个顶点在 z=0', sum(1 for v in me.vertices if abs(v.co.z) < 1e-9) == 2)
-    check('两个顶点在 z=1.64',
-          sum(1 for v in me.vertices if abs(v.co.z - 1.64) < 1e-5) == 2)
+    check('两个顶点在条带底部 z=1.63',
+          sum(1 for v in me.vertices if abs(v.co.z - (h - band)) < 1e-5) == 2,
+          str([round(v.co.z, 4) for v in me.vertices]))
+    check('两个顶点在顶部 z=1.64',
+          sum(1 for v in me.vertices if abs(v.co.z - h) < 1e-5) == 2)
+    check('条带高度正好 1cm',
+          abs(max(v.co.z for v in me.vertices)
+              - min(v.co.z for v in me.vertices) - band) < 1e-6,
+          str(max(v.co.z for v in me.vertices)
+              - min(v.co.z for v in me.vertices)))
     check('都在 xz 平面（y=0）',
           all(abs(v.co.y) < 1e-9 for v in me.vertices))
     check('显示方式 TEXTURED', pl.display_type == 'TEXTURED', pl.display_type)

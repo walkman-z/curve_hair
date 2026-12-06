@@ -25,6 +25,7 @@ REF_ROOT_NAME = 'REF'
 REF_COLL_NAME = '三视图'
 CENTER_NAME = 'refcenter'
 PLANE_HALF_WIDTH = 0.1367      # 参照文件里 1.61m 平面的半宽
+HEIGHT_BAND = 0.01             # 身高条带高度 1cm（顶部对齐指定身高）
 IMAGE_NAMES = ('front', 'side', 'back')
 
 
@@ -113,11 +114,19 @@ def _make_ref_empty(name, col, parent, location, rot_z, image):
 
 
 def _make_height_plane(name, col, height):
-    """4 顶点身高参考平面：(±w,0,0) → (±w,0,高度)。"""
+    """4 顶点身高参考条带：1cm 高，顶部正好在指定高度。
+
+    v0.66.1：以前是从 z=0 拉伸到 height 的整块平面，太抢视线。
+    改成只在顶部做一条 1cm 高的窄带 —— 既标出头顶位置，又几乎不挡模型。
+    顶点： (±w, 0, h-0.01) → (±w, 0, h)
+    """
     w = PLANE_HALF_WIDTH
+    h = float(height)
+    band = HEIGHT_BAND             # 0.01 m
+    z_bottom = max(0.0, h - band)
     me = bpy.data.meshes.new(name)
-    verts = [(-w, 0.0, 0.0), (w, 0.0, 0.0),
-             (-w, 0.0, height), (w, 0.0, height)]
+    verts = [(-w, 0.0, z_bottom), (w, 0.0, z_bottom),
+             (-w, 0.0, h), (w, 0.0, h)]
     faces = [(0, 1, 3, 2)]
     me.from_pydata(verts, [], faces)
     me.update()
