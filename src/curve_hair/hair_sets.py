@@ -63,6 +63,52 @@ def profiles_collection(create=True):
     return col
 
 
+def unhide_profile_collection():
+    """确保「HC 轮廓」集合没有被大纲「排除」(exclude)。
+
+    v0.65.3：轮廓集合被 exclude 后，里面的对象不属于 view_layer.objects，
+    导致「编辑轮廓」之类的操作一设活动对象就抛
+        错误: 视图层 'ViewLayer' 不包含对象 'xxx'
+    轮廓本来的设计是「集合可见、对象自身隐藏」，不需要也不该被排除。
+
+    返回 True 表示现在集合可访问。
+    """
+    col = profiles_collection(create=False)
+    if col is None:
+        return False
+    vl = bpy.context.view_layer
+    try:
+        if col.name in [c.name for c in vl.layer_collection.children]:
+            pass
+    except Exception:
+        return False
+
+    def find_lc(lc, target):
+        if lc.collection == target:
+            return lc
+        for ch in lc.children:
+            r = find_lc(ch, target)
+            if r is not None:
+                return r
+        return None
+
+    lc = find_lc(vl.layer_collection, col)
+    changed = False
+    # 只处理找到的这一层（LayerCollection 没有 parent 属性，别往上爬）
+    if lc is not None and lc.exclude:
+        try:
+            lc.exclude = False
+            changed = True
+        except Exception:
+            pass
+    if changed:
+        try:
+            vl.update()
+        except Exception:
+            pass
+    return True
+
+
 def hide_profiles():
     """把轮廓集合里的所有对象隐藏掉（显式调用，不做成 getter 的副作用）。"""
     col = profiles_collection(create=False)
@@ -299,6 +345,11 @@ def move_object_to_profiles(ob):
         col.objects.link(ob)
     tag_object(ob, T_PROFILE)
     _set_visible(ob, False)
+    # 确保集合没被大纲排除（否则里面的对象不可访问）
+    try:
+        unhide_profile_collection()
+    except Exception:
+        pass
     return True
 
 
@@ -1399,6 +1450,13 @@ def on_load_post(*_args):
     try:
         prime_known_objects()
         _last_hide_get.clear()
+    except Exception:
+        pass
+    # v0.65.3：把它修好，别等用户点「编辑轮廓」时才补救。
+    # 轮廓集合被大纲「排除」后，里面的对象不属于 view_layer，
+    # 任何设活动对象的操作都会抛「视图层不包含对象」。
+    try:
+        unhide_profile_collection()
     except Exception:
         pass
 

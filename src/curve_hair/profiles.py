@@ -234,7 +234,17 @@ class CH_OT_edit_curve_profile(bpy.types.Operator):
                     scene.hc_profile_index = names.index(prof.name)
             except Exception:
                 pass
-        context.view_layer.objects.active = prof
+        # v0.65.3：轮廓集合若在大纲里被「排除」(exclude=True)，对象就不在
+        # 当前视图层的 objects 里，直接设 active 会抛
+        #   RuntimeError: 视图层 'ViewLayer' 不包含对象 'xxx'
+        # 这里先确保它可见可访问，必要时自动把集合的 exclude 关掉。
+        ensure_in_view_layer(prof)
+        try:
+            context.view_layer.objects.active = prof
+        except RuntimeError as e:
+            self.report({'WARNING'},
+                        f'无法激活轮廓「{prof.name}」：{e}')
+            return {'CANCELLED'}
         try:
             prof.select_set(True)
         except RuntimeError:
@@ -248,6 +258,67 @@ class CH_OT_edit_curve_profile(bpy.types.Operator):
         bpy.ops.curve_hair.profile_frame_edit(
             'INVOKE_DEFAULT', profile=prof.name, target_curve=curve_name)
         return {'FINISHED'}
+
+
+def ensure_in_view_layer(ob):
+    """确保对象在当前视图层里可访问（不在就把它所在的集合解除排除）。
+
+    背景：用户可能在大纲里把「HC 轮廓」集合的复选框取消（exclude=True），
+    此时集合里的对象不属于 view_layer.objects，任何
+    `view_layer.objects.active = ob` 都会抛 RuntimeError。
+    轮廓集合本来就该「可见但对象隐藏」，不该被 exclude。
+
+    返回 True 表示现在可访问。
+    """
+    if ob is None:
+        return False
+    vl = bpy.context.view_layer
+    try:
+        if ob.name in vl.objects:
+            return True
+    except Exception:
+        return False
+
+    # 优先用 hair_sets 的专用函数（它知道轮廓集合的位置）
+    try:
+        from . import hair_sets as HS
+        HS.unhide_profile_collection()
+    except Exception:
+        pass
+    try:
+        if ob.name in vl.objects:
+            return True
+    except Exception:
+        return False
+
+    # 通用兜底：逐层解除它所在集合的 exclude
+    def find_lc(lc, target_col):
+        if lc.collection == target_col:
+            return lc
+        for ch in lc.children:
+            r = find_lc(ch, target_col)
+            if r is not None:
+                return r
+        return None
+
+    fixed = False
+    for col in list(ob.users_collection):
+        lc = find_lc(vl.layer_collection, col)
+        if lc is not None and lc.exclude:
+            try:
+                lc.exclude = False
+                fixed = True
+            except Exception:
+                pass
+    if fixed:
+        try:
+            bpy.context.view_layer.update()
+        except Exception:
+            pass
+    try:
+        return ob.name in vl.objects
+    except Exception:
+        return False
 
 
 def curves_using_profile(prof):

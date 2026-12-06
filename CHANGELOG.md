@@ -1,3 +1,37 @@
+## [0.65.3] - 2026-12-06
+
+### 修复
+- **曲线编辑模式下调整轮廓报错**
+  ```
+  RuntimeError: 错误: 视图层 'ViewLayer' 不包含对象 'BézierCircle'
+  File profiles.py:237  context.view_layer.objects.active = prof
+  ```
+  - 用用户真实文件 `hibiki.blend` 复现，根因确认：
+    **「HC 轮廓」集合被大纲里取消勾选（`exclude=True`）**。
+    集合被排除后，里面的对象不属于 `view_layer.objects`，
+    任何 `view_layer.objects.active = ob` 都会抛这个错。
+  - 轮廓集合的设计是「集合可见、对象自身隐藏」，**不该被 exclude**。
+    但用户完全可能手滑点掉那个复选框，代码必须能自愈。
+
+  修复三处：
+  1. 新增 `HS.unhide_profile_collection()`：找到轮廓集合的
+     `layer_collection` 并解除 `exclude`（幂等）。
+     注意 `LayerCollection` **没有 `parent` 属性**，不能往上爬 ——
+     只处理找到的那一层。
+  2. 新增 `PR.ensure_in_view_layer(ob)`：设 active 前确保对象可访问。
+     先调 `unhide_profile_collection()`，再通用兜底解除它所在集合的排除。
+     `CH_OT_edit_curve_profile` 在设 active 前调用它；
+     万一仍失败就 `report(WARNING)` 后 `CANCELLED`，不再抛栈。
+  3. `move_object_to_profiles()` 搬完自动调 `unhide_profile_collection()`；
+     `on_load_post()` 也调一次 —— 打开文件就修好，不等用户点按钮。
+
+### 测试
+- 新增 `tools/test_profile_exclude.py` 18 条：故意把轮廓集合设为
+  `exclude=True` → 验证此时设 active 确实抛错（复现用户现象）→
+  `ensure_in_view_layer` 修复 → 能设 active（含曲线 EDIT 模式）→
+  `unhide_profile_collection` 幂等 → `move_object_to_profiles` 自动修复
+- 已注入缺陷（去掉修复逻辑）验证 6 条失败，精确复现
+
 ## [0.65.2] - 2026-12-06
 
 ### 修复
