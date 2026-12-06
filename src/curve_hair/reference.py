@@ -292,11 +292,15 @@ class CH_PT_reference(bpy.types.Panel):
         box = layout.box()
         box.label(text='参考图文件夹', icon='FILE_FOLDER')
         row = box.row(align=True)
+        if sc.get(REF_DIR_KEY) is None:
+            sc[REF_DIR_KEY] = ''
         row.prop(sc, f'["{REF_DIR_KEY}"]', text='', icon='FILE_FOLDER')
         row.operator('curve_hair.ref_pick_dir', text='选择', icon='VIEWZOOM')
 
         box.separator()
         box.label(text='身高参考', icon='CON_SIZELIMIT')
+        if sc.get(REF_HEIGHT_KEY) is None:
+            sc[REF_HEIGHT_KEY] = 1.60
         box.prop(sc, f'["{REF_HEIGHT_KEY}"]', text='身高 (m)')
 
         # 提示：三张图的要求
@@ -360,21 +364,53 @@ classes = (CH_OT_ref_import, CH_OT_ref_pick_dir, CH_PT_reference)
 _PROPS_READY = False
 
 
-def register():
+def _ensure_scene_props():
+    """确保 Scene 上有参考图的输入属性，并把缺省值补上。
+
+    坑：`setattr(Scene, key, prop)` 只是挂 RNA 属性定义，**不会给当前文件
+    的 scene 写值**。所以 `scene.get('hc_ref_height')` 第一次是 None，
+    面板上 `prop()` 画出来的框可能是空的/不可用。
+    这里显式补一次默认值。
+    """
     global _PROPS_READY
-    for c in classes:
-        bpy.utils.register_class(c)
     sc = bpy.types.Scene
-    if not _PROPS_READY:
+    if not _PROPS_READY or not hasattr(sc, REF_DIR_KEY):
         setattr(sc, REF_DIR_KEY, bpy.props.StringProperty(
             name='参考图文件夹', subtype='DIR_PATH', default=''))
+    if not _PROPS_READY or not hasattr(sc, REF_HEIGHT_KEY):
         setattr(sc, REF_HEIGHT_KEY, bpy.props.FloatProperty(
             name='身高 (m)', default=1.60, min=0.3, max=3.0, precision=2))
-        _PROPS_READY = True
+    _PROPS_READY = True
+    _fill_scene_defaults()
+
+
+def _fill_scene_defaults():
+    """给所有 scene 补上默认值（None 会让面板输入框显示不出来）。
+
+    v0.66.3：register() 阶段 bpy.data 还是 _RestrictData（没有 scenes），
+    直接遍历会抛 AttributeError。所以先检查数据是否就绪。
+    """
+    try:
+        scenes = bpy.data.scenes
+    except Exception:
+        return          # 数据还没就绪，等 on_load_post / 面板绘制时再补
+    for scene in scenes:
+        try:
+            if scene.get(REF_DIR_KEY) is None:
+                scene[REF_DIR_KEY] = ''
+            if scene.get(REF_HEIGHT_KEY) is None:
+                scene[REF_HEIGHT_KEY] = 1.60
+        except Exception:
+            pass
+
+
+def register():
+    for c in classes:
+        bpy.utils.register_class(c)
+    _ensure_scene_props()
 
 
 def unregister():
-    global _PROPS_READY
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
     # 热重载时保留 Scene 属性（删除它们会让面板报错，且下次注册会重建）

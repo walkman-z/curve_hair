@@ -1,3 +1,33 @@
+## [0.66.3] - 2026-12-06
+
+### 修复
+- **身高输入框不显示**（用户反馈「没提供输入身高的地方」）
+  - 根因 1：算子用 `fileselect_add(self)`，文件浏览器对话框**不渲染
+    自定义 `draw()`** —— 身高属性根本没地方填。
+    改成面板内直接输入（路径 + 身高存 Scene 属性）。
+  - 根因 2：`setattr(Scene, key, prop)` 只挂 RNA 定义，**不给当前文件
+    写值**，所以 `scene.get('hc_ref_height')` 首次是 `None`，
+    `prop()` 画出的框是空的。
+    修复：面板 `draw()` 里补默认值（`is None` 时写 1.60），
+    另加 `_fill_scene_defaults()` 在数据就绪时批量补。
+  - `register()` 阶段 `bpy.data.scenes` 是 `_RestrictData`，访问会崩 ——
+    加了数据就绪守卫。
+
+- **参考图改为「只从前面可见 + 只在正交显示」**（按用户要求）
+  - `empty_image_side = 'FRONT'`（数据 > 侧 > 前）
+  - `show_empty_image_orthographic = True`（数据 > 显示于 > 正交 ✓）
+  - `show_empty_image_perspective = False`（数据 > 显示于 > 透视 ✗）
+  - 三张图分别旋转 0°/90°/180° 朝向中心，`FRONT` 是各自局部正面，
+    法线都指向 refcenter（已验算点积 +2.00）
+
+### 已知限制（不做规避）
+- 跨版本热重载**发现不了新增模块**：旧会话内存里的 `reload.py` 的
+  `MODULE_ORDER` 不含新模块（如 `reference`），热重载后新模块依然
+  不加载、面板不出现。这是设计上的必然，**请直接重启 Blender**。
+  不采用「扫描包目录补全模块」之类的兜底 —— 那会让模块清单出现两套
+  来源，长期是隐患。
+- 约定：新增模块时必须同步加进 `reload.MODULE_ORDER`。
+
 ## [0.66.2] - 2026-12-06
 
 ### 修复

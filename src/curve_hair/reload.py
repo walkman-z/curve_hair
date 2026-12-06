@@ -41,6 +41,10 @@ def _pkg_modules():
     会话里从未被 import 过时会被整段跳过，结果新面板代码调用了没注册的
     算子（实测：layout.operator() 返回 None → 面板绘制崩）。
     现在按清单返回全部，缺失的会在 _reload_modules 里 import 进来。
+
+    注意：这里只按 MODULE_ORDER 走。新增模块时必须同时把它加进
+    MODULE_ORDER —— 否则旧会话热重载发现不了（那种情况请直接重启
+    Blender，不要用扫目录之类的兜底手段，避免清单出现两套来源）。
     """
     return [f'{PKG}.{name}' for name in MODULE_ORDER]
 
