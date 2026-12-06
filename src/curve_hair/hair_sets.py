@@ -284,6 +284,7 @@ def move_object_to_group(ob, group_name, detach_all=True):
         col.objects.link(ob)
     ob[GROUP_OF] = short_name(group_name)
     sync_object_visibility(ob, short_name(group_name))
+    _remember(ob)
     return True
 
 
@@ -369,6 +370,7 @@ def current_view_mode():
 
 
 OBJ_HIDDEN = 'hc_obj_hidden'        # 对象上：单对象眼睛开关（True = 用户手动关掉）
+JUST_ADOPTED = 'hc_just_adopted'    # 对象上：刚被自动纳管，暂时强制可见（v0.62.0）
 
 
 def object_hidden(ob):
@@ -544,6 +546,12 @@ def set_group_visible(group_name, on):
     col['hc_visible'] = bool(on)
     n = 0
     for ob in col.objects:
+        # 切组眼睛后恢复正常规则，「刚采纳」的临时可见状态失效
+        if ob.get(JUST_ADOPTED):
+            try:
+                del ob[JUST_ADOPTED]
+            except Exception:
+                pass
         sync_object_visibility(ob, short_name(group_name))
         n += 1
     return n
@@ -637,6 +645,11 @@ def apply_view_mode(mode):
         except Exception:
             pass
         for ob in g.objects:
+            if ob.get(JUST_ADOPTED):
+                try:
+                    del ob[JUST_ADOPTED]
+                except Exception:
+                    pass
             clear_individual_overrides(ob)
             _set_visible(ob, mode_allows(ob, mode))
 
@@ -679,6 +692,8 @@ def check_consistency():
     for g in group_collections():
         short = g.get(GROUP_TAG) or short_name(g)
         for ob in g.objects:
+            if ob.get(JUST_ADOPTED):
+                continue    # 刚复制/分离出来，故意强制可见（见 adopt_new_objects）
             want = desired_visible(ob, short)
             actual = plugin_visible(ob)
             if want != actual:
@@ -721,6 +736,16 @@ def resync_all():
     return n
 
 
+def _remember(*objs):
+    """把这些对象登记为已知（插件自己搬动/创建的后不该被当新对象再采纳）。"""
+    for o in objs:
+        if o is not None:
+            try:
+                _known_object_names.add(o.name)
+            except Exception:
+                pass
+
+
 def migrate_object(ob, group_name):
     """把任意头发对象收进分组。
 
@@ -756,6 +781,7 @@ def migrate_object(ob, group_name):
             col.objects.link(ob)
         tag_object(ob, T_MESH, short)
         sync_object_visibility(ob, short)
+        _remember(ob)
         done['mesh'] = True
         return done
 
@@ -772,6 +798,7 @@ def migrate_object(ob, group_name):
         col.objects.link(ob)
     tag_object(ob, T_CURVE, short)
     sync_object_visibility(ob, short)
+    _remember(ob)
     done['curve'] = True
 
     # 它用的轮廓 → 轮廓集合（统一一个集合，不进分组）
@@ -804,6 +831,7 @@ def migrate_object(ob, group_name):
             col.objects.link(m)
         tag_object(m, T_MESH, short)
         sync_object_visibility(m, short)
+        _remember(m)
     done['mesh'] = bool(baked)
 
     return done
@@ -945,8 +973,124 @@ def prime_user_hide():
             pass
 
 
+# ------------------------------------------------------ 新对象自动纳管
+#
+# 用户的两种常用操作会产生「新的曲线对象」：
+#   (1) 复制已有曲线对象（Shift+D / Ctrl+C+V）
+#   (2) 编辑模式下选一条 spline 按 P 分离
+#
+# 实测（Blender 5.2）两种操作都会让新对象【继承】源对象的
+#   · 所在集合（所以自动就在插件分组里了）
+#   · 自定义属性 hc_type / hc_group_of
+#   · 修改器（含细分）
+# 但也会继承 hide_render=True（源对象烘焙后被隐藏过）——
+# 结果就是「分离出来的曲线看不见」或者「复制出来是隐藏的」。
+#
+# 所以这里只需要做一件事：发现新出现的插件对象时，把它的显隐对齐到
+# 当前视图模式，让它立刻可见可操作。分组归属已经天然继承了，无需处理。
+
+_known_object_names = set()
+
+
+def _all_plugin_objects():
+    """当前场景里所有插件管的对象（分组内的 + 根集合里带标记的）。"""
+    out = []
+    seen = set()
+    for g in group_collections():
+        for ob in g.objects:
+            if ob.name not in seen:
+                seen.add(ob.name)
+                out.append(ob)
+    root = root_collection(create=False)
+    if root is not None:
+        for ob in root.objects:
+            if ob.name in seen:
+                continue
+            if ob.get(TYPE_TAG) or ob.get('hc_baked_from'):
+                seen.add(ob.name)
+                out.append(ob)
+    return out
+
+
+def prime_known_objects():
+    """记录当前已知的插件对象名（插件自己创建对象后调用，避免误判为“新对象”）。"""
+    global _known_object_names
+    _known_object_names = {ob.name for ob in _all_plugin_objects()}
+
+
+def adopt_new_objects():
+    """把新出现的插件对象纳入管理并同步显隐。
+
+    返回被采纳的对象名列表。
+
+    判定「新对象」：在插件管的集合里、带插件标记、但不在已知名单里。
+    采纳动作：
+      · 补全 hc_type 标记（继承时通常已有，缺了按 ob.type 推断）
+      · 补全 hc_group_of（继承时通常已有，缺了按所在集合推断）
+      · 清掉继承来的隐藏状态 —— 用户刚复制/分离出来，一定要看得见
+      · 按当前视图模式同步显隐
+    """
+    global _known_object_names
+    current = {}
+    for ob in _all_plugin_objects():
+        current[ob.name] = ob
+
+    new_names = [n for n in current if n not in _known_object_names]
+    adopted = []
+    for name in new_names:
+        ob = current[name]
+        _known_object_names.add(name)
+        try:
+            kind = object_type(ob)
+            if not ob.get(TYPE_TAG) and kind:
+                # 按类型补标记（避免独立网格被当成无主的）
+                gname = group_of_object(ob)
+                tag_object(ob, kind, gname or '')
+            # 分组标记缺失但对象已在某个分组集合里 → 补上
+            if not ob.get(GROUP_OF):
+                gname = group_of_object(ob)
+                if gname:
+                    ob[GROUP_OF] = gname
+            # 刚复制/分离出来的对象：清掉继承的隐藏状态，让它【立刻可见】。
+            #
+            # v0.62.0：这里刻意【不】按当前视图模式重算 —— 用户刚复制/分离
+            # 出一条曲线，就是想接着编辑它；如果当前是「只看网格」，
+            # 按模式重算会把它立刻藏起来，用户会以为操作失败了。
+            # 显隐在下一次切视图模式 / 切组眼睛时按规则走。
+            ob.hide_viewport = False
+            ob.hide_render = False
+            try:
+                ob.hide_set(False)
+            except Exception:
+                pass
+            if ob.get(OBJ_HIDDEN):
+                try:
+                    del ob[OBJ_HIDDEN]
+                except Exception:
+                    pass
+            # 打标记：让一致性自检知道这是「刚复制/分离出来、故意强制可见」，
+            # 不是状态错误。下一次切视图模式会清掉这个标记并正常按规则走。
+            try:
+                ob[JUST_ADOPTED] = True
+            except Exception:
+                pass
+            # 同步捕获快照，避免下一轮把这次改动误判成用户按 H
+            try:
+                _last_hide_get[ob.name] = bool(ob.hide_get())
+            except Exception:
+                pass
+            adopted.append(name)
+        except Exception:
+            pass
+    return adopted
+
+
 def on_depsgraph_update(scene, depsgraph):
-    """depsgraph 回调：捕获用户 H / Alt+H。"""
+    """depsgraph 回调：捕获用户 H / Alt+H + 采纳新对象。"""
+    try:
+        adopt_new_objects()
+    except Exception:
+        pass
     try:
         capture_user_hide()
     except Exception:
@@ -956,6 +1100,7 @@ def on_depsgraph_update(scene, depsgraph):
 def register():
     if on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(on_depsgraph_update)
+    prime_known_objects()
 
 
 def unregister():
