@@ -472,6 +472,58 @@ class CH_OT_object_toggle_visible(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def draw_mesh_tools(layout, context):
+    """网格统一管理区：细分修改器 + 着色（作用于所有管理网格）。"""
+    from . import mesh_tools as MT
+
+    meshes = MT.managed_meshes()
+    box = layout.box()
+    row = box.row(align=True)
+    row.label(text=f'网格管理（{len(meshes)} 个）', icon='MESH_DATA')
+    if not meshes:
+        col = box.column(align=True)
+        col.active = False
+        col.label(text='还没有受管网格', icon='INFO')
+        return
+
+    # ---- 细分
+    has_subdiv = [ob for ob in meshes if MT.find_subdiv(ob) is not None]
+    row = box.row(align=True)
+    row.label(text=f'细分：{len(has_subdiv)}/{len(meshes)}',
+              icon='MOD_SUBSURF')
+    row = box.row(align=True)
+    levels = 1
+    render_levels = 2
+    if has_subdiv:
+        _f, levels, render_levels = MT.subdiv_info(has_subdiv[0])
+    for lv in (1, 2, 3):
+        op = row.operator('curve_hair.mesh_subdiv', text=str(lv),
+                          depress=(levels == lv))
+        op.levels = lv
+        op.render_levels = max(lv, 2)
+    row = box.row(align=True)
+    op = row.operator('curve_hair.mesh_subdiv_add', text='添加细分',
+                      icon='ADD')
+    op.levels = levels
+    op.render_levels = render_levels
+    op = row.operator('curve_hair.mesh_subdiv_remove', text='', icon='REMOVE')
+
+    # ---- 着色
+    cur = MT.common_shade_state()
+    row = box.row(align=True)
+    row.label(text='着色', icon='SHADING_SOLID')
+    row = box.row(align=True)
+    for mode, lab, icon in (
+        ('SMOOTH', '平滑', 'MOD_SMOOTH'),
+        ('FLAT', '平直', 'MOD_LATTICE'),
+        ('AUTO', '自动', 'SHADING_SOLID'),
+    ):
+        op = row.operator('curve_hair.mesh_shade', text=lab,
+                          icon=icon, depress=(cur == mode))
+        op.mode = mode
+        op.angle = MT.auto_smooth_angle(meshes[0]) or 30.0
+
+
 def draw_outliner(layout, context):
     """大纲主体：工具条 → 视图模式 → 分组行（含组内对象）→ 轮廓集合 → 迁移按钮。"""
     sc = context.scene
@@ -501,10 +553,11 @@ def draw_outliner(layout, context):
                       icon='PRESET')
 
     # ---- 过滤
-    layout.prop(sc, f'["{FILTER_KEY}"]', text='', icon='VIEWZOOM') \
-        if False else None
     r = layout.row(align=True)
     r.prop(sc, FILTER_KEY, text='', icon='VIEWZOOM')
+
+    # ---- 网格统一管理（细分 + 着色）
+    draw_mesh_tools(layout, context)
 
     # ---- 分组列表
     groups = HS.group_collections()

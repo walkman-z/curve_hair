@@ -1,3 +1,40 @@
+## [0.58.0] - 2026-12-06
+
+### 新增
+- **网格统一管理**（新模块 `mesh_tools.py`，大纲面板新增「网格管理」区）
+  作用域是**插件管理的全部网格**（分组集合内的 MESH，含独立网格饰品），
+  不依赖选中状态 —— 与「只看网格」「全部隐藏」一致。
+
+  **细分修改器**
+  - 层级按钮 1 / 2 / 3：把所有已有细分修改器设为该层级（无细分的跳过）
+  - 「添加细分」：给缺细分的网格加上，已有的更新层级
+  - 「移除细分」：带确认框，一键清掉所有管理网格的细分
+  - 面板显示 `细分：N/总数`
+
+  **着色**（三态）
+  - 平滑：面全 `use_smooth=True`，移除自动平滑修改器
+  - 平直：面全 `use_smooth=False`，移除自动平滑修改器
+  - 自动：平滑 + 「按角度自动平滑」（角度可传），**Ignore Sharpness 保持
+    False**，所以轮廓标记出的锐边继续生效
+  - 面板显示哪个模式是当前状态（不一致时不点亮任何按钮）
+
+### Blender 5.2 API 事实（本次实测记录）
+- `mesh.use_auto_smooth` / `auto_smooth_angle` 已移除（4.1 起）
+- 「按角度自动平滑」是一个几何节点修改器 `Smooth by Angle`：
+  - 输入 identifier：`Input_0`(Mesh) / `Input_1`(Angle) / `Socket_1`(Ignore Sharpness)
+  - **读值必须用字典下标**：`mod.properties.inputs['Input_1']['value']`
+    —— `.value` 属性在此节点组上是 `AttributeError`（和 Curve to Tube 不同）
+  - `object.shade_auto_smooth` 会一并把面设为平滑；重复调用不叠加修改器
+  - `shade_smooth` / `shade_flat` 都会**移除**该修改器
+- 图标 `SMOOTH` / `FLAT` 不是合法枚举名（`MOD_SMOOTH` / `MOD_LATTICE` 才是）
+
+### 测试
+- 新增 `tools/test_mesh_tools.py` 37 条：受管对象范围、细分的添加/移除/
+  统一层级/跳过无细分、三种着色、角度写入、Ignore Sharpness 保持 False、
+  锐边标记保留、重复自动平滑不叠加、切平滑/平直时移除修改器、
+  细分与自动平滑共存、状态聚合
+- 全量回归一致，冒烟 OK
+
 ## [0.57.1] - 2026-12-06
 
 ### 修复（review v0.57.0 新功能时发现，影响面比新功能更大）
