@@ -232,7 +232,7 @@ def object_type(ob):
     # 兼容旧数据：按已有标记推断
     if ob.get('hc_profile'):
         return T_PROFILE
-    if ob.get('hc_baked_from'):
+    if ob.get('hc_baked_from') or ob.get('hc_baked_from_name'):
         return T_MESH
     if ob.type == 'CURVE' and ob.get('hc_haircurve'):
         return T_CURVE
@@ -614,7 +614,8 @@ def is_standalone_mesh(ob):
         return False
     if object_type(ob) == T_PROFILE:
         return False
-    return not ob.get('hc_baked_from')
+    # v0.63.0：来源标记有两个字段（UID + 名字），任一存在都算"有来源"
+    return not (ob.get('hc_baked_from') or ob.get('hc_baked_from_name'))
 
 
 def apply_view_mode(mode):
@@ -815,10 +816,10 @@ def migrate_object(ob, group_name):
         done['profile'] = True
 
     # 由它烘焙出的网格
-    # 1) 优先按 hc_baked_from 标记找（插件「转为网格」会写这个）
-    baked = [m for m in bpy.data.objects
-             if m.type == 'MESH' and m.get(MK.BAKED_FROM) == ob.name]
-    # 2) 退路：按命名约定 <曲线名>_mesh 找（处理旧文件或标记丢失的情况）
+    # v0.63.0：按【UID】匹配（曲线改名后仍然认得出）。
+    # 旧文件里 hc_baked_from 存的还是名字 —— baked_by() 内部会兜底按名字比。
+    baked = [m for m in bpy.data.objects if MK.baked_by(m, ob)]
+    # 退路：命名约定 <曲线名>_mesh（标记完全丢失的情况）
     if not baked:
         alt = bpy.data.objects.get(f'{ob.name}_mesh')
         if alt is not None and alt.type == 'MESH':
@@ -908,7 +909,7 @@ def _pending_objs():
         for ob in root.objects:
             if ob.name in seen:
                 continue
-            if ob.get(TYPE_TAG) or ob.get('hc_baked_from') or ob.get('hc_haircurve'):
+            if ob.get(TYPE_TAG) or ob.get('hc_baked_from') or ob.get('hc_baked_from_name') or ob.get('hc_haircurve'):
                 seen.add(ob.name)
                 out.append(ob)
     return out
@@ -1048,7 +1049,8 @@ def _all_plugin_objects():
             pid = _oid(ob)
             if pid is None or pid in seen:
                 continue
-            if ob.get(TYPE_TAG) or ob.get('hc_baked_from'):
+            if (ob.get(TYPE_TAG) or ob.get('hc_baked_from')
+                    or ob.get('hc_baked_from_name')):
                 seen.add(pid)
                 out.append(ob)
     return out

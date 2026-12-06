@@ -209,8 +209,11 @@ def main():
                   str(len(m1.data.vertices)))
             check('网格有面', len(m1.data.polygons) > 0,
                   str(len(m1.data.polygons)))
-            check('网格记录了来源', m1.get('hc_baked_from') == hair1.name,
-                  str(m1.get('hc_baked_from')))
+            # v0.63.0：来源改存 UID，用 baked_by 判断（改名也不会断）
+            from curve_hair import marks as MK
+            check('网格记录了来源', MK.baked_by(m1, hair1) is True,
+                  f'uid={m1.get("hc_baked_from")} '
+                  f'name={m1.get("hc_baked_from_name")}')
             check('网格是独立判定之外（有源）',
                   HS.is_standalone_mesh(m1) is False)
 

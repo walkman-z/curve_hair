@@ -18,9 +18,163 @@ import math
 import bpy
 
 MARK_PROP = 'hc_marks'          # 轮廓对象上：{"seam": [i...], "sharp": [i...]}
-BAKED_FROM = 'hc_baked_from'    # 网格对象上：来源曲线名（用于覆盖上一次结果）
+BAKED_FROM = 'hc_baked_from'    # 网格对象上：来源曲线的【持久 UID】（v0.63.0）
+BAKED_FROM_NAME = 'hc_baked_from_name'   # 兼容/兜底：来源曲线名（旧文件只有这个）
+CURVE_UID = 'hc_uid'            # 曲线对象上：持久 UID（改名不变，存文件后不变）
 MARK_MOD_TAG = 'hc_mark_mod'    # 我们复制到网格对象上的后续修改器
 C2T_NAME = 'Curve to Tube'
+
+
+def ensure_uid(ob):
+    """取得/分配对象的持久 UID。
+
+    为什么需要：网格靠 `hc_baked_from` 记住「我是由哪条曲线烘出来的」。
+    以前存的是【名字】，曲线一改名关联就断了 —— 实测会导致
+      1) 收纳曲线时找不到它的烘焙网格（网格留在外面）
+      2) 再次烘焙不覆盖旧网格，而是新建一个（产生重复对象）
+    UID 存在对象自定义属性里，改名不影响、存盘后保留。
+    """
+    if ob is None:
+        return ''
+    uid = ob.get(CURVE_UID)
+    if uid:
+        return uid
+    # 用「名字 + 递增序号」保证同一文件里唯一，且可读
+    i = 1
+    base = ob.name
+    while any(o.get(CURVE_UID) == f'{base}#{i}'
+              for o in bpy.data.objects if o is not ob):
+        i += 1
+    uid = f'{base}#{i}'
+    try:
+        ob[CURVE_UID] = uid
+    except Exception:
+        return ''
+    return uid
+
+
+def curve_uid(ob):
+    """读对象的 UID（不分配）。"""
+    if ob is None:
+        return ''
+    try:
+        return ob.get(CURVE_UID) or ''
+    except Exception:
+        return ''
+
+
+def _looks_like_uid(val):
+    """hc_baked_from 里存的到底是 UID 还是旧格式的曲线名？
+
+    UID 由 ensure_uid() 生成，格式是 "<名字>#<序号>"。
+    旧文件里存的是纯曲线名（可能本身也带 #，但不会有 "#数字" 结尾
+    且同时存在同名曲线的情况）。这里用「是否能对应到某个对象的 UID」
+    来判断最可靠。
+    """
+    if not val:
+        return False
+    try:
+        return any(o.get(CURVE_UID) == val for o in bpy.data.objects)
+    except Exception:
+        return False
+
+
+def baked_source_uids(mesh_ob):
+    """网格记录的「来源曲线」标识列表：[(uid, name), ...]。
+
+    v0.63.0：
+      · 新格式：hc_baked_from = UID，hc_baked_from_name = 名字
+      · 旧格式：hc_baked_from = 名字（hc_baked_from_name 不存在）
+    两种都要能匹配，所以这里先判断 hc_baked_from 的内容类型。
+    """
+    if mesh_ob is None:
+        return []
+    out = []
+    try:
+        raw = mesh_ob.get(BAKED_FROM)
+        nm_extra = mesh_ob.get(BAKED_FROM_NAME)
+        if not raw:
+            if nm_extra:
+                out.append(('', nm_extra))
+            return out
+        if _looks_like_uid(raw):
+            out.append((raw, nm_extra))
+        else:
+            # 旧格式：raw 就是曲线名 → 当作名字兜底
+            out.append(('', raw))
+            if nm_extra and nm_extra != raw:
+                out.append(('', nm_extra))
+    except Exception:
+        pass
+    return out
+
+
+def set_baked_source(mesh_ob, curve_ob):
+    """把网格的来源标记写成【UID + 名字】双份。"""
+    if mesh_ob is None or curve_ob is None:
+        return
+    try:
+        mesh_ob[BAKED_FROM] = ensure_uid(curve_ob)
+        mesh_ob[BAKED_FROM_NAME] = curve_ob.name
+    except Exception:
+        pass
+
+
+def migrate_baked_from_names():
+    """把旧文件里「hc_baked_from 存名字」升级成 UID。
+
+    v0.63.0 之前 BAKED_FROM 存的是曲线名。加载旧文件后跑一遍：
+      · 曲线按现在的名字反查，给它分配 UID
+      · 网格的 hc_baked_from 改写成 UID，原名字挪到 hc_baked_from_name
+    这样老文件也能享受「改名不断关联」。
+
+    返回升级的网格数量。
+    """
+    n = 0
+    for ob in bpy.data.objects:
+        if ob.type != 'MESH':
+            continue
+        raw = ob.get(BAKED_FROM)
+        if not raw:
+            continue
+        # 已经是 UID（带 # 后缀且能在对象上找到同名 uid）→ 跳过
+        already = any(o.get(CURVE_UID) == raw for o in bpy.data.objects)
+        if already:
+            if not ob.get(BAKED_FROM_NAME):
+                try:
+                    src = next(o for o in bpy.data.objects
+                               if o.get(CURVE_UID) == raw)
+                    ob[BAKED_FROM_NAME] = src.name
+                except Exception:
+                    pass
+            continue
+        # raw 是旧格式（曲线名）→ 找同名曲线
+        src = bpy.data.objects.get(str(raw))
+        if src is None or src.type != 'CURVE':
+            continue
+        try:
+            ob[BAKED_FROM] = ensure_uid(src)
+            ob[BAKED_FROM_NAME] = src.name
+            n += 1
+        except Exception:
+            pass
+    return n
+
+
+def baked_by(mesh_ob, curve_ob):
+    """这个网格是不是由该曲线烘出来的？（UID 优先，名字兜底）"""
+    if mesh_ob is None or curve_ob is None:
+        return False
+    if mesh_ob.type != 'MESH' or curve_ob.type != 'CURVE':
+        return False
+    for uid, nm in baked_source_uids(mesh_ob):
+        if uid:
+            if uid == curve_uid(curve_ob):
+                return True
+        elif nm and nm == curve_ob.name:
+            return True     # 旧文件兜底
+    return False
+
 
 # Socket_N → 官方 Curve to Tube 资产里的显示名（Blender 升级后编号可能变，
 # 用它做兜底查找）。实测 Blender 5.2 的编号见注释。
@@ -1339,7 +1493,14 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
             old_mesh = old.data
             old.data = me
             old.matrix_world = src.matrix_world.copy()
-            old[BAKED_FROM] = src.name
+            set_baked_source(old, src)
+            # 曲线改名后复用旧网格：把网格名也跟着改，避免「曲线叫 a_renamed、
+            # 网格还叫 a_mesh」这种不一致（用户看大纲会困惑）
+            try:
+                if old.name != name:
+                    old.name = name
+            except Exception:
+                pass
             target = old
             if old_mesh is not None and old_mesh.users == 0:
                 bpy.data.meshes.remove(old_mesh)
@@ -1353,7 +1514,7 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         else:
             target = bpy.data.objects.new(name, me)
             target.matrix_world = src.matrix_world.copy()
-            target[BAKED_FROM] = src.name
+            set_baked_source(target, src)
             for c in (list(src.users_collection) or [context.scene.collection]):
                 c.objects.link(target)
             reused = False
@@ -1444,9 +1605,13 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
 
     @staticmethod
     def _find_prev(src):
-        """找上一次由该曲线生成、但已被重命名的网格对象。"""
+        """找上一次由该曲线生成的网格（曲线或网格改过名也能找到）。
+
+        v0.63.0：改用 UID 匹配。以前按 `hc_baked_from == src.name` 找，
+        曲线一改名就找不到，再烘焙会新建一个重复网格。
+        """
         for ob in bpy.data.objects:
-            if ob.type == 'MESH' and ob.get(BAKED_FROM) == src.name:
+            if ob.type == 'MESH' and baked_by(ob, src):
                 return ob
         return None
 
@@ -1658,6 +1823,13 @@ def _unhook_menu():
 def _on_load_post(*_args):
     # 无条件补挂：别的插件若重置了菜单类，这里会重新挂上（幂等）
     _hook_menu()
+    # v0.63.0：把旧文件里「hc_baked_from 存名字」升级成 UID（改名不再断关联）
+    try:
+        n = migrate_baked_from_names()
+        if n:
+            print(f'[curve_hair] 已升级 {n} 个网格的来源标记为 UID')
+    except Exception:
+        pass
 
 
 def register():

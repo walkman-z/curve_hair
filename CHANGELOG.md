@@ -1,3 +1,47 @@
+## [0.63.0] - 2026-12-06
+
+### 修复（系统性排查「重命名导致管理失效」）
+排查了全项目所有用对象名做关联的地方，找到并修复了唯一一处**持久**关联：
+
+- **`hc_baked_from` 存曲线名 → 改存持久 UID**（严重）
+  - 网格靠这个标记记住「我是由哪条曲线烘出来的」。存名字意味着曲线一改名
+    关联就断，实测两个后果：
+    1. **收纳曲线时找不到它的烘焙网格**（`migrate: mesh=False`，
+       网格留在外面的散落集合里）
+    2. **再次烘焙不覆盖旧网格，而是新建一个**（`hair.orig_mesh` 和
+       `hair.renamed_mesh` 并存，产生重复对象）
+  - 修复：新增 `hc_uid`（对象上，改名不变、存盘保留）。
+    `set_baked_source()` 双写 `hc_baked_from`(UID) + `hc_baked_from_name`(名字)。
+    `baked_by()` 做匹配：UID 优先，名字兜底 —— 单向兼容旧文件。
+  - 曲线改名后复用网格时同步改网格名（避免「曲线叫 a_renamed、
+    网格还叫 a_mesh」的不一致）。
+
+- **新增 `migrate_baked_from_names()`**：加载旧文件后把旧格式
+  （`hc_baked_from` 存名字）升级成 UID，原名字挪到 `hc_baked_from_name`。
+  挂在 `load_post` 上自动执行，幂等。
+
+- `is_standalone_mesh` / `object_type` / 插件对象收集统一改为
+  检查 `hc_baked_from` **和** `hc_baked_from_name` 任一存在。
+
+### 排查结论（这些不是 bug，无需改）
+| 位置 | 关联方式 | 改名影响 |
+|---|---|---|
+| `bevel_object` / C&T Profile Object | Blender 原生对象指针 | 无 |
+| `curves_using_profile()` | 对象指针比较 | 无 |
+| 操作符 `name` 参数（轮廓/分组选择） | UI 瞬时传参 | 下次重绘自动用新名 |
+| 快照对象名 | 设计如此（用户要能看懂变动） | 视为"删旧+增新"，合理 |
+| 分组 `hc_group_id` | 已经用 ID | 无 |
+| `items.py` 旧三 tab 系统 | 名字索引 | 已无 UI 入口，且 sig 变化会重建索引 |
+| `_known_object_ids` / `_last_hide_get` | v0.62.1 已改指针 | 无 |
+
+### 测试
+- 新增 `tools/test_rename_link.py` 26 条：烘焙写 UID、改名后
+  `baked_by` 仍成立、改名后 `migrate` 能带走网格、改名后再烘焙
+  覆盖不重复（含网格名同步）、两条曲线 UID 隔离互不干扰、
+  旧格式升级 + 升级幂等 + 升级后改名仍匹配
+- 已注入 v0.62.1 的实现验证会变红（11 条失败，精确复现两个 bug）
+- `test_view_bake.py` 的来源断言改用 `baked_by`
+
 ## [0.62.1] - 2026-12-06
 
 ### 修复（review v0.62.0 新功能发现）
