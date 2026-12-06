@@ -1,3 +1,26 @@
+## [0.58.1] - 2026-12-06
+
+### 修复
+- **面板绘制崩溃**：`AttributeError: 'NoneType' object has no attribute 'levels'`
+  - 原因：`layout.operator(idname)` 在该 idname 对应的算子**未注册**时返回 `None`，
+    而代码直接 `op.levels = lv` 赋值 → 整个面板绘制中断
+  - 触发路径：热重载时新增模块 `mesh_tools` 在旧会话里从未 import 过，
+    `_pkg_modules()` 只挑「已加载」的模块，于是它被整段跳过 ——
+    新面板代码已经在调 `draw_mesh_tools`，但算子没注册上
+  - 修复三处：
+    1. 新增 `_op()` 安全包装：`operator()` 异常或返回 None 时统一兜底
+    2. 所有 `op.xxx = ...` 赋值点加判空 —— 覆盖网格管理区、视图模式按钮、
+       分组行（展开/眼睛/色板/收纳/删除）、对象行（选中/眼睛），
+       任何算子缺失都只少画一个按钮，不再拖垮整个面板
+    3. `reload._pkg_modules()` 改为按 `MODULE_ORDER` 返回**全部**模块，
+       新增 `_ensure_loaded()` 把未加载的 import 进来 —— 热重载不再漏掉新模块
+
+### 测试
+- `test_mesh_tools.py` 增至 41 条，新增面板健壮性四条：
+  算子全部缺失时 `draw_mesh_tools` / `draw_outliner` 都不抛异常、
+  正常情况下按钮数量正确
+- 已注入原 bug（撤掉判空）验证用例会变红，报错信息与线上一致
+
 ## [0.58.0] - 2026-12-06
 
 ### 新增

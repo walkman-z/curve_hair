@@ -186,6 +186,96 @@ def main():
     check('状态不一致返回 MIXED',
           MT.common_shade_state() == 'MIXED', MT.common_shade_state())
 
+    # ============ 10) 算子缺失时面板绘制不能崩（v0.58.1 回归）
+    #     根因：layout.operator() 在算子未注册时返回 None，
+    #     直接 op.levels = ... 会抛 AttributeError 让整个面板中断。
+    P('\n--- 面板绘制健壮性')
+
+    class _Op(object):
+        def __setattr__(self, k, v):
+            object.__setattr__(self, k, v)
+
+    class _L:
+        """operator() 一律返回 None，模拟算子未注册。"""
+
+        def __init__(self, rec=None):
+            self.rec = rec if rec is not None else []
+
+        def row(self, align=False):
+            return _L(self.rec)
+
+        def column(self, align=False):
+            return _L(self.rec)
+
+        def box(self):
+            return _L(self.rec)
+
+        def separator(self):
+            pass
+
+        def label(self, text='', icon='NONE'):
+            self.rec.append(text)
+
+        def operator(self, idname, **kw):
+            return None         # 关键：模拟未注册
+
+        def operator_menu_enum(self, idname, prop, **kw):
+            return None
+
+        def prop(self, *a, **k):
+            pass
+
+    class _Ctx:
+        def __init__(self, scene):
+            self.scene = scene
+
+    from curve_hair import hair_outliner as HO
+    try:
+        HO.draw_mesh_tools(_L(), _Ctx(sc))
+        ok_draw = True
+        err = ''
+    except Exception as e:
+        ok_draw = False
+        err = f'{type(e).__name__}: {e}'
+    check('算子全缺失时 draw_mesh_tools 不抛异常', ok_draw, err)
+
+    try:
+        HO.draw_outliner(_L(), _Ctx(sc))
+        ok_full = True
+        err2 = ''
+    except Exception as e:
+        ok_full = False
+        err2 = f'{type(e).__name__}: {e}'
+    check('算子全缺失时整个大纲绘制不抛异常', ok_full, err2)
+
+    # 正常情况下仍要能画出按钮
+    class _OpObj(object):
+        def __setattr__(self, k, v):
+            object.__setattr__(self, k, v)
+
+    class _L2(_L):
+        def row(self, align=False):
+            return _L2(self.rec)
+
+        def column(self, align=False):
+            return _L2(self.rec)
+
+        def box(self):
+            return _L2(self.rec)
+
+        def operator(self, idname, **kw):
+            self.rec.append(idname)
+            return _OpObj()
+
+    rec = _L2()
+    HO.draw_mesh_tools(rec, _Ctx(sc))
+    check('正常时画出细分层级按钮',
+          rec.rec.count('curve_hair.mesh_subdiv') == 3,
+          str([x for x in rec.rec if 'subdiv' in x]))
+    check('正常时画出着色按钮',
+          rec.rec.count('curve_hair.mesh_shade') == 3,
+          str([x for x in rec.rec if 'shade' in x]))
+
     HS.apply_view_mode('MESH')
     curve_hair.unregister()
 

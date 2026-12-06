@@ -354,22 +354,25 @@ def _draw_group_row(layout, context, col, flt):
     row = layout.row(align=True)
     # 展开箭头
     exp = is_expanded(name)
-    op = row.operator('curve_hair.group_toggle_expand', text='',
-                      icon='DISCLOSURE_TRI_DOWN' if exp else 'DISCLOSURE_TRI_RIGHT',
-                      emboss=False)
-    op.group = name
+    op = _op(row, 'curve_hair.group_toggle_expand', text='',
+             icon='DISCLOSURE_TRI_DOWN' if exp else 'DISCLOSURE_TRI_RIGHT',
+             emboss=False)
+    if op is not None:
+        op.group = name
 
     # 眼睛
     vis = HS.group_visible(name)
-    op = row.operator('curve_hair.group_toggle_visible', text='',
-                      icon='HIDE_OFF' if vis else 'HIDE_ON', emboss=False)
-    op.group = name
+    op = _op(row, 'curve_hair.group_toggle_visible', text='',
+             icon='HIDE_OFF' if vis else 'HIDE_ON', emboss=False)
+    if op is not None:
+        op.group = name
 
     # 色板
     color = tuple(col.get('hc_color', (0.5, 0.6, 1.0)))
-    op = row.operator('curve_hair.group_color', text='', icon='COLOR')
-    op.group = name
-    op.color = color
+    op = _op(row, 'curve_hair.group_color', text='', icon='COLOR')
+    if op is not None:
+        op.group = name
+        op.color = color
 
     # 名字（双击重命名走右键菜单里的入口）
     sub = row.row(align=True)
@@ -378,11 +381,13 @@ def _draw_group_row(layout, context, col, flt):
     sub.label(text=name, icon='OUTLINER_COLLECTION')
 
     # 移动到此组
-    op = row.operator('curve_hair.move_to_group', text='', icon='IMPORT')
-    op.group = name
+    op = _op(row, 'curve_hair.move_to_group', text='', icon='IMPORT')
+    if op is not None:
+        op.group = name
     # 删除
-    op = row.operator('curve_hair.group_remove', text='', icon='X')
-    op.group = name
+    op = _op(row, 'curve_hair.group_remove', text='', icon='X')
+    if op is not None:
+        op.group = name
     return True
 
 
@@ -419,14 +424,16 @@ def _draw_object_row(layout, context, ob, group_name, changed=frozenset()):
     sub.alignment = 'LEFT'
     sub.active = want
     label = ob.name + ('  ●' if is_changed else '')
-    op = sub.operator('curve_hair.select_object', text=label, icon=icon,
-                      emboss=False)
-    op.name = ob.name
+    op = _op(sub, 'curve_hair.select_object', text=label, icon=icon,
+             emboss=False)
+    if op is not None:
+        op.name = ob.name
 
     # 眼睛：和 desired_visible 同源
-    op = row.operator('curve_hair.object_toggle_visible', text='',
-                      icon='HIDE_OFF' if want else 'HIDE_ON', emboss=False)
-    op.name = ob.name
+    op = _op(row, 'curve_hair.object_toggle_visible', text='',
+             icon='HIDE_OFF' if want else 'HIDE_ON', emboss=False)
+    if op is not None:
+        op.name = ob.name
 
 
 class CH_OT_select_object(bpy.types.Operator):
@@ -472,6 +479,19 @@ class CH_OT_object_toggle_visible(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _op(layout, idname, **kw):
+    """安全地建一个布局算子项。
+
+    ``layout.operator()`` 在该 idname 未注册时返回 **None**，直接往上赋属性
+    会抛 AttributeError 并让整个面板绘制中断（实测踩过）。
+    这里统一兜底：算子缺失时返回 None，调用方按需跳过。
+    """
+    try:
+        return layout.operator(idname, **kw)
+    except Exception:
+        return None
+
+
 def draw_mesh_tools(layout, context):
     """网格统一管理区：细分修改器 + 着色（作用于所有管理网格）。"""
     from . import mesh_tools as MT
@@ -497,16 +517,18 @@ def draw_mesh_tools(layout, context):
     if has_subdiv:
         _f, levels, render_levels = MT.subdiv_info(has_subdiv[0])
     for lv in (1, 2, 3):
-        op = row.operator('curve_hair.mesh_subdiv', text=str(lv),
-                          depress=(levels == lv))
+        op = _op(row, 'curve_hair.mesh_subdiv', text=str(lv),
+                 depress=(levels == lv))
+        if op is None:
+            continue
         op.levels = lv
         op.render_levels = max(lv, 2)
     row = box.row(align=True)
-    op = row.operator('curve_hair.mesh_subdiv_add', text='添加细分',
-                      icon='ADD')
-    op.levels = levels
-    op.render_levels = render_levels
-    op = row.operator('curve_hair.mesh_subdiv_remove', text='', icon='REMOVE')
+    op = _op(row, 'curve_hair.mesh_subdiv_add', text='添加细分', icon='ADD')
+    if op is not None:
+        op.levels = levels
+        op.render_levels = render_levels
+    _op(row, 'curve_hair.mesh_subdiv_remove', text='', icon='REMOVE')
 
     # ---- 着色
     cur = MT.common_shade_state()
@@ -518,8 +540,10 @@ def draw_mesh_tools(layout, context):
         ('FLAT', '平直', 'MOD_LATTICE'),
         ('AUTO', '自动', 'SHADING_SOLID'),
     ):
-        op = row.operator('curve_hair.mesh_shade', text=lab,
-                          icon=icon, depress=(cur == mode))
+        op = _op(row, 'curve_hair.mesh_shade', text=lab,
+                 icon=icon, depress=(cur == mode))
+        if op is None:
+            continue
         op.mode = mode
         op.angle = MT.auto_smooth_angle(meshes[0]) or 30.0
 
@@ -535,8 +559,9 @@ def draw_outliner(layout, context):
     row = box.row(align=True)
     cur = HS.current_view_mode()
     for k, lab, _d in HS.VIEW_MODES:
-        op = row.operator('curve_hair.view_mode', text=lab, depress=(cur == k))
-        op.mode = k
+        op = _op(row, 'curve_hair.view_mode', text=lab, depress=(cur == k))
+        if op is not None:
+            op.mode = k
 
     # ---- 工具条
     row = layout.row(align=True)

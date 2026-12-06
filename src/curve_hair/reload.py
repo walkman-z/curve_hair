@@ -34,13 +34,26 @@ _UNSAFE_CLASSES = ('HC_ItemMirror',)
 
 
 def _pkg_modules():
-    """当前包下已加载的子模块名列表。"""
-    out = []
-    for name in MODULE_ORDER:
-        full = f'{PKG}.{name}'
-        if full in sys.modules:
-            out.append(full)
-    return out
+    """本包下【应当】参与热重载的子模块（按 MODULE_ORDER）。
+
+    v0.58.1：不再只挑"已加载"的模块 —— 新增模块（如 mesh_tools）在旧
+    会话里从未被 import 过时会被整段跳过，结果新面板代码调用了没注册的
+    算子（实测：layout.operator() 返回 None → 面板绘制崩）。
+    现在按清单返回全部，缺失的会在 _reload_modules 里 import 进来。
+    """
+    return [f'{PKG}.{name}' for name in MODULE_ORDER]
+
+
+def _ensure_loaded(full):
+    """确保模块已 import；未加载则 import。返回模块或 None。"""
+    mod = sys.modules.get(full)
+    if mod is not None:
+        return mod
+    try:
+        importlib.import_module(full)
+        return sys.modules.get(full)
+    except Exception:
+        return None
 
 
 def _unregister_all():
@@ -49,7 +62,7 @@ def _unregister_all():
     for full in reversed(_pkg_modules()):
         mod = sys.modules.get(full)
         if mod is None:
-            continue
+            continue        # 未加载 = 没有需要注销的东西
         fn = getattr(mod, 'unregister', None)
         if fn is None:
             continue
@@ -76,8 +89,9 @@ def _reload_modules():
     """重新 import 各子模块（按依赖顺序）。"""
     log = []
     for full in _pkg_modules():
-        mod = sys.modules.get(full)
+        mod = _ensure_loaded(full)
         if mod is None:
+            log.append(f'  reload {full.rsplit(".",1)[-1]} MISSING')
             continue
         try:
             importlib.reload(mod)
@@ -91,8 +105,9 @@ def _reregister_all():
     """按正序重新注册，跳过不安全的类。"""
     log = []
     for full in _pkg_modules():
-        mod = sys.modules.get(full)
+        mod = _ensure_loaded(full)
         if mod is None:
+            log.append(f'  register {full.rsplit(".",1)[-1]} MISSING')
             continue
         fn = getattr(mod, 'register', None)
         if fn is None:
