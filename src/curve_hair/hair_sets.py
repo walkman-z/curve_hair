@@ -658,6 +658,25 @@ def apply_view_mode(mode):
             clear_individual_overrides(ob)
             _set_visible(ob, mode_allows(ob, mode))
 
+    # v0.64.0：根集合里【还没分组的】插件对象也要跟着视图模式走。
+    # 「初始化样条」按用户要求建在根集合（不自动进分组），如果不处理，
+    # 切「只看网格」时新曲线不会隐藏 —— 语义不一致。
+    root = root_collection(create=False)
+    if root is not None:
+        for ob in root.objects:
+            if ob.get(TYPE_TAG) == T_PROFILE:
+                continue
+            if not (ob.get(TYPE_TAG) or ob.get('hc_baked_from')
+                    or ob.get('hc_baked_from_name')):
+                continue        # 不是插件对象，别碰
+            if ob.get(JUST_ADOPTED):
+                try:
+                    del ob[JUST_ADOPTED]
+                except Exception:
+                    pass
+            clear_individual_overrides(ob)
+            _set_visible(ob, mode_allows(ob, mode))
+
     # 轮廓恒定隐藏（也清掉个体标记，避免它们干扰后续判定）
     pc = profiles_collection(create=False)
     if pc is not None:
@@ -709,6 +728,28 @@ def check_consistency():
                     'desired': want,
                     'actual': actual,
                 })
+    # v0.64.0：根集合里还没分组的插件对象（初始化样条建在这里）
+    root = root_collection(create=False)
+    if root is not None:
+        for ob in root.objects:
+            if ob.get(TYPE_TAG) == T_PROFILE:
+                continue
+            if not (ob.get(TYPE_TAG) or ob.get('hc_baked_from')
+                    or ob.get('hc_baked_from_name')):
+                continue
+            if ob.get(JUST_ADOPTED):
+                continue
+            want = desired_visible(ob)
+            actual = plugin_visible(ob)
+            if want != actual:
+                bad.append({
+                    'name': ob.name,
+                    'kind': object_type(ob),
+                    'group': None,
+                    'desired': want,
+                    'actual': actual,
+                })
+
     pc = profiles_collection(create=False)
     if pc is not None:
         for ob in pc.objects:

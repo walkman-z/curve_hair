@@ -588,6 +588,8 @@ def draw_outliner(layout, context):
 
     # ---- 工具条
     row = layout.row(align=True)
+    row.operator('curve_hair.create_initial_hair', text='初始化样条',
+                 icon='CURVE_DATA')
     row.operator('curve_hair.group_add', text='新建分组', icon='ADD')
     row.operator('curve_hair.move_to_profiles', text='', icon='MOD_CURVE')
     row.operator('curve_hair.bake_all_curves', text='', icon='MOD_MESHDEFORM')

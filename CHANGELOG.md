@@ -1,3 +1,46 @@
+## [0.64.0] - 2026-12-06
+
+### 新增
+- **初始化样条**（`curve_hair.create_initial_hair`，大纲工具条最左侧按钮）。
+  一步创建可直接编辑的发型曲线，省掉「建曲线 → 加修改器 → 指定轮廓 →
+  收纳」这四步手工操作。
+
+  形状与参数取自用户工程 `hibiki.blend` 的实际用例（NurbsCurve 及其轮廓），
+  逐项对齐：
+  - **曲线**：CURVE / 3D / `resolution_u=12` / `render_resolution_u=0` /
+    `use_path=True` / `twist_mode=MINIMUM`；一条 NURBS 样条 4 点、
+    `order_u=4`、`use_endpoint_u=True`、不闭合
+  - **曲线控制点**（与 hibiki 一致）：
+    `(0, -0.156532, 1.544288)` → `(0, -0.229628, 1.507747)` →
+    `(0, -0.221157, 1.437156)` → `(0, -0.179357, 1.394583)`
+  - **轮廓**：4 点闭合 POLY，`dimensions=3D`，
+    点 `(±0.019531, ±0.004730)` / `(±0.008042, -0.004730)`
+  - **Curve to Tube**：Essentials 资产自动加载（文件里没有就现场加载，
+    不需要用户预先装任何东西）。关键输入对齐：
+    Profile Mode=Custom、Profile Input=Object、Profile Resolution=8、
+    Shade Smooth、Resample、Resample Count=10、Caps、Caps Resolution=12、
+    UV Map + 名称 'UVMap'、UV Parameter U=2/V=0、Consider Curve Radius
+
+  按用户选择：
+  - 曲线建到**根集合「HC 头发」**（不自动进分组，需要时手动收纳）
+  - 轮廓**每次新建独立一份**进「HC 轮廓」（多条曲线改形状互不影响）
+  - 命名 `hair_001` / `hair_002` …、`profile_001` / `profile_002` …
+  - 创建后自动选中并进入编辑模式，可直接拖点
+
+### 修复（实现过程中发现）
+- **`Profile Mode` / `Profile Input` 是 `NodeSocketMenu`，存的是菜单索引整数**，
+  不是字符串。写 `'Custom'` 会静默失效（读回 `None`）。
+  实测菜单：`['Round','Custom']` → Custom=1；`['Object','Geometry']` → Object=0。
+  hibiki.blend 里的实际值也正是 1 和 0。
+- **视图模式现在也管根集合里未分组的插件对象**。之前 `apply_view_mode`
+  只遍历分组集合，而初始化样条建在根集合 —— 「只看网格」时新曲线不会隐藏，
+  语义不一致。`check_consistency()` 同步覆盖这些对象。
+
+### 测试
+- 新增 `tools/test_hair_init.py` 53 条：命名递增、集合归属、
+  曲线/轮廓全部参数逐项比对 hibiki、C&T 全部关键输入、
+  连续创建递增且轮廓独立、与烘焙流程兼容、与视图模式/自检兼容
+
 ## [0.63.0] - 2026-12-06
 
 ### 修复（系统性排查「重命名导致管理失效」）
