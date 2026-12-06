@@ -685,6 +685,184 @@ def apply_view_mode(mode):
     hide_profiles()
 
 
+# ---------------------------------------------------------------- 分组着色
+#
+# 实体模式（Solid）的颜色来源是【全局】的 shading.color_type。装个探针实测：
+#   · 切到 'OBJECT' 时，每个对象用【自己的 ob.color】上色
+#   · 曲线、带倒角曲线、Curve to Tube 生成的管体、烘焙网格 —— 【全都有效】
+#     （C&T 管体虽然求值后没有 color attribute，但 OBJECT 模式按
+#       "绘制对象" 取色，所以照样跟随源曲线的 ob.color）
+#   · 默认是 'MATERIAL'，用材质的 diffuse_color
+#
+# 所以我们只要把分组颜色写进组内每个对象的 ob.color，再把视图切到 OBJECT
+# 模式，就能在实体模式下按分组区分颜色。
+#
+# 用户决定（v0.65.0）：
+#   · 组色板直接控制（点了就刷，再点关掉）
+#   · 只改插件管理的对象，用户的其它对象一律不动
+#   · 关闭时只把视图模式切回 MATERIAL，ob.color 的值保留（下次开启不用重刷）
+
+COLOR_TINT_KEY = 'hc_color_tint'      # scene：着色总开关（True = 实体模式按组上色）
+DEFAULT_GROUP_COLOR = (0.5, 0.6, 1.0)
+_ORIG_COLOR_KEY = 'hc_orig_color'     # 对象：开启前的原始 ob.color（用于彻底还原）
+
+
+def group_color(group_name):
+    """读分组颜色（3 元组）。没设过就用默认色。"""
+    col = get_group(group_name)
+    if col is None:
+        return DEFAULT_GROUP_COLOR
+    try:
+        c = col.get('hc_color')
+        if c and len(c) >= 3:
+            return (float(c[0]), float(c[1]), float(c[2]))
+    except Exception:
+        pass
+    return DEFAULT_GROUP_COLOR
+
+
+def set_group_color(group_name, color):
+    """写分组颜色；若着色开关是开的，立刻刷到对象上。"""
+    col = get_group(group_name)
+    if col is None:
+        return False
+    try:
+        col['hc_color'] = [float(color[0]), float(color[1]), float(color[2])]
+    except Exception:
+        return False
+    if color_tint_enabled():
+        apply_group_colors()
+    return True
+
+
+def color_tint_enabled():
+    try:
+        return bool(bpy.context.scene.get(COLOR_TINT_KEY, False))
+    except Exception:
+        return False
+
+
+def _iter_plugin_objects_for_color():
+    """所有插件管理、需要上色的对象（分组内的 + 根集合带标记的，不含轮廓）。
+
+    轮廓永远隐藏，不参与着色。
+    """
+    out = []
+    seen = set()
+    for g in group_collections():
+        short = g.get(GROUP_TAG) or short_name(g)
+        for ob in g.objects:
+            if ob.name in seen:
+                continue
+            if object_type(ob) == T_PROFILE:
+                continue
+            seen.add(ob.name)
+            out.append((ob, short))
+    root = root_collection(create=False)
+    if root is not None:
+        for ob in root.objects:
+            if ob.name in seen:
+                continue
+            if object_type(ob) == T_PROFILE:
+                continue
+            if not (ob.get(TYPE_TAG) or ob.get('hc_baked_from')
+                    or ob.get('hc_baked_from_name')):
+                continue
+            seen.add(ob.name)
+            out.append((ob, None))
+    return out
+
+
+def apply_group_colors():
+    """把各分组的颜色刷到组内对象的 ob.color。返回上色的对象数。
+
+    没分组的对象（根集合里刚建的初始化样条）用默认色，避免它们保持
+    用户之前的颜色显得突兀。
+    """
+    n = 0
+    for ob, gname in _iter_plugin_objects_for_color():
+        rgb = group_color(gname) if gname else DEFAULT_GROUP_COLOR
+        try:
+            # 记住原色，方便彻底还原（目前只用到 color_tint_reset 的调试场景）
+            if _ORIG_COLOR_KEY not in ob.keys():
+                ob[_ORIG_COLOR_KEY] = [float(c) for c in ob.color]
+            ob.color = (rgb[0], rgb[1], rgb[2], 1.0)
+            n += 1
+        except Exception:
+            pass
+    return n
+
+
+def _view3d_shadings():
+    """当前所有 3D 视图的 shading 设置。"""
+    out = []
+    try:
+        for win in bpy.context.window_manager.windows:
+            for area in win.screen.areas:
+                if area.type != 'VIEW_3D':
+                    continue
+                for space in area.spaces:
+                    if space.type == 'VIEW_3D':
+                        out.append(space.shading)
+    except Exception:
+        pass
+    return out
+
+
+def set_view_color_type(color_type):
+    """把 3D 视图的实体模式着色方式切成指定值。返回改了几个视图。"""
+    n = 0
+    for shading in _view3d_shadings():
+        try:
+            if shading.color_type != color_type:
+                shading.color_type = color_type
+                n += 1
+        except Exception:
+            pass
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D':
+                try:
+                    area.tag_redraw()
+                except Exception:
+                    pass
+    return n
+
+
+def set_color_tint(on):
+    """打开/关闭「实体模式按分组上色」。
+
+    打开：刷颜色 + 切 shading 到 OBJECT
+    关闭：只切回 MATERIAL，ob.color 保留（用户要求）
+    """
+    try:
+        bpy.context.scene[COLOR_TINT_KEY] = bool(on)
+    except Exception:
+        pass
+    if on:
+        n = apply_group_colors()
+        set_view_color_type('OBJECT')
+        return n
+    set_view_color_type('MATERIAL')
+    return 0
+
+
+def reset_group_colors():
+    """把对象的 ob.color 还原成开启前的值（目前仅测试/调试用）。"""
+    n = 0
+    for ob, _g in _iter_plugin_objects_for_color():
+        try:
+            orig = ob.get(_ORIG_COLOR_KEY)
+            if orig and len(orig) >= 4:
+                ob.color = tuple(float(c) for c in orig[:4])
+                n += 1
+            if _ORIG_COLOR_KEY in ob.keys():
+                del ob[_ORIG_COLOR_KEY]
+        except Exception:
+            pass
+    return n
+
+
 # ---------------------------------------------------------------- 一致性自检
 
 def is_hidden(ob):

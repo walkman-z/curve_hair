@@ -247,10 +247,34 @@ class CH_OT_group_color(bpy.types.Operator):
         return context.window_manager.invoke_props_dialog(self, width=240)
 
     def execute(self, context):
-        col = HS.get_group(self.group)
-        if col is None:
+        if not HS.set_group_color(self.group, self.color):
             return {'CANCELLED'}
-        col['hc_color'] = list(self.color)
+        _redraw_all()
+        return {'FINISHED'}
+
+
+class CH_OT_color_tint_toggle(bpy.types.Operator):
+    """切换「实体模式按分组上色」
+
+    打开：把各分组颜色写进组内对象的 ob.color，并把实体模式着色
+          切到「物体」（否则看不到颜色）。
+    关闭：只把着色切回「材质」，ob.color 的值保留。
+    """
+    bl_idname = 'curve_hair.color_tint_toggle'
+    bl_label = '分组着色'
+    bl_description = ('实体模式下按分组给曲线/网格上不同颜色。'
+                      '打开会把分组颜色写入对象颜色并切换实体着色模式')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        on = not HS.color_tint_enabled()
+        n = HS.set_color_tint(on)
+        _redraw_all()
+        if on:
+            self.report({'INFO'},
+                        f'已开启分组着色（{n} 个对象）；实体模式已切到「物体」')
+        else:
+            self.report({'INFO'}, '已关闭分组着色（实体模式切回「材质」）')
         return {'FINISHED'}
 
 
@@ -593,6 +617,9 @@ def draw_outliner(layout, context):
     row.operator('curve_hair.group_add', text='新建分组', icon='ADD')
     row.operator('curve_hair.move_to_profiles', text='', icon='MOD_CURVE')
     row.operator('curve_hair.bake_all_curves', text='', icon='MOD_MESHDEFORM')
+    tint_on = HS.color_tint_enabled()
+    _op(row, 'curve_hair.color_tint_toggle', text='',
+        icon='COLOR', depress=tint_on)
     # v0.52.0：去掉「收纳选中」按钮 —— 收纳统一走组行的收纳图标
     # （选中对象后点目标分组行右侧的 IMPORT 图标）
 
@@ -704,6 +731,7 @@ classes = (
     CH_OT_group_toggle_visible,
     CH_OT_group_toggle_expand,
     CH_OT_group_color,
+    CH_OT_color_tint_toggle,
     CH_OT_move_to_group,
     CH_OT_move_to_profiles,
     CH_OT_view_mode,
