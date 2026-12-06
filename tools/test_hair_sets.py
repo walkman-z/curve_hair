@@ -739,6 +739,119 @@ def main():
     check('Alt+H 后插件开关仍未变', HS.plugin_visible(kc) is False,
           str(HS.plugin_visible(kc)))
 
+    # ============ 22) 分组折叠：写入端和读取端必须用同一把键（v0.56.1）
+    P('\n=== 22) 分组折叠键一致性')
+    from curve_hair import hair_outliner as HO
+
+    HS.ensure_group('折叠组')
+    col_f = HS.get_group('折叠组')
+    short_f = col_f.get(HS.GROUP_TAG) or HS.short_name(col_f)
+    check('分组短名不含前缀', short_f == '折叠组',
+          f'short={short_f} real={col_f.name}')
+
+    # 默认展开
+    check('默认展开', HO.is_expanded(short_f) is True,
+          str(HO.is_expanded(short_f)))
+
+    # 折叠
+    HO.toggle_expanded(short_f)
+    check('折叠后短名查询为折叠', HO.is_expanded(short_f) is False,
+          str(HO.is_expanded(short_f)))
+
+    # 关键回归：用集合真名查询（旧 bug 的读取端）不应该是折叠状态的来源；
+    # 真正要保证的是 draw_outliner 内部用短名。这里直接验证真名/短名键不同，
+    # 并确认短名键确实被写进去了。
+    check('折叠状态存在短名键上',
+          (HO.EXPAND_PREFIX + '折叠组') in sc.keys(),
+          str([k for k in sc.keys() if k.startswith(HO.EXPAND_PREFIX)]))
+
+    # 展开回来
+    HO.toggle_expanded(short_f)
+    check('再切换回展开', HO.is_expanded(short_f) is True,
+          str(HO.is_expanded(short_f)))
+
+    # 重命名分组时折叠状态跟着搬（已有的行为，顺手锁住）
+    HO.toggle_expanded(short_f)           # 折叠
+    bpy.ops.curve_hair.group_rename('EXEC_DEFAULT', group='折叠组',
+                                    name='折叠组2')
+    check('重命名后折叠状态跟着搬',
+          (HO.EXPAND_PREFIX + '折叠组2') in sc.keys()
+          and HO.is_expanded('折叠组2') is False,
+          str([k for k in sc.keys() if k.startswith(HO.EXPAND_PREFIX)]))
+    check('旧键已清理',
+          (HO.EXPAND_PREFIX + '折叠组') not in sc.keys())
+
+    # 删除分组时折叠状态清掉
+    bpy.ops.curve_hair.group_remove('EXEC_DEFAULT', group='折叠组2')
+    check('删除分组后折叠键已清理',
+          (HO.EXPAND_PREFIX + '折叠组2') not in sc.keys(),
+          str([k for k in sc.keys() if k.startswith(HO.EXPAND_PREFIX)]))
+
+    # ---- 绘制级验证：折叠后组内对象行真的不画（这一条才能抓住
+    #      「写入用短名、读取用真名」那个 bug）
+    class _Op:
+        def __init__(self, rec, idname, text):
+            self.rec, self.idname, self.text = rec, idname, text
+        def __setattr__(self, k, v):
+            object.__setattr__(self, k, v)
+
+    class _Layout:
+        def __init__(self, rec=None):
+            self.rec = rec if rec is not None else []
+        def row(self, align=False):
+            return _Layout(self.rec)
+        def column(self, align=False):
+            return _Layout(self.rec)
+        def box(self):
+            return _Layout(self.rec)
+        def separator(self):
+            pass
+        def label(self, text='', icon='NONE'):
+            self.rec.append(('label', text))
+        def operator(self, idname, text='', icon='NONE', emboss=True,
+                    depress=False):
+            self.rec.append(('op', idname, text))
+            return _Op(self.rec, idname, text)
+        def prop(self, *a, **k):
+            pass
+
+    class _Ctx:
+        def __init__(self, scene):
+            self.scene = scene
+
+    HS.ensure_group('折叠绘制组')
+    cc22 = bpy.data.curves.new('fold.a', 'CURVE')
+    cc22.dimensions = '3D'
+    sp22 = cc22.splines.new('POLY')
+    sp22.points.add(1)
+    for i in range(2):
+        sp22.points[i].co = (0.5, 0, i * 0.4, 1)
+    ob22 = bpy.data.objects.new('fold.a', cc22)
+    sc.collection.objects.link(ob22)
+    HS.move_object_to_group(ob22, '折叠绘制组')
+    HS.tag_object(ob22, HS.T_CURVE, '折叠绘制组')
+
+    def _texts(rec):
+        return [r[1] if r[0] == 'label' else r[2]
+                for r in rec if r[0] in ('label', 'op')]
+
+    ctx22 = _Ctx(sc)
+    rec_exp = _Layout()
+    HO.draw_outliner(rec_exp, ctx22)
+    check('展开时绘制了组内对象行',
+          any('fold.a' in t for t in _texts(rec_exp.rec)),
+          str([t for t in _texts(rec_exp.rec) if 'fold' in t]))
+
+    HO.toggle_expanded('折叠绘制组')
+    rec_col = _Layout()
+    HO.draw_outliner(rec_col, ctx22)
+    check('折叠后不绘制组内对象行',
+          not any('fold.a' in t for t in _texts(rec_col.rec)),
+          str([t for t in _texts(rec_col.rec) if 'fold' in t]))
+    check('折叠后仍然绘制分组行',
+          any('折叠绘制组' in t for t in _texts(rec_col.rec)))
+    HO.toggle_expanded('折叠绘制组')     # 复原
+
     HS.apply_view_mode('BOTH')
     curve_hair.unregister()
 

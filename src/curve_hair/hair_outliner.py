@@ -513,12 +513,16 @@ def draw_outliner(layout, context):
         if not _draw_group_row(col, context, g, flt):
             continue
         shown += 1
-        if not is_expanded(g.name):
+        # 折叠状态统一用【短名】作键（_draw_group_row 里也是短名）。
+        # 之前这里用的是 g.name（集合真名 HC_前发），和写入端(前发)对不上，
+        # 导致 is_expanded 永远返回默认 True —— 折叠按钮点了没反应。
+        short = g.get(HS.GROUP_TAG) or HS.short_name(g)
+        if not is_expanded(short):
             continue
         objs = sorted(g.objects, key=lambda o: (HS.object_type(o) or '', o.name))
         for ob in objs:
             if _matches_filter(ob.name, flt):
-                _draw_object_row(col, context, ob, g.name, changed)
+                _draw_object_row(col, context, ob, short, changed)
 
     if not groups:
         layout.label(text='还没有分组，点「新建分组」开始', icon='INFO')
