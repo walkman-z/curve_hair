@@ -29,13 +29,14 @@ from . import hair_sets
 from . import hair_outliner
 from . import mesh_tools
 from . import hair_init
+from . import reference
 from . import snapshots
 from . import reload as hotreload
 
 # 注意：hotreload 放最后 —— 它的 unregister 只摘自己，不会误伤别的模块；
 # 真正的重载顺序由 hotreload.MODULE_ORDER 控制。
 _modules = (items, profiles, profile_frame, tube2, marks, hair, panel,
-            hair_sets, hair_outliner, mesh_tools, hair_init, snapshots,
+            hair_sets, hair_outliner, mesh_tools, hair_init, reference, snapshots,
             hotreload)
 
 
