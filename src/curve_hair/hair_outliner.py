@@ -336,13 +336,11 @@ class CH_OT_view_mode(bpy.types.Operator):
                                  default=HS.DEFAULT_VIEW_MODE)
 
     def execute(self, context):
-        # 写 scene 属性会触发 _view_mode_set → 里面已调 apply_view_mode。
-        # 但如果值没变，Blender 不会走 setter —— 那种情况下也得强制执行一次
-        # （用户可能手动改了显隐，再点同一个按钮期望复位）。
-        was = HS.current_view_mode()
-        context.scene[VIEW_MODE_KEY] = self.mode
-        if HS.current_view_mode() == was:
-            HS.apply_view_mode(self.mode)
+        # 必须【直接调】apply_view_mode —— 不能依赖写 scene[key] 触发 setter。
+        # 实测（Blender 5.2）：ID 属性写入 scene['x'] = v 走的是 IDProperty，
+        # 【不会】触发 bpy.props 注册的 set()。这里如果只写 key 再指望
+        # _view_mode_set，显隐就完全不动（v0.59.0 的 bug，用户报「切换不起作用」）。
+        HS.apply_view_mode(self.mode)
         label = dict((k, lab) for k, lab, _d in HS.VIEW_MODES)[self.mode]
         self.report({'INFO'}, f'视图模式：{label}')
         return {'FINISHED'}

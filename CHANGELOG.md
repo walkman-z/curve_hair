@@ -1,3 +1,23 @@
+## [0.59.1] - 2026-12-06
+
+### 修复
+- **视图模式按钮点了没反应**（v0.59.0 引入，用户报「切换不起作用了」）
+  - 原因：我删掉算子里的 `apply_view_mode()` 调用，改成「写 `scene[VIEW_MODE_KEY]`
+    由属性 setter 去处理」。但**实测 Blender 5.2 的 ID 属性写入
+    `scene['x'] = v` 不会触发 `bpy.props` 注册的 `set()`**（探针：setter 调用 0 次）。
+  - 更糟的是我加的「值没变才执行」判断正好反了：`was != after` 成立时
+    反而跳过 `apply_view_mode`，于是值更新了、显隐一个没动。
+  - 修复：算子直接调 `HS.apply_view_mode(self.mode)`，不再依赖 setter。
+
+### 测试（为什么之前没抓到）
+- 之前所有测试都直接调 `apply_view_mode()`，**没有一条走过
+  `bpy.ops.curve_hair.view_mode`** —— 算子路径完全没被覆盖。
+- `test_view_bake.py` 增至 64 条，新增「真实算子路径」9 条：
+  算子切 CURVE / HIDEALL / MESH 后显隐正确、模式被记录、
+  重复点同一模式能复位个体开关、scene 存值与当前模式一致。
+- 已注入 v0.59.0 的实现验证会变红，报错现象与线上一致
+  （`mode=CURVE` 但 `curve_hide=True`）。
+
 ## [0.59.0] - 2026-12-06
 
 ### 变更

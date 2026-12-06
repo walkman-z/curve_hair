@@ -347,6 +347,49 @@ def main():
     check('强制不碰非插件对象', user.hide_viewport is False,
           str(user.hide_viewport))
 
+    # ============ 6) 走【真实算子路径】（v0.59.1 回归）
+    # v0.59.0 的 bug：算子只写了 scene[key] 就指望触发 bpy.props 的 setter，
+    # 但实测 ID 属性写入不会触发 setter，导致点按钮完全没反应。
+    # 之前的测试全部直接调 apply_view_mode，所以没抓到这个 bug。
+    P('\n--- 真实算子路径')
+    HS.apply_view_mode('MESH')
+    check('算子前：MESH 模式下曲线隐藏', fc.hide_viewport is True,
+          str(fc.hide_viewport))
+
+    res = bpy.ops.curve_hair.view_mode('EXEC_DEFAULT', mode='CURVE')
+    check('算子 CURVE 返回 FINISHED', res == {'FINISHED'}, str(res))
+    check('算子切 CURVE 后曲线显示', fc.hide_viewport is False,
+          f'curve_hide={fc.hide_viewport} mode={HS.current_view_mode()}')
+    check('算子切 CURVE 后网格隐藏', fm.hide_viewport is True,
+          str(fm.hide_viewport))
+    check('算子切 CURVE 后模式已记录',
+          HS.current_view_mode() == 'CURVE', HS.current_view_mode())
+
+    res = bpy.ops.curve_hair.view_mode('EXEC_DEFAULT', mode='HIDEALL')
+    check('算子 HIDEALL 返回 FINISHED', res == {'FINISHED'}, str(res))
+    check('算子切 HIDEALL 后都隐藏',
+          fc.hide_viewport and fm.hide_viewport and fa.hide_viewport,
+          f'curve={fc.hide_viewport} mesh={fm.hide_viewport} '
+          f'alone={fa.hide_viewport}')
+
+    res = bpy.ops.curve_hair.view_mode('EXEC_DEFAULT', mode='MESH')
+    check('算子切回 MESH 后网格显示', fm.hide_viewport is False,
+          str(fm.hide_viewport))
+    check('算子切回 MESH 后曲线隐藏', fc.hide_viewport is True,
+          str(fc.hide_viewport))
+
+    # 重复点同一个不该失效（值没变也要生效）
+    HS.set_object_hidden(fm, True)
+    bpy.ops.curve_hair.view_mode('EXEC_DEFAULT', mode='MESH')
+    check('重复点同一模式也能复位个体开关',
+          fm.get(HS.OBJ_HIDDEN) is None and fm.hide_viewport is False,
+          f'flag={fm.get(HS.OBJ_HIDDEN)} hide={fm.hide_viewport}')
+
+    # scene 上的模式值也要对得上（UI 按钮的 depress 依赖它）
+    check('scene 存值与当前模式一致',
+          bpy.context.scene.get(HS.VIEW_MODE_KEY) == 'MESH',
+          str(bpy.context.scene.get(HS.VIEW_MODE_KEY)))
+
     HS.apply_view_mode('MESH')
     curve_hair.unregister()
 
