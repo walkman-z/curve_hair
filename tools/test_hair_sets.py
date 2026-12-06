@@ -170,7 +170,8 @@ def main():
           str(HS.group_of_object(mesh)))
     check('迁移：网格类型标记', HS.object_type(mesh) == HS.T_MESH)
 
-    # ============ 5) 显示控制
+    # ============ 5) 显示控制（v0.57.0 默认模式 MESH）
+    HS.apply_view_mode('CURVE')      # 先切到能看见曲线的模式
     HS.set_group_visible('后发', False)
     check('隐藏组：曲线 hide_viewport',
           c3.hide_viewport is True)
@@ -186,8 +187,8 @@ def main():
           c3.hide_viewport is False and c3.hide_render is False)
 
     # 轮廓集合永远不显示
-    HS.apply_view_mode('BOTH')
-    check('视图模式 BOTH：轮廓仍隐藏', prof.hide_viewport is True)
+    HS.apply_view_mode('CURVE')
+    check('视图模式 CURVE：轮廓仍隐藏', prof.hide_viewport is True)
 
     # ============ 6) 视图模式
     HS.apply_view_mode('MESH')
@@ -197,11 +198,13 @@ def main():
 
     HS.apply_view_mode('CURVE')
     check('只看曲线：曲线可见', c3.hide_viewport is False)
-    check('只看曲线：网格隐藏', mesh.hide_viewport is True)
+    # mesh 带 hc_baked_from → 是烘焙网格，只看曲线时应隐藏
+    check('只看曲线：烘焙网格隐藏', mesh.hide_viewport is True,
+          f'is_standalone={HS.is_standalone_mesh(mesh)}')
 
-    HS.apply_view_mode('BOTH')
-    check('全部：曲线可见', c3.hide_viewport is False)
-    check('全部：网格可见', mesh.hide_viewport is False)
+    HS.apply_view_mode('HIDEALL')
+    check('全部隐藏：曲线不可见', c3.hide_viewport is True)
+    check('全部隐藏：网格不可见', mesh.hide_viewport is True)
 
     # ============ 7) 改名
     HS.ensure_group('待改名')
@@ -255,8 +258,8 @@ def main():
     HS.tag_object(hc, HS.T_CURVE, '隐藏测试')
     HS.set_group_visible('隐藏测试', False)
     check('组已隐藏', hc.hide_viewport is True)
-    HS.apply_view_mode('BOTH')
-    check('BOTH 模式不覆盖已隐藏的组', hc.hide_viewport is True)
+    HS.apply_view_mode('MESH')
+    check('MESH 模式不覆盖已隐藏的组', hc.hide_viewport is True)
     HS.apply_view_mode('CURVE')
     check('CURVE 模式也不覆盖已隐藏的组', hc.hide_viewport is True)
 
@@ -393,9 +396,8 @@ def main():
           str([[x.name for x in o.users_collection] for o in (c7, prof7, m7)]))
 
     # ============ 17) 临时隐藏（H 键）的网格，只看网格时要能显示
-    # 先把视图模式复位：v0.54.0 起收纳会同步视图模式，若此刻停在 CURVE
-    # 模式，收纳网格时会立刻把它隐藏，本用例就测不到 H 隐藏的行为了。
-    HS.apply_view_mode('BOTH')
+    # 先把视图模式复位到能看到网格的模式（v0.57.0 默认 MESH）
+    HS.apply_view_mode('MESH')
     HS.ensure_group('隐藏测试组')
     c8 = make_curve('hair.hid')
     me8 = bpy.data.meshes.new('hair.hid_mesh')
@@ -434,10 +436,9 @@ def main():
     check('显式打开后网格可见', m8.visible_get() is True,
           f'visible={m8.visible_get()} hide_get={m8.hide_get()}')
 
-    # 切回全部后仍可见（开关是持久的，不会被视图模式冲掉）
-    HS.apply_view_mode('BOTH')
-    check('切回全部后网格仍可见', m8.visible_get() is True)
-    check('切回全部后曲线可见', c8.visible_get() is True)
+    # 切到「只看网格」后网格仍可见（开关是持久的，不会被视图模式冲掉）
+    HS.apply_view_mode('MESH')
+    check('切到只看网格后网格仍可见', m8.visible_get() is True)
 
     # ============ 18) 没有 hc_type 标记的老对象也能被视图模式处理
     old_mesh = bpy.data.objects.new('old_untagged_mesh',
@@ -499,19 +500,19 @@ def main():
     check('用户曲线不受影响', user_curve.hide_viewport is False,
           str(user_curve.hide_viewport))
 
-    # 只看曲线
+    # 只看曲线（pmesh 无 hc_baked_from → 独立网格，两种模式都显示）
     HS.apply_view_mode('CURVE')
     check('只看曲线：插件曲线显示', pc9.hide_viewport is False)
-    check('只看曲线：插件网格隐藏', pmesh.hide_viewport is True)
+    check('只看曲线：独立网格也显示', pmesh.hide_viewport is False,
+          f'standalone={HS.is_standalone_mesh(pmesh)}')
     check('只看曲线：用户网格仍不受影响',
           user_mesh.hide_viewport is False and user_mesh.hide_get() is False)
     check('只看曲线：用户曲线仍不受影响',
           user_curve.hide_viewport is False)
-
-    # 全部
-    HS.apply_view_mode('BOTH')
-    check('全部：插件都显示', pmesh.hide_viewport is False
-          and pc9.hide_viewport is False)
+    # 全部隐藏：两者都不可见
+    HS.apply_view_mode('HIDEALL')
+    check('全部隐藏：曲线和网格都不可见',
+          pmesh.hide_viewport is True and pc9.hide_viewport is True)
     check('全部：用户对象仍不受影响',
           user_mesh.hide_viewport is False and user_curve.hide_viewport is False)
 
@@ -540,7 +541,7 @@ def main():
 
     # ---- a) 分组隐藏时收纳 → 新对象应立刻隐藏
     HS.set_group_visible('同步测试组', False)
-    HS.apply_view_mode('BOTH')
+    HS.apply_view_mode('MESH')
     ca = _mk_curve('sync.a')
     HS.move_object_to_group(ca, '同步测试组')
     P(f'\n[a] 分组隐藏时收纳: hide={ca.hide_viewport} hide_get={ca.hide_get()}')
@@ -562,15 +563,23 @@ def main():
     check('只看网格模式下收纳的网格立刻显示', mb.hide_viewport is False,
           str(mb.hide_viewport))
 
-    # ---- d) 只看曲线模式时收纳网格 → 网格应隐藏
+    # ---- d) 只看曲线模式时收纳【烘焙网格】→ 应隐藏
     HS.apply_view_mode('CURVE')
     md = _mk_mesh('sync.d_mesh')
+    md['hc_baked_from'] = 'sync.d_src'      # 标记为烘焙网格
     HS.move_object_to_group(md, '同步测试组')
-    check('只看曲线模式下收纳的网格立刻隐藏', md.hide_viewport is True,
+    check('只看曲线模式下收纳的烘焙网格立刻隐藏', md.hide_viewport is True,
           str(md.hide_viewport))
 
-    # ---- e) 全部模式 + 分组可见 → 收纳后应显示
-    HS.apply_view_mode('BOTH')
+    # ---- d2) 独立网格（饰品）在只看曲线时也显示
+    md2 = _mk_mesh('sync.d2_standalone')
+    HS.move_object_to_group(md2, '同步测试组')
+    check('独立网格在只看曲线时也显示', md2.hide_viewport is False,
+          f'standalone={HS.is_standalone_mesh(md2)} '
+          f'hide={md2.hide_viewport}')
+
+    # ---- e) 分组可见 + 曲线模式 → 收纳后应显示
+    HS.apply_view_mode('CURVE')
     ce = _mk_curve('sync.e')
     HS.move_object_to_group(ce, '同步测试组')
     check('全部模式下收纳的曲线立刻显示', ce.hide_viewport is False,
@@ -585,7 +594,7 @@ def main():
           bool(cf.get(HS.OBJ_HIDDEN, False)) is True,
           f'hc_obj_hidden={cf.get(HS.OBJ_HIDDEN)} '
           f'hide_viewport={cf.hide_viewport}')
-    HS.apply_view_mode('BOTH')
+    HS.apply_view_mode('CURVE')
     check('切视图模式不会点亮 H 过的对象', cf.visible_get() is False,
           f'visible={cf.visible_get()}')
     # 显式打开后应当真的可见
@@ -639,9 +648,10 @@ def main():
 
     kc = _mk('cons.curve', 'CURVE')
     km = _mk('cons.mesh', 'MESH')
+    km['hc_baked_from'] = 'cons.curve'   # 标为烘焙网格，才受类型模式限制
 
     # a) 每个模式切换后，所有对象实际显隐 == desired_visible
-    for mode in ('BOTH', 'MESH', 'CURVE', 'BOTH'):
+    for mode in ('MESH', 'CURVE', 'HIDEALL', 'MESH'):
         HS.apply_view_mode(mode)
         bad = HS.check_consistency()
         check(f'[{mode}] 一致性自检为空', not bad, str(bad))
@@ -667,9 +677,9 @@ def main():
           f'mesh_hidden={HS.is_hidden(km)} curve_hidden={HS.is_hidden(kc)}')
 
     # d) 组隐藏时，切视图模式不能把对象点亮
-    HS.apply_view_mode('BOTH')
+    HS.apply_view_mode('MESH')
     HS.set_group_visible('一致组', False)
-    for mode in ('BOTH', 'MESH', 'CURVE', 'BOTH'):
+    for mode in ('MESH', 'CURVE', 'HIDEALL', 'MESH'):
         HS.apply_view_mode(mode)
     check('隐藏组在任意视图模式下都保持隐藏',
           HS.is_hidden(kc) and HS.is_hidden(km),
@@ -681,7 +691,7 @@ def main():
     # e) 轮廓在任何操作后都不显示
     prof_e = make_profile('cons.profile')
     HS.move_object_to_profiles(prof_e)
-    for mode in ('BOTH', 'MESH', 'CURVE', 'BOTH'):
+    for mode in ('MESH', 'CURVE', 'HIDEALL', 'MESH'):
         HS.apply_view_mode(mode)
         if not HS.is_hidden(prof_e):
             break
@@ -699,7 +709,7 @@ def main():
           f'修正 {fixed} 个 | {HS.check_consistency()}')
 
     # g) H 键临时隐藏【不算】不一致（那是用户合法操作，不归插件管）
-    HS.apply_view_mode('BOTH')
+    HS.apply_view_mode('CURVE')
     kc.hide_set(True)             # 只在临时隐藏，hide_viewport 仍是 False
     check('H 键临时隐藏后插件开关仍一致', not HS.check_consistency(),
           str(HS.check_consistency()))
@@ -714,13 +724,13 @@ def main():
           f'hide_get={kc.hide_get()} hide_viewport={kc.hide_viewport}')
 
     # i) 对象级眼睛是持久开关，参与 desired_visible，跨视图模式保留
-    HS.apply_view_mode('BOTH')
+    HS.apply_view_mode('MESH')
     HS.set_object_hidden(km, True)
     check('对象开关关上后不可见', HS.is_hidden(km) is True,
           str(HS.is_hidden(km)))
     check('对象开关关上后自检一致', not HS.check_consistency(),
           str(HS.check_consistency()))
-    for mode in ('MESH', 'BOTH', 'CURVE', 'BOTH'):
+    for mode in ('MESH', 'CURVE', 'HIDEALL', 'MESH'):
         HS.apply_view_mode(mode)
     check('对象开关跨视图模式保留', HS.desired_visible(km, '一致组') is False,
           f'desired={HS.desired_visible(km, "一致组")} '
@@ -852,7 +862,7 @@ def main():
           any('折叠绘制组' in t for t in _texts(rec_col.rec)))
     HO.toggle_expanded('折叠绘制组')     # 复原
 
-    HS.apply_view_mode('BOTH')
+    HS.apply_view_mode('MESH')
     curve_hair.unregister()
 
 

@@ -22,7 +22,7 @@ EXPAND_PREFIX = 'hc_expand_'
 
 
 def _view_mode_get(self):
-    return self.get(VIEW_MODE_KEY, 'BOTH')
+    return self.get(VIEW_MODE_KEY, HS.DEFAULT_VIEW_MODE)
 
 
 def _view_mode_set(self, value):
@@ -332,7 +332,8 @@ class CH_OT_view_mode(bpy.types.Operator):
     bl_label = '视图模式'
     bl_options = {'REGISTER', 'UNDO'}
 
-    mode: bpy.props.EnumProperty(items=HS.VIEW_MODES, default='BOTH')
+    mode: bpy.props.EnumProperty(items=HS.VIEW_MODES,
+                                 default=HS.DEFAULT_VIEW_MODE)
 
     def execute(self, context):
         context.scene[VIEW_MODE_KEY] = self.mode
@@ -476,11 +477,11 @@ def draw_outliner(layout, context):
     sc = context.scene
     flt = sc.get(FILTER_KEY, '')
 
-    # ---- 视图模式
+    # ---- 视图模式（v0.57.0：全部 → 全部隐藏；独立网格在两种模式都显示）
     box = layout.box()
     box.label(text='视图', icon='RESTRICT_VIEW_OFF')
     row = box.row(align=True)
-    cur = sc.get(VIEW_MODE_KEY, 'BOTH')
+    cur = HS.current_view_mode()
     for k, lab, _d in HS.VIEW_MODES:
         op = row.operator('curve_hair.view_mode', text=lab, depress=(cur == k))
         op.mode = k
@@ -489,6 +490,7 @@ def draw_outliner(layout, context):
     row = layout.row(align=True)
     row.operator('curve_hair.group_add', text='新建分组', icon='ADD')
     row.operator('curve_hair.move_to_profiles', text='', icon='MOD_CURVE')
+    row.operator('curve_hair.bake_all_curves', text='', icon='MOD_MESHDEFORM')
     # v0.52.0：去掉「收纳选中」按钮 —— 收纳统一走组行的收纳图标
     # （选中对象后点目标分组行右侧的 IMPORT 图标）
 
@@ -537,7 +539,7 @@ def draw_outliner(layout, context):
 
     # ---- 底部统计
     layout.separator()
-    n_curve = n_mesh = 0
+    n_curve = n_mesh = n_alone = 0
     for g in groups:
         for ob in g.objects:
             t = HS.object_type(ob)
@@ -545,9 +547,14 @@ def draw_outliner(layout, context):
                 n_curve += 1
             elif t == HS.T_MESH:
                 n_mesh += 1
+                if HS.is_standalone_mesh(ob):
+                    n_alone += 1
     f = layout.row()
     f.active = False
-    f.label(text=f'{len(groups)} 个分组 · {n_curve} 条曲线 · {n_mesh} 个网格')
+    txt = f'{len(groups)} 个分组 · {n_curve} 条曲线 · {n_mesh} 个网格'
+    if n_alone:
+        txt += f'（独立 {n_alone}）'
+    f.label(text=txt)
 
 
 # ---------------------------------------------------------------- 面板
@@ -606,7 +613,8 @@ classes = (
 def register():
     sc = bpy.types.Scene
     setattr(sc, VIEW_MODE_KEY, bpy.props.EnumProperty(
-        name='视图模式', items=HS.VIEW_MODES, default='BOTH',
+        name='视图模式', items=HS.VIEW_MODES,
+        default=HS.DEFAULT_VIEW_MODE,
         get=_view_mode_get, set=_view_mode_set))
     setattr(sc, FILTER_KEY, bpy.props.StringProperty(
         name='过滤', default='', get=_filter_get, set=_filter_set))

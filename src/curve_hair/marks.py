@@ -1408,6 +1408,91 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         return None
 
 
+class CH_OT_bake_all_curves(bpy.types.Operator):
+    """把插件管理的所有发型曲线批量烘焙成网格（轮廓曲线除外）
+
+    逐个复用「转为网格（按标记加边）」的完整流程 —— 不另写一套烘焙逻辑，
+    所以标记加边、顶点组、细分保留、覆盖旧网格等行为完全一致。
+    """
+    bl_idname = 'curve_hair.bake_all_curves'
+    bl_label = '烘焙所有曲线'
+    bl_description = ('把插件管理的所有发型曲线烘焙成网格对象'
+                      '（轮廓曲线不参与）。已有网格会被覆盖更新')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        from . import hair_sets as HS
+        return bool(_bake_targets(HS))
+
+    def execute(self, context):
+        from . import hair_sets as HS
+
+        targets = _bake_targets(HS)
+        if not targets:
+            self.report({'WARNING'}, '没有可烘焙的发型曲线')
+            return {'CANCELLED'}
+
+        ok = skipped = 0
+        failed = []
+        # 逐个烘焙：CH_OT_c2t_bake_marked 依赖 active_object 和选中状态，
+        # 每轮把目标设为唯一选中 + 活动对象，烘完它会把网格设为新的活动对象，
+        # 下一轮重新设置即可。
+        for curve in targets:
+            try:
+                bpy.ops.object.select_all(action='DESELECT')
+            except Exception:
+                pass
+            curve.select_set(True)
+            context.view_layer.objects.active = curve
+            try:
+                res = bpy.ops.curve_hair.c2t_bake_marked('EXEC_DEFAULT')
+            except Exception as e:
+                failed.append(f'{curve.name}: {e}')
+                continue
+            if res == {'FINISHED'}:
+                ok += 1
+            else:
+                skipped += 1
+                failed.append(curve.name)
+
+        # 恢复视图模式要求的显隐（烘焙会把源码曲线隐藏、网格点亮）
+        try:
+            HS.apply_view_mode(HS.current_view_mode())
+        except Exception:
+            pass
+
+        parts = [f'烘焙成功 {ok} 条']
+        if skipped:
+            parts.append(f'跳过 {skipped} 条')
+        msg = '，'.join(parts)
+        if failed:
+            msg += f'｜未成功：{", ".join(failed[:5])}'
+            if len(failed) > 5:
+                msg += f' 等 {len(failed)} 条'
+            self.report({'WARNING'}, msg)
+        else:
+            self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+def _bake_targets(HS):
+    """所有需要烘焙的发型曲线（插件管理分组内、非轮廓）。"""
+    try:
+        out = []
+        for g in HS.group_collections():
+            for ob in g.objects:
+                if ob.type != 'CURVE':
+                    continue
+                if HS.object_type(ob) == HS.T_PROFILE:
+                    continue
+                out.append(ob)
+        out.sort(key=lambda o: o.name)
+        return out
+    except Exception:
+        return []
+
+
 # ---------------------------------------------------------------- 菜单追加项
 #
 # 有两个不同的菜单都会显示「转换为」，且它们互不相干：
@@ -1456,7 +1541,8 @@ def menu_context(self, context):
     _draw_item(self.layout)
 
 
-classes = (CH_OT_marks_toggle, CH_OT_marks_clear, CH_OT_c2t_bake_marked)
+classes = (CH_OT_marks_toggle, CH_OT_marks_clear, CH_OT_c2t_bake_marked,
+           CH_OT_bake_all_curves)
 
 # (菜单类 idname, 追加函数)
 _MENU_HOOKS = (

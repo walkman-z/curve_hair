@@ -66,7 +66,7 @@ def mkcurve(nm):
 def main():
     curve_hair.register()
     HS.ensure_group('H键测试组')
-    HS.apply_view_mode('BOTH')
+    HS.apply_view_mode('MESH')
 
     m = mk('h.mesh')
     HS.move_object_to_group(m, 'H键测试组')
@@ -85,7 +85,7 @@ def main():
           str(HS.check_consistency()))
 
     # ---- 2) 插件操作不得冲掉用户的 H（这是本次的核心）
-    for mode in ('MESH', 'BOTH', 'CURVE', 'BOTH'):
+    for mode in ('MESH', 'CURVE', 'HIDEALL', 'MESH'):
         HS.apply_view_mode(mode)
     check('切遍视图模式后 H 仍生效', m.visible_get() is False,
           f'visible={m.visible_get()} hc_obj_hidden={m.get(HS.OBJ_HIDDEN)}')
@@ -106,15 +106,23 @@ def main():
           f'visible={m.visible_get()} hide_viewport={m.hide_viewport}')
 
     # ---- 4) 插件隐藏的对象，Alt+H 不能复活
-    HS.apply_view_mode('CURVE')          # 只看曲线 → 网格被插件隐藏
-    check('只看曲线：网格被插件隐藏', HS.plugin_visible(m) is False)
-    m.hide_set(False)                    # Alt+H
+    # 用一个【烘焙网格】来测：无源独立网格在只看曲线时是显示的，
+    # 只有烘焙网格才会被「只看曲线」隐藏。
+    bm = mk('h.baked')
+    bm['hc_baked_from'] = 'h.mesh'
+    HS.move_object_to_group(bm, 'H键测试组')
+    HS.tag_object(bm, HS.T_MESH, 'H键测试组')
+    HS.prime_user_hide()
+    HS.apply_view_mode('CURVE')          # 只看曲线 → 烘焙网格被插件隐藏
+    check('只看曲线：烘焙网格被插件隐藏', HS.plugin_visible(bm) is False,
+          str(HS.plugin_visible(bm)))
+    bm.hide_set(False)                   # Alt+H
     HS.capture_user_hide()
-    check('Alt+H 不能复活插件隐藏的网格', m.visible_get() is False,
-          f'visible={m.visible_get()} hide_viewport={m.hide_viewport}')
-    HS.apply_view_mode('BOTH')
-    check('切回全部后网格可见（Alt+H 已清开关）', m.visible_get() is True,
-          f'visible={m.visible_get()}')
+    check('Alt+H 不能复活插件隐藏的网格', bm.visible_get() is False,
+          f'visible={bm.visible_get()} hide_viewport={bm.hide_viewport}')
+    HS.apply_view_mode('MESH')
+    check('切到只看网格后网格可见（Alt+H 已清开关）', bm.visible_get() is True,
+          f'visible={bm.visible_get()}')
 
     # ---- 5) 大纲眼睛与 H 是同一个开关
     HS.set_object_hidden(m, True)
@@ -130,12 +138,12 @@ def main():
     HS.move_object_to_group(c, 'H键测试组')
     HS.tag_object(c, HS.T_CURVE, 'H键测试组')
     HS.prime_user_hide()
-    HS.apply_view_mode('BOTH')
+    HS.apply_view_mode('MESH')
     c.hide_set(True)
     HS.capture_user_hide()
     check('曲线 H 也被捕获', HS.object_hidden(c) is True)
     HS.apply_view_mode('MESH')
-    HS.apply_view_mode('BOTH')
+    HS.apply_view_mode('MESH')
     check('曲线 H 后切模式不被点亮', c.visible_get() is False,
           f'visible={c.visible_get()}')
 
@@ -146,7 +154,7 @@ def main():
     check('未收纳的散落对象不被捕获', loose.get(HS.OBJ_HIDDEN) is None,
           str(loose.get(HS.OBJ_HIDDEN)))
 
-    HS.apply_view_mode('BOTH')
+    HS.apply_view_mode('MESH')
     curve_hair.unregister()
 
 

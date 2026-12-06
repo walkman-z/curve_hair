@@ -361,11 +361,11 @@ VIEW_MODE_KEY = 'hc_view_mode'      # scene 上存当前视图模式
 
 
 def current_view_mode():
-    """当前视图模式（存在 scene 上，默认 BOTH）。"""
+    """当前视图模式（存在 scene 上，默认 DEFAULT_VIEW_MODE）。"""
     try:
-        return bpy.context.scene.get(VIEW_MODE_KEY, 'BOTH')
+        return bpy.context.scene.get(VIEW_MODE_KEY, DEFAULT_VIEW_MODE)
     except Exception:
-        return 'BOTH'
+        return DEFAULT_VIEW_MODE
 
 
 OBJ_HIDDEN = 'hc_obj_hidden'        # 对象上：单对象眼睛开关（True = 用户手动关掉）
@@ -426,10 +426,12 @@ def desired_visible(ob, group_name=None):
       2. 不在轮廓集合里（兜底：即使 hc_type 标记丢了也不能露出来）
       3. 对象自己的眼睛开关没被关掉（大纲对象行）
       4. 所属分组可见（组眼睛；不属于分组时视为可见）
-      5. 视图模式允许该类型
-         BOTH  → 曲线和网格都可见
-         MESH  → 只有网格可见
-         CURVE → 只有曲线可见
+      5. 视图模式允许该类型：
+         HIDEALL → 全都不显示
+         MESH    → 网格 + 独立网格（饰品等无源曲线的网格）
+         CURVE   → 曲线 + 独立网格
+         独立网格两种模式都显示 —— 它们没有曲线形态可切换，
+         切到「只看曲线」编辑发型时，后脑勺头发/发饰仍然要看得见。
 
     注意：用户的 H 临时隐藏（hide_get）【不】参与这个判定 ——
     那是视图层的临时状态，不属于插件的开关体系。
@@ -458,6 +460,11 @@ def desired_visible(ob, group_name=None):
         return False
 
     mode = current_view_mode()
+    if mode == 'HIDEALL':
+        return False
+    # 独立网格（无源曲线的饰品）在任何模式都显示
+    if is_standalone_mesh(ob):
+        return True
     if mode == 'MESH':
         return kind == T_MESH
     if mode == 'CURVE':
@@ -517,14 +524,31 @@ def set_visible_by_type(kind, on, only_in_group=None):
 
 
 VIEW_MODES = (
-    ('BOTH', '全部', '曲线和网格都显示'),
+    ('HIDEALL', '全部隐藏', '曲线和网格都隐藏，只留场景里的其它物体'),
     ('MESH', '只看网格', '隐藏发型曲线，只显示烘焙出的网格'),
     ('CURVE', '只看曲线', '隐藏网格，只显示发型曲线'),
 )
 
+VIEW_MODES_KEYS = tuple(k for k, _l, _d in VIEW_MODES)
+DEFAULT_VIEW_MODE = 'MESH'
+
+
+def is_standalone_mesh(ob):
+    """独立网格：收纳进来的网格，但不是由曲线烘焙出来的。
+
+    典型是后脑勺头发、发饰、饰品这类本来就用网格做的部件。
+    它们没有源曲线，所以「只看网格 / 只看曲线」时都应当显示 ——
+    切到只看曲线是为了编辑发型曲线，这些饰品仍然得看得见。
+    """
+    if ob is None or ob.type != 'MESH':
+        return False
+    if object_type(ob) == T_PROFILE:
+        return False
+    return not ob.get('hc_baked_from')
+
 
 def apply_view_mode(mode):
-    """视图模式切换：BOTH / MESH / CURVE。轮廓永远隐藏。
+    """视图模式切换：HIDEALL / MESH / CURVE。轮廓永远隐藏。
 
     v0.54.0：自己把模式记到 scene 上 —— 之前只在 UI 的 setter 里写，
     直接调用本函数（测试、或收纳时同步）读不到当前模式。

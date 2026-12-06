@@ -1,0 +1,248 @@
+"""v0.57.0 三项新功能验证。
+
+1) 视图模式「全部」→「全部隐藏」
+2) 独立网格（无源曲线的网格：后脑勺头发/饰品）在「只看网格」「只看曲线」都显示
+3) 批量烘焙：一键把受管曲线烘成网格，复用 c2t_bake_marked，轮廓不参与
+
+blender -b --factory-startup -P tools/test_view_bake.py
+"""
+import os
+import sys
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(0, os.path.join(ROOT, 'src'))
+OUT = os.path.join(ROOT, '_test_view_bake.txt')
+
+L = []
+ok = [0]
+fail = [0]
+
+
+def P(*a):
+    s = ' '.join(str(x) for x in a)
+    print(s)
+    L.append(s)
+
+
+def check(name, cond, extra=''):
+    if cond:
+        ok[0] += 1
+        P('PASS', name, extra)
+    else:
+        fail[0] += 1
+        P('FAIL', name, extra)
+
+
+def mk_mesh(nm):
+    import bpy
+    me = bpy.data.meshes.new(nm)
+    me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+                   [(0, 1), (1, 2), (2, 0)], [])
+    me.update()
+    ob = bpy.data.objects.new(nm, me)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def mk_poly_curve(nm):
+    import bpy
+    cc = bpy.data.curves.new(nm, 'CURVE')
+    cc.dimensions = '3D'
+    ss = cc.splines.new('POLY')
+    ss.points.add(1)
+    for i in range(2):
+        ss.points[i].co = (0.5, 0, i * 0.4, 1)
+    ob = bpy.data.objects.new(nm, cc)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def make_c2t_hair(nm):
+    """造一条带 Curve to Tube + 轮廓的曲线（复用 Essentials 节点组）。"""
+    import bpy
+    sc = bpy.context.scene
+
+    pc = bpy.data.curves.new(nm + '_prof', 'CURVE')
+    pc.dimensions = '2D'
+    sp = pc.splines.new('POLY')
+    sp.points.add(2)
+    for i, (x, y) in enumerate(((-0.1, 0.1), (0.1, 0.1), (0.0, -0.1))):
+        sp.points[i].co = (x, y, 0, 1)
+    sp.use_cyclic_u = True
+    prof = bpy.data.objects.new(nm + '_prof', pc)
+    sc.collection.objects.link(prof)
+
+    hc = bpy.data.curves.new(nm, 'CURVE')
+    hc.dimensions = '3D'
+    hs = hc.splines.new('POLY')
+    hs.points.add(3)
+    for i, z in enumerate((0.0, 0.5, 1.0, 1.5)):
+        hs.points[i].co = (0.3, 0, z, 1)
+    hair = bpy.data.objects.new(nm, hc)
+    sc.collection.objects.link(hair)
+
+    path = os.path.join(bpy.utils.system_resource('DATAFILES'),
+                        'assets', 'nodes', 'geometry_nodes_essentials.blend')
+    ng_name = None
+    with bpy.data.libraries.load(path, link=False) as (src, dst):
+        names = [n for n in src.node_groups if 'Curve to Tube' in n]
+        if names:
+            ng_name = names[0]
+            dst.node_groups = [ng_name]
+    ng = bpy.data.node_groups.get(ng_name)
+    if ng is None:
+        return hair, prof, False
+    mod = hair.modifiers.new('Curve to Tube', 'NODES')
+    mod.node_group = ng
+    mod.properties.inputs.Socket_4.value = 'Custom'
+    mod.properties.inputs.Socket_26.value = 'Object'
+    mod.properties.inputs.Socket_3.value = prof
+    return hair, prof, True
+
+
+def main():
+    import bpy
+    import curve_hair
+    curve_hair.register()
+    from curve_hair import hair_sets as HS
+
+    sc = bpy.context.scene
+
+    # ============ 1) 视图模式定义
+    keys = [k for k, _l, _d in HS.VIEW_MODES]
+    labels = {k: l for k, l, _d in HS.VIEW_MODES}
+    P('视图模式:', HS.VIEW_MODES)
+    check('三档模式', keys == ['HIDEALL', 'MESH', 'CURVE'], str(keys))
+    check('第一档叫「全部隐藏」', labels.get('HIDEALL') == '全部隐藏',
+          str(labels.get('HIDEALL')))
+    check('默认模式不是全显示', HS.DEFAULT_VIEW_MODE == 'MESH',
+          str(HS.DEFAULT_VIEW_MODE))
+    check('current_view_mode 默认值可用',
+          HS.current_view_mode() in keys, HS.current_view_mode())
+
+    # ============ 2) 独立网格判定
+    HS.ensure_group('测试组')
+
+    baked = mk_mesh('t.baked')
+    baked['hc_baked_from'] = 't.src'
+    HS.move_object_to_group(baked, '测试组')
+    HS.tag_object(baked, HS.T_MESH, '测试组')
+
+    alone = mk_mesh('t.alone')          # 无 hc_baked_from
+    HS.move_object_to_group(alone, '测试组')
+    HS.tag_object(alone, HS.T_MESH, '测试组')
+
+    cur = mk_poly_curve('t.curve')
+    HS.move_object_to_group(cur, '测试组')
+    HS.tag_object(cur, HS.T_CURVE, '测试组')
+
+    check('烘焙网格不算独立', HS.is_standalone_mesh(baked) is False)
+    check('无源网格算独立', HS.is_standalone_mesh(alone) is True)
+
+    # ---- 只看网格
+    HS.apply_view_mode('MESH')
+    check('MESH：曲线隐藏', baked_view(HS, cur) is False)
+    check('MESH：烘焙网格显示', baked_view(HS, baked) is True)
+    check('MESH：独立网格显示', baked_view(HS, alone) is True)
+
+    # ---- 只看曲线
+    HS.apply_view_mode('CURVE')
+    check('CURVE：曲线显示', baked_view(HS, cur) is True)
+    check('CURVE：烘焙网格隐藏', baked_view(HS, baked) is False)
+    check('CURVE：独立网格仍显示（关键需求）',
+          baked_view(HS, alone) is True)
+
+    # ---- 全部隐藏
+    HS.apply_view_mode('HIDEALL')
+    check('HIDEALL：曲线隐藏', baked_view(HS, cur) is False)
+    check('HIDEALL：烘焙网格隐藏', baked_view(HS, baked) is False)
+    check('HIDEALL：独立网格也隐藏', baked_view(HS, alone) is False)
+
+    # ---- 一致性自检在各模式下都为空
+    for m in ('HIDEALL', 'MESH', 'CURVE'):
+        HS.apply_view_mode(m)
+        bad = HS.check_consistency()
+        check(f'{m} 一致性自检为空', not bad, str(bad))
+
+    # ============ 3) 批量烘焙
+    P('\n--- 批量烘焙')
+    hair1, prof1, ok1 = make_c2t_hair('bulk.hair1')
+    hair2, prof2, ok2 = make_c2t_hair('bulk.hair2')
+    if not (ok1 and ok2):
+        check('C&T 场景创建成功', False, '找不到 Curve to Tube 节点组')
+    else:
+        check('C&T 场景创建成功', True)
+
+        HS.ensure_group('烘焙组')
+        # 用 migrate_object：曲线会带着它的轮廓一起进管理（轮廓进轮廓集合）
+        HS.migrate_object(hair1, '烘焙组')
+        HS.migrate_object(hair2, '烘焙组')
+
+        # 轮廓应进轮廓集合（不参与烘焙）
+        pc = HS.profiles_collection(create=False)
+        prof_names = {o.name for o in pc.objects} if pc else set()
+        check('轮廓在轮廓集合里',
+              prof1.name in prof_names or prof2.name in prof_names,
+              str(sorted(prof_names)))
+
+        targets = HS_bake_targets(HS)
+        P('烘焙目标:', [o.name for o in targets])
+        check('烘焙目标含两条曲线',
+              hair1.name in [o.name for o in targets]
+              and hair2.name in [o.name for o in targets],
+              str([o.name for o in targets]))
+        check('烘焙目标不含轮廓',
+              prof1.name not in [o.name for o in targets]
+              and prof2.name not in [o.name for o in targets])
+
+        res = bpy.ops.curve_hair.bake_all_curves('EXEC_DEFAULT')
+        check('批量烘焙 FINISHED', res == {'FINISHED'}, str(res))
+
+        m1 = bpy.data.objects.get(f'{hair1.name}_mesh')
+        m2 = bpy.data.objects.get(f'{hair2.name}_mesh')
+        check('曲线1 生成了网格', m1 is not None and m1.type == 'MESH',
+              getattr(m1, 'name', None))
+        check('曲线2 生成了网格', m2 is not None and m2.type == 'MESH',
+              getattr(m2, 'name', None))
+        if m1 is not None:
+            check('网格有顶点', len(m1.data.vertices) > 0,
+                  str(len(m1.data.vertices)))
+            check('网格有面', len(m1.data.polygons) > 0,
+                  str(len(m1.data.polygons)))
+            check('网格记录了来源', m1.get('hc_baked_from') == hair1.name,
+                  str(m1.get('hc_baked_from')))
+            check('网格是独立判定之外（有源）',
+                  HS.is_standalone_mesh(m1) is False)
+
+        # 重复烘焙应覆盖而非新增
+        n_before = len(bpy.data.objects)
+        bpy.ops.curve_hair.bake_all_curves('EXEC_DEFAULT')
+        n_after = len(bpy.data.objects)
+        check('重复烘焙不新增对象', n_after == n_before,
+              f'{n_before} -> {n_after}')
+
+    HS.apply_view_mode('MESH')
+    curve_hair.unregister()
+
+
+def baked_view(HS, ob):
+    """对象在当前视图模式下是否应该可见（按插件开关层判断）。"""
+    return HS.desired_visible(ob)
+
+
+def HS_bake_targets(HS):
+    from curve_hair import marks as MK
+    return MK._bake_targets(HS)
+
+
+try:
+    main()
+except Exception as e:
+    import traceback
+    P('EXCEPTION', repr(e))
+    P(traceback.format_exc())
+finally:
+    P('')
+    P(f'RESULT {ok[0]} passed, {fail[0]} failed')
+    with open(OUT, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(L))
