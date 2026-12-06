@@ -587,8 +587,9 @@ def main():
     check('migrate：网格在只看网格时显示', mg.hide_viewport is False,
           str(mg.hide_viewport))
     check('migrate：轮廓始终隐藏',
-          prof_g.hide_viewport is True and prof_g.hide_get() is True,
-          f'hide_viewport={prof_g.hide_viewport} hide_get={prof_g.hide_get()}')
+          prof_g.hide_viewport is True and HS.is_hidden(prof_g) is True,
+          f'hide_viewport={prof_g.hide_viewport} is_hidden={HS.is_hidden(prof_g)} '
+          f'hide_get={prof_g.hide_get()}（hide_get 归用户，插件不写）')
 
     # ============ 21) 视图层与开关状态一致性（v0.55.0）
     P('\n=== 21) 视图层 ⇄ 开关状态一致性')
@@ -676,15 +677,46 @@ def main():
     check('resync_all 修正了状态', not HS.check_consistency(),
           f'修正 {fixed} 个 | {HS.check_consistency()}')
 
-    # g) check_consistency 能发现 hide_get 造成的隐性不一致
+    # g) H 键临时隐藏【不算】不一致（那是用户合法操作，不归插件管）
     HS.apply_view_mode('BOTH')
     kc.hide_set(True)             # 只在临时隐藏，hide_viewport 仍是 False
-    bad_g = HS.check_consistency()
-    check('自检能发现 H 键临时隐藏的不一致',
-          any(b['name'] == kc.name for b in bad_g), str(bad_g))
-    HS.resync_all()
-    check('resync 清掉了临时隐藏', HS.is_hidden(kc) is False,
-          str(HS.is_hidden(kc)))
+    check('H 键临时隐藏后插件开关仍一致', not HS.check_consistency(),
+          str(HS.check_consistency()))
+    check('H 键临时隐藏被 is_hidden 看到（大纲该显示隐藏态）',
+          HS.is_hidden(kc) is True, str(HS.is_hidden(kc)))
+    check('H 键不影响插件开关判定 plugin_visible',
+          HS.plugin_visible(kc) is True, str(HS.plugin_visible(kc)))
+
+    # h) H 隐藏的对象点「显示」（对象开关打开）时必须真的出现
+    HS.set_object_hidden(kc, False)
+    check('对象开关打开后临时隐藏被清掉', HS.is_hidden(kc) is False,
+          f'hide_get={kc.hide_get()} hide_viewport={kc.hide_viewport}')
+
+    # i) 对象级眼睛是持久开关，参与 desired_visible，跨视图模式保留
+    HS.apply_view_mode('BOTH')
+    HS.set_object_hidden(km, True)
+    check('对象开关关上后不可见', HS.is_hidden(km) is True,
+          str(HS.is_hidden(km)))
+    check('对象开关关上后自检一致', not HS.check_consistency(),
+          str(HS.check_consistency()))
+    for mode in ('MESH', 'BOTH', 'CURVE', 'BOTH'):
+        HS.apply_view_mode(mode)
+    check('对象开关跨视图模式保留', HS.desired_visible(km, '一致组') is False,
+          f'desired={HS.desired_visible(km, "一致组")} '
+          f'hc_obj_hidden={km.get(HS.OBJ_HIDDEN)}')
+    HS.set_object_hidden(km, False)
+    check('对象开关打开后恢复可见', HS.is_hidden(km) is False,
+          str(HS.is_hidden(km)))
+
+    # j) Alt+H 不会复活插件隐藏的对象（hide_viewport 仍压着）
+    HS.apply_view_mode('MESH')
+    check('只看网格：曲线被插件隐藏', HS.plugin_visible(kc) is False,
+          str(HS.plugin_visible(kc)))
+    kc.hide_set(False)            # 模拟 Alt+H 清掉临时隐藏
+    check('Alt+H 后插件隐藏的对象仍隐藏', HS.is_hidden(kc) is True,
+          f'hide_viewport={kc.hide_viewport}')
+    check('Alt+H 后插件开关仍未变', HS.plugin_visible(kc) is False,
+          str(HS.plugin_visible(kc)))
 
     HS.apply_view_mode('BOTH')
     curve_hair.unregister()

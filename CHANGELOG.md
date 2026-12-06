@@ -1,3 +1,39 @@
+## [0.55.1] - 2026-12-06
+
+### 修复（H / Alt+H 交互）
+实测 Blender 5.2 GUI 下两条算子的行为：
+- `H` → `object.hide_view_set`，只写 `hide_get()`，不动 `hide_viewport`
+- `Alt+H` → `object.hide_view_clear`，只清全场景 `hide_get()`，不动 `hide_viewport`
+
+据此确立**所有权划分**：
+- `hide_viewport` / `hide_render` 归插件所有（组眼睛、视图模式、收纳同步只写它）
+- `hide_get()` 归用户所有（H / Alt+H 的地盘，插件隐藏时不写）
+
+改动：
+- `_set_visible(False)` 不再写 `hide_get=True` —— 之前把用户的「临时隐藏」
+  标志位污染成「插件隐藏」，Alt+H 的语义失效，自检里全是噪声。
+  只在 `_set_visible(True)` 时清 `hide_get`（否则用户按过 H 的对象点「显示」不出现）
+- `check_consistency()` 改用 `plugin_visible()`（只比 `hide_viewport`/`hide_render`）——
+  用户按 H 是合法操作，不该被算成插件状态错误
+- 新增 `plugin_visible(ob)`：回答「插件设的开关是什么」，与 `is_hidden()`
+  （回答「用户此刻看得见吗」）分工
+
+### 修复（对象行眼睛语义）
+- 对象行眼睛改为**持久开关**（存 `hc_obj_hidden`，参与 `desired_visible()`），
+  不再是「一次性覆盖实际状态」。之前点一次眼睛，下次切组眼睛/视图模式就被冲掉，
+  视图层和开关状态必然偏离
+- 眼睛图标改为反映 `desired_visible()`：「只看网格」时组里曲线的眼睛是关的，
+  和视口一致
+- 用户按 H 临时隐藏时名字后追加 `(H)` 提示 —— 那是临时状态，不参与开关判定，
+  Alt+H 可恢复
+- `hc_obj_hidden` 随对象自定义属性进快照，恢复后开关状态保留
+
+### 测试
+- 新增 `tools/test_h_alt_h.py`（GUI 端到端 17 条，需真实 VIEW_3D 上下文）：
+  H/Alt+H 不破坏插件开关、Alt+H 不能复活插件隐藏的对象、
+  插件显示时能清掉残留临时隐藏、对象级开关跨视图模式保留
+- `test_hair_sets.py` 扩到 126 条（一致性用例含 H 键语义、对象开关持久性）
+
 ## [0.55.0] - 2026-12-06
 
 ### 重构

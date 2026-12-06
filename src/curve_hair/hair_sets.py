@@ -306,28 +306,51 @@ def move_object_to_profiles(ob):
 def _set_visible(ob, on, render=True):
     """对象级显隐。
 
-    v0.53.0：必须同时处理【三种】隐藏状态，缺一个都会「设了不生效」：
-      1) ob.hide_viewport  —— 「禁用」开关（Outliner 的显示器图标）
-      2) ob.hide_get()     —— 「临时隐藏」（Outliner 的眼睛 / 视图里按 H）
-         —— 和 hide_viewport 是两套独立存储，实测只设 hide_viewport=False
-            时 visible_get() 仍为 False（物体看不见）
-      3) ob.hide_render    —— 渲染可见性
+    v0.55.1：【所有权划分】—— 这是 H / Alt+H 能正常工作的前提：
+      · hide_viewport / hide_render 归【插件】所有
+        （组眼睛、视图模式、收纳同步只写这两项）
+      · hide_get() 归【用户】所有
+        —— 3D 视图 H（object.hide_view_set）只写它
+        —— Alt+H（object.hide_view_clear）只清全场景的它
+        —— 插件【隐藏】时不碰它，用户的临时隐藏状态得以保留
+        —— 插件【显示】时必须清掉它，否则用户按过 H 的对象点「显示」不出现
+           （v0.53.0 修的就是这个：只设 hide_viewport=False 时 visible_get 仍 False）
+
+    实测（Blender 5.2 / GUI）：
+        H        → hide_get=True，hide_viewport 不变
+        Alt+H    → 全场景 hide_get=False，hide_viewport 不变
+        所以插件隐藏的对象 Alt+H 后依然隐藏（hide_viewport 还压着），不会被复活。
     """
     try:
         ob.hide_viewport = not on
     except Exception:
         pass
-    # 临时隐藏：显示时必须清掉，否则再怎么设 hide_viewport 都看不见；
-    # 隐藏时也一并置上，让两种状态保持一致（大纲图标不会一个显示隐藏一个显示可见）
-    try:
-        ob.hide_set(not on)
-    except Exception:
-        pass
+    if on:
+        # 只在「显示」时清用户的临时隐藏；隐藏时保留，交给 H/Alt+H 自己管
+        try:
+            ob.hide_set(False)
+        except Exception:
+            pass
     if render:
         try:
             ob.hide_render = not on
         except Exception:
             pass
+
+
+def plugin_visible(ob):
+    """插件所有的显隐状态是否可见（只看 hide_viewport / hide_render）。
+
+    和 is_hidden() 的区别：is_hidden 回答「用户现在看得见吗」（含 H 临时隐藏），
+    本函数回答「插件设的显隐开关是什么」。一致性自检必须用这个 ——
+    用户按 H 是合法操作，不该被当成插件的状态错误。
+    """
+    if ob is None:
+        return False
+    try:
+        return not (ob.hide_viewport or ob.hide_render)
+    except Exception:
+        return False
 
 
 VIEW_MODE_KEY = 'hc_view_mode'      # scene 上存当前视图模式
@@ -341,17 +364,45 @@ def current_view_mode():
         return 'BOTH'
 
 
+OBJ_HIDDEN = 'hc_obj_hidden'        # 对象上：单对象眼睛开关（True = 用户手动关掉）
+
+
+def object_hidden(ob):
+    """对象自己的显隐开关（大纲对象行眼睛）。"""
+    if ob is None:
+        return False
+    return bool(ob.get(OBJ_HIDDEN, False))
+
+
+def set_object_hidden(ob, hidden):
+    """写对象的显隐开关，并立刻同步视图层。"""
+    if ob is None:
+        return
+    if hidden:
+        ob[OBJ_HIDDEN] = True
+    else:
+        try:
+            del ob[OBJ_HIDDEN]
+        except Exception:
+            pass
+    sync_object_visibility(ob)
+
+
 def desired_visible(ob, group_name=None):
     """【单一真相】该对象此刻应该可见吗？
 
     所有显隐写入都必须从这里推导，不允许各自拍脑袋。规则（全部满足才可见）：
       1. 不是轮廓（轮廓永远隐藏）
-      2. 所属分组可见（组眼睛；不属于分组时视为可见）
-      3. 视图模式允许该类型
+      2. 不在轮廓集合里（兜底：即使 hc_type 标记丢了也不能露出来）
+      3. 对象自己的眼睛开关没被关掉（大纲对象行）
+      4. 所属分组可见（组眼睛；不属于分组时视为可见）
+      5. 视图模式允许该类型
          BOTH  → 曲线和网格都可见
          MESH  → 只有网格可见
          CURVE → 只有曲线可见
-      4. 不在轮廓集合里（兜底：即使 hc_type 标记丢了也不能露出来）
+
+    注意：用户的 H 临时隐藏（hide_get）【不】参与这个判定 ——
+    那是视图层的临时状态，不属于插件的开关体系。
     """
     if ob is None:
         return False
@@ -368,6 +419,9 @@ def desired_visible(ob, group_name=None):
                 return False
         except Exception:
             pass
+
+    if object_hidden(ob):
+        return False
 
     gname = group_name if group_name is not None else group_of_object(ob)
     if gname and not group_visible(gname):
@@ -478,7 +532,11 @@ def apply_view_mode(mode):
 # ---------------------------------------------------------------- 一致性自检
 
 def is_hidden(ob):
-    """对象当前实际是否处于隐藏状态（三种状态任一为隐藏即算隐藏）。"""
+    """对象当前【用户实际】是否看不见（三种隐藏状态任一为隐藏即算）。
+
+    用途：大纲眼睛图标、对象行眼睛的点击判定 —— 用户按 H 临时隐藏后
+    图标应当显示为隐藏，点一下能显示出来。
+    """
     if ob is None:
         return True
     try:
@@ -490,20 +548,20 @@ def is_hidden(ob):
 
 
 def check_consistency():
-    """自检：插件管的每个对象，实际显隐是否等于 desired_visible()。
+    """自检：插件设的显隐开关，是否和 desired_visible() 的判定一致。
+
+    只比对【插件所有】的 hide_viewport / hide_render，不管 hide_get() ——
+    用户按 H 临时隐藏是合法操作，不该被算作插件状态错误。
 
     返回不一致记录列表 [{'name', 'kind', 'desired', 'actual', 'group'}]，
-    空列表 = 视图层和开关状态完全一致。
-
-    这是「保证视图层始终和我们的显隐开关状态一致」的可执行判据：
-    任何显隐写入后都可以调它来验证，不必靠肉眼比对大纲图标。
+    空列表 = 视图层和插件开关状态完全一致。
     """
     bad = []
     for g in group_collections():
         short = g.get(GROUP_TAG) or short_name(g)
         for ob in g.objects:
             want = desired_visible(ob, short)
-            actual = not is_hidden(ob)
+            actual = plugin_visible(ob)
             if want != actual:
                 bad.append({
                     'name': ob.name,
@@ -515,7 +573,7 @@ def check_consistency():
     pc = profiles_collection(create=False)
     if pc is not None:
         for ob in pc.objects:
-            if not is_hidden(ob):
+            if plugin_visible(ob):
                 bad.append({
                     'name': ob.name,
                     'kind': T_PROFILE,
@@ -527,17 +585,19 @@ def check_consistency():
 
 
 def resync_all():
-    """把场景里所有插件对象重算一遍显隐，并返回修正条数。
+    """把场景里所有插件对象的【插件显隐开关】重算一遍，返回修正条数。
 
-    用于：打开旧文件、快照恢复后、或用户手动搞乱显隐后一键归位。
+    不碰 hide_get()：用户按 H 做的临时隐藏保持原样（但插件判定为可见的
+    对象在 _set_visible(True) 时会被清掉临时隐藏 —— 这是刻意的，
+    否则点了「显示」还是看不见）。
     """
     n = 0
     for g in group_collections():
         short = g.get(GROUP_TAG) or short_name(g)
         for ob in g.objects:
-            before = not is_hidden(ob)
+            before = plugin_visible(ob)
             sync_object_visibility(ob, short)
-            if (not is_hidden(ob)) != before:
+            if plugin_visible(ob) != before:
                 n += 1
     hide_profiles()
     return n
