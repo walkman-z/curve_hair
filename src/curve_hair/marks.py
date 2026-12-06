@@ -1160,6 +1160,34 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         seam, sharp = get_marks(prof)
         prof2d = profile_points2d(prof)
 
+        # ---- 0) hide_viewport=True 时 Blender 会【跳过整个修改器栈】，
+        #     求值只能拿到原始曲线几何（实测：12 verts/11 polys → 4 verts/0 polys）。
+        #     插件隐藏对象走的就是 hide_viewport，而默认视图模式「只看网格」
+        #     恰好会隐藏所有曲线 —— 不临时打开就等于烘焙必失败。
+        #     hide_set()（用户按 H）不影响求值，只有 hide_viewport 会。
+        was_disabled = bool(src.hide_viewport)
+        if was_disabled:
+            src.hide_viewport = False
+            try:
+                bpy.context.view_layer.update()
+            except Exception:
+                pass
+        try:
+            res = self._bake_marked(context, src, prof, seam, sharp, prof2d)
+        except Exception:
+            # 失败：把临时打开的状态还原，别留下"本来隐藏的却显示着"
+            if was_disabled:
+                try:
+                    src.hide_viewport = True
+                except Exception:
+                    pass
+            raise
+        # 成功时【不还原】—— 烘焙的正常语义就是隐藏源曲线（见流程末尾），
+        # 如果这里还原成 False，源曲线就会和它的网格一起显示。
+        return res
+
+    def _bake_marked(self, context, src, prof, seam, sharp, prof2d):
+        """真正的烘焙流程（由 execute 调用，负责 hide_viewport 的开关）。"""
         # ---- 1) 取出"只有管型"的干净网格：临时关掉排在管型之后的修改器
         #     （镜像/实体化等）。这样顶点布局规整，索引法定列 100% 可信。
         _mods, tail, safe_tail = modifier_split(src)
@@ -1376,12 +1404,18 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         n_seam_final = sum(1 for e in me.edges if e.use_seam)
 
         # 原曲线：视口与渲染都隐藏
-        src.hide_set(True)
+        # v0.57.1：这里必须走【插件开关层】(hide_viewport)，不能用 hide_set()。
+        # hide_set 写的是用户层 hide_get，而 hair_sets.capture_user_hide 会把
+        # hide_get 的跃变当成「用户按了 H」，于是烘焙一次就把源曲线永久标记成
+        # hc_obj_hidden —— 之后切到「只看曲线」想编辑曲线时它还是隐藏的。
+        src.hide_viewport = True
         src.hide_render = True
 
         # 选中网格，接着编辑
         for ob in context.selected_objects:
             ob.select_set(False)
+        target.hide_viewport = False
+        target.hide_render = False
         target.hide_set(False)
         target.select_set(True)
         context.view_layer.objects.active = target
@@ -1477,7 +1511,13 @@ class CH_OT_bake_all_curves(bpy.types.Operator):
 
 
 def _bake_targets(HS):
-    """所有需要烘焙的发型曲线（插件管理分组内、非轮廓）。"""
+    """所有能被烘焙的发型曲线（插件管理分组内、非轮廓、有管体来源）。
+
+    只收「能生成实体管」的曲线：
+      · 有 Curve to Tube 修改器，或
+      · 曲线自带倒角（bevel_depth > 0 / bevel_object）
+    普通无倒角曲线烘焙出来只有线条没有面，算子会报错中止，所以先筛掉。
+    """
     try:
         out = []
         for g in HS.group_collections():
@@ -1486,11 +1526,34 @@ def _bake_targets(HS):
                     continue
                 if HS.object_type(ob) == HS.T_PROFILE:
                     continue
+                if not _can_bake(ob):
+                    continue
                 out.append(ob)
         out.sort(key=lambda o: o.name)
         return out
     except Exception:
         return []
+
+
+def _can_bake(ob):
+    """这条曲线能烘出实体管吗？"""
+    if ob is None or ob.type != 'CURVE':
+        return False
+    if c2t_modifier(ob) is not None:
+        return True
+    cu = ob.data
+    try:
+        if getattr(cu, 'bevel_mode', 'ROUND') == 'OBJECT':
+            if cu.bevel_object is not None:
+                return True
+        if cu.bevel_depth and cu.bevel_depth > 0:
+            return True
+        # 非 OBJECT 模式下的圆角倒角也看 bevel_depth
+        if getattr(cu, 'bevel_mode', '') == 'ROUND' and cu.bevel_depth > 0:
+            return True
+    except Exception:
+        pass
+    return False
 
 
 # ---------------------------------------------------------------- 菜单追加项

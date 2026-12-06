@@ -221,6 +221,71 @@ def main():
         check('重复烘焙不新增对象', n_after == n_before,
               f'{n_before} -> {n_after}')
 
+        # ============ 4) review 发现的问题（v0.57.1 回归）
+        P('\n--- review 回归')
+
+        # 4a) hide_viewport=True 时必须仍能求值出实体管
+        #     （Blender 会跳过隐藏对象的整个修改器栈）
+        HS.apply_view_mode('MESH')      # 曲线被插件隐藏
+        check('曲线当前 hide_viewport=True', hair1.hide_viewport is True,
+              str(hair1.hide_viewport))
+        bpy.ops.object.select_all(action='DESELECT')
+        hair1.select_set(True)
+        bpy.context.view_layer.objects.active = hair1
+        try:
+            r1 = bpy.ops.curve_hair.c2t_bake_marked('EXEC_DEFAULT')
+        except Exception as e:
+            r1 = None
+            P('  单条烘焙抛异常:', e)
+        check('隐藏状态下单条烘焙仍成功', r1 == {'FINISHED'}, str(r1))
+        m1b = bpy.data.objects.get(f'{hair1.name}_mesh')
+        check('隐藏状态下烘焙出实体网格',
+              m1b is not None and len(m1b.data.polygons) > 0,
+              f'polys={len(m1b.data.polygons) if m1b else "无对象"}')
+
+        # 4b) 烘焙不能把源曲线误标成「用户 H 隐藏」
+        #     （烘焙内部曾用 hide_set(True)，会被 capture_user_hide 捕获）
+        try:
+            hair1.hide_set(False)
+        except Exception:
+            pass
+        HS._last_hide_get.clear()
+        HS.capture_user_hide()
+        bpy.ops.object.select_all(action='DESELECT')
+        hair1.select_set(True)
+        bpy.context.view_layer.objects.active = hair1
+        try:
+            bpy.ops.curve_hair.c2t_bake_marked('EXEC_DEFAULT')
+        except Exception:
+            pass
+        HS.capture_user_hide()
+        check('烘焙不会给源曲线打「用户隐藏」标记',
+              hair1.get(HS.OBJ_HIDDEN) is None,
+              str(hair1.get(HS.OBJ_HIDDEN)))
+        HS.apply_view_mode('CURVE')
+        check('切到只看曲线时源曲线可显示（能继续编辑）',
+              hair1.visible_get() is True,
+              f'visible={hair1.visible_get()} '
+              f'hide_viewport={hair1.hide_viewport} '
+              f'hc_obj_hidden={hair1.get(HS.OBJ_HIDDEN)}')
+
+        # 4c) 无倒角的普通曲线不应进入烘焙目标（烘出来只有线条没面）
+        plain_c = bpy.data.curves.new('bulk.plain', 'CURVE')
+        plain_c.dimensions = '3D'
+        ps = plain_c.splines.new('POLY')
+        ps.points.add(1)
+        for i in range(2):
+            ps.points[i].co = (1, 0, i, 1)
+        plain_ob = bpy.data.objects.new('bulk.plain', plain_c)
+        sc.collection.objects.link(plain_ob)
+        HS.move_object_to_group(plain_ob, '烘焙组')
+        HS.tag_object(plain_ob, HS.T_CURVE, '烘焙组')
+        t2 = [o.name for o in HS_bake_targets(HS)]
+        check('无倒角曲线被排除出烘焙目标',
+              'bulk.plain' not in t2, str(t2))
+        check('可烘焙曲线仍在目标里',
+              hair1.name in t2, str(t2))
+
     HS.apply_view_mode('MESH')
     curve_hair.unregister()
 

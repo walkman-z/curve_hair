@@ -135,7 +135,11 @@ def main():
           f'{n_obj0} -> {len(bpy.data.objects)}')
 
     # ================= 4) 原曲线隐藏 =================
-    check('原曲线视口隐藏', src.hide_get() is True, f'hide_get={src.hide_get()}')
+    # v0.57.1：烘焙后用【插件开关层】hide_viewport 隐藏源曲线，不再写 hide_get。
+    # 原因：hide_get 是用户层，会被 capture_user_hide 当成"用户按了 H"，
+    # 导致源曲线被永久标记不显示，切回「只看曲线」也看不见。
+    check('原曲线视口隐藏', src.hide_viewport is True,
+          f'hide_viewport={src.hide_viewport}')
     check('原曲线渲染隐藏', src.hide_render is True, f'hide_render={src.hide_render}')
     check('网格对象可见', first.hide_get() is False)
 
@@ -191,7 +195,9 @@ def main():
     check('二次转换后缝合边落在 p0', seam_pts == {0}, str(sorted(seam_pts)))
 
     # 原曲线仍然隐藏
-    check('二次转换后原曲线仍隐藏', src.hide_get() is True and src.hide_render is True)
+    check('二次转换后原曲线仍隐藏',
+          src.hide_viewport is True and src.hide_render is True,
+          f'hide_viewport={src.hide_viewport} hide_render={src.hide_render}')
 
     # ================= 同一点同时标两类 =================
     MK.set_marks(prof, {0}, {0})          # 点 0 同时是缝合边和锐边
