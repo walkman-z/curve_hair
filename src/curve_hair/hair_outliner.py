@@ -230,9 +230,11 @@ class CH_OT_group_toggle_expand(bpy.types.Operator):
 
 
 class CH_OT_group_color(bpy.types.Operator):
-    """设置分组颜色"""
+    """设置分组颜色（会自动开启「分组着色」并切到实体/物体着色）"""
     bl_idname = 'curve_hair.group_color'
     bl_label = '分组颜色'
+    bl_description = ('设置这个分组的颜色。改完会自动开启「分组着色」：'
+                      '按颜色写入组内对象的显示色，并把实体模式切到「物体」')
     bl_options = {'REGISTER', 'UNDO'}
 
     group: bpy.props.StringProperty(default='')
@@ -610,6 +612,14 @@ def draw_outliner(layout, context):
         if op is not None:
             op.mode = k
 
+    # ---- 分组着色开关（v0.65.2：以前是个只有图标的按钮，用户找不到）
+    tint_on = HS.color_tint_enabled()
+    r = box.row(align=True)
+    _op(r, 'curve_hair.color_tint_toggle',
+        text='分组着色：开' if tint_on else '分组着色：关',
+        icon='CHECKBOX_HLT' if tint_on else 'CHECKBOX_DEHLT',
+        depress=tint_on)
+
     # ---- 工具条
     row = layout.row(align=True)
     row.operator('curve_hair.create_initial_hair', text='初始化样条',
@@ -617,9 +627,6 @@ def draw_outliner(layout, context):
     row.operator('curve_hair.group_add', text='新建分组', icon='ADD')
     row.operator('curve_hair.move_to_profiles', text='', icon='MOD_CURVE')
     row.operator('curve_hair.bake_all_curves', text='', icon='MOD_MESHDEFORM')
-    tint_on = HS.color_tint_enabled()
-    _op(row, 'curve_hair.color_tint_toggle', text='',
-        icon='COLOR', depress=tint_on)
     # v0.52.0：去掉「收纳选中」按钮 —— 收纳统一走组行的收纳图标
     # （选中对象后点目标分组行右侧的 IMPORT 图标）
 

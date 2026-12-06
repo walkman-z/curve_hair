@@ -185,8 +185,75 @@ def main():
     check('还原后用户对象仍不受影响',
           col_of(user_ob) == user_col_before, str(col_of(user_ob)))
 
+    # ============ 10) v0.65.2：开关必须在视图区且带文字（用户找不到的回归）
+    P('--- 10) UI 可见性')
+    from curve_hair import hair_outliner as HO
+
+    class _Op2:
+        def __setattr__(self, k, v):
+            object.__setattr__(self, k, v)
+
+    class _L2:
+        def __init__(self, rec=None):
+            self.rec = rec if rec is not None else []
+
+        def row(self, align=False):
+            return _L2(self.rec)
+
+        def column(self, align=False):
+            return _L2(self.rec)
+
+        def box(self):
+            return _L2(self.rec)
+
+        def separator(self):
+            pass
+
+        def label(self, text='', icon='NONE'):
+            self.rec.append(('label', text, icon))
+
+        def operator(self, idname, **kw):
+            self.rec.append(('op', idname, kw.get('text', ''),
+                             kw.get('icon', ''), kw.get('depress', False)))
+            return _Op2()
+
+        def prop(self, *a, **k):
+            pass
+
+    class _C2:
+        def __init__(self, scene):
+            self.scene = scene
+
     HS.set_color_tint(False)
+    rec = _L2()
+    HO.draw_outliner(rec, _C2(sc))
+    tint_ops = [r for r in rec.rec
+                if r[0] == 'op' and 'color_tint_toggle' in r[1]]
+    check('着色开关存在', len(tint_ops) == 1, str(len(tint_ops)))
+    if tint_ops:
+        t = tint_ops[0]
+        check('开关有文字（不是纯图标）', bool(t[2]), repr(t[2]))
+        check('关闭时文字显示「关」', '关' in t[2], repr(t[2]))
+        check('关闭时用未勾选图标', t[3] == 'CHECKBOX_DEHLT', t[3])
+
+    # 开启后应显示「开」且勾选
+    HS.set_color_tint(True)
+    rec2 = _L2()
+    HO.draw_outliner(rec2, _C2(sc))
+    tint_ops2 = [r for r in rec2.rec
+                 if r[0] == 'op' and 'color_tint_toggle' in r[1]]
+    if tint_ops2:
+        t2 = tint_ops2[0]
+        check('开启时文字显示「开」', '开' in t2[2], repr(t2[2]))
+        check('开启时用勾选图标', t3ok(t2[3]), t2[3])
+        check('开启时按钮高亮', t2[4] is True, str(t2[4]))
+    HS.set_color_tint(False)
+
     curve_hair.unregister()
+
+
+def t3ok(icon):
+    return icon == 'CHECKBOX_HLT'
 
 
 try:
