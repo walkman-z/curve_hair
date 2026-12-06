@@ -22,6 +22,8 @@ import os
 import bpy
 
 REF_ROOT_NAME = 'REF'
+REF_DIR_KEY = 'hc_ref_dir'         # scene：上次选的参考图文件夹
+REF_HEIGHT_KEY = 'hc_ref_height'   # scene：上次填的身高
 REF_COLL_NAME = '三视图'
 CENTER_NAME = 'refcenter'
 PLANE_HALF_WIDTH = 0.1367      # 参照文件里 1.61m 平面的半宽
@@ -104,6 +106,11 @@ def _make_ref_empty(name, col, parent, location, rot_z, image):
     if image is not None:
         ob.data = image          # ImageEmpty：直接挂 Image 数据块
     ob.empty_image_offset = (-0.5, -0.5)     # 图片中心对齐空物体原点
+    # 只从正面可见（数据 > 侧 > 前），背面看不到
+    ob.empty_image_side = 'FRONT'
+    # 只在正交视图显示（数据 > 显示于：勾正交、不勾透视）
+    ob.show_empty_image_orthographic = True
+    ob.show_empty_image_perspective = False
     ob.parent = parent
     ob.location = location
     # 先绕 X 轴立起来，再绕 Z 轴转向原点
@@ -214,25 +221,15 @@ class CH_OT_ref_import(bpy.types.Operator):
                       '父级空物体、参考图、以及身高参考平面。'
                       'front.png 必须有；side.png / back.png 可以没有')
 
-    directory: bpy.props.StringProperty(subtype='DIR_PATH')
-    height: bpy.props.FloatProperty(
-        name='身高(m)', default=1.60, min=0.3, max=3.0, precision=2)
-
-    def invoke(self, context, event):
-        context.window_manager.fileselect_add(self)
-        return {'RUNNING_MODAL'}
-
-    def draw(self, context):
-        layout = self.layout
-        layout.prop(self, 'height')
-
     def execute(self, context):
-        folder = self.directory
+        sc = context.scene
+        folder = sc.get(REF_DIR_KEY, '')
+        height = float(sc.get(REF_HEIGHT_KEY, 1.60))
         if not folder:
-            self.report({'WARNING'}, '没有选择文件夹')
+            self.report({'WARNING'}, '先在面板里选择参考图文件夹')
             return {'CANCELLED'}
         try:
-            r = create_reference_setup(folder, self.height)
+            r = create_reference_setup(folder, height)
         except Exception as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
@@ -256,6 +253,28 @@ class CH_OT_ref_import(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class CH_OT_ref_pick_dir(bpy.types.Operator):
+    """选择参考图文件夹"""
+    bl_idname = 'curve_hair.ref_pick_dir'
+    bl_label = '选择参考图文件夹'
+    bl_description = '选择包含 front.png / side.png / back.png 的文件夹'
+
+    directory: bpy.props.StringProperty(subtype='DIR_PATH')
+
+    def invoke(self, context, event):
+        self.directory = context.scene.get(REF_DIR_KEY, '')
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        context.scene[REF_DIR_KEY] = self.directory
+        try:
+            context.area.tag_redraw()
+        except Exception:
+            pass
+        return {'FINISHED'}
+
+
 class CH_PT_reference(bpy.types.Panel):
     """参考图：三视图 + 身高参考"""
     bl_idname = 'CH_PT_reference'
@@ -267,22 +286,54 @@ class CH_PT_reference(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        col = layout.column(align=True)
+        sc = context.scene
 
-        # 现状：显示是否已有一套
-        info = reference_setup_info()
-        if info:
-            box = layout.box()
-            box.label(text=f'已有：{info["collection"]}', icon='INFO')
-            box.label(text=f'  身高参考：{info["plane"] or "无"}')
-            box.label(text='  （再导入会新建一套，互不干扰）')
+        # ---- 输入：参考图文件夹 + 身高
+        box = layout.box()
+        box.label(text='参考图文件夹', icon='FILE_FOLDER')
+        row = box.row(align=True)
+        row.prop(sc, f'["{REF_DIR_KEY}"]', text='', icon='FILE_FOLDER')
+        row.operator('curve_hair.ref_pick_dir', text='选择', icon='VIEWZOOM')
+
+        box.separator()
+        box.label(text='身高参考', icon='CON_SIZELIMIT')
+        box.prop(sc, f'["{REF_HEIGHT_KEY}"]', text='身高 (m)')
+
+        # 提示：三张图的要求
+        folder = sc.get(REF_DIR_KEY, '')
+        if folder:
+            found, missing = find_three_images(folder)
+            if 'front' not in found:
+                warn = box.row()
+                warn.alert = True
+                warn.label(text='缺少 front.png（必须有）', icon='ERROR')
+            miss = [m for m in ('side', 'back') if m not in found]
+            if miss:
+                box.label(text=f'缺少 {", ".join(x + ".png" for x in miss)}'
+                               f'（可缺，会建空骨架）', icon='INFO')
+            else:
+                box.label(text='三张图都找到了', icon='CHECKMARK')
         else:
-            box = layout.box()
-            box.label(text='还没有参考图设置', icon='INFO')
+            box.label(text='还没选文件夹', icon='INFO')
 
-        op = layout.operator('curve_hair.ref_import', text='导入参考图',
-                             icon='IMAGE_DATA')
-        op.height = 1.60
+        # ---- 执行
+        layout.separator()
+        row = layout.row(align=True)
+        op = row.operator('curve_hair.ref_import', text='导入参考图',
+                          icon='IMAGE_DATA')
+        if not folder:
+            row.enabled = False
+
+        # ---- 现状
+        info = reference_setup_info()
+        layout.separator()
+        if info:
+            box2 = layout.box()
+            box2.label(text=f'已有：{info["collection"]}', icon='INFO')
+            box2.label(text=f'  身高参考：{info["plane"] or "无"}')
+            box2.label(text='  （再导入会新建一套，互不干扰）')
+        else:
+            layout.label(text='还没有参考图设置', icon='INFO')
 
 
 def reference_setup_info():
@@ -303,14 +354,28 @@ def reference_setup_info():
             'objects': [o.name for o in col.objects]}
 
 
-classes = (CH_OT_ref_import, CH_PT_reference)
+classes = (CH_OT_ref_import, CH_OT_ref_pick_dir, CH_PT_reference)
+
+
+_PROPS_READY = False
 
 
 def register():
+    global _PROPS_READY
     for c in classes:
         bpy.utils.register_class(c)
+    sc = bpy.types.Scene
+    if not _PROPS_READY:
+        setattr(sc, REF_DIR_KEY, bpy.props.StringProperty(
+            name='参考图文件夹', subtype='DIR_PATH', default=''))
+        setattr(sc, REF_HEIGHT_KEY, bpy.props.FloatProperty(
+            name='身高 (m)', default=1.60, min=0.3, max=3.0, precision=2))
+        _PROPS_READY = True
 
 
 def unregister():
+    global _PROPS_READY
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
+    # 热重载时保留 Scene 属性（删除它们会让面板报错，且下次注册会重建）
+    # 只有真正禁用插件时才清 —— 这里保守保留。

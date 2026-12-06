@@ -256,6 +256,44 @@ def main():
         check('概况含身高平面', info['plane'] in ('1.64m', '1.5m'),
               str(info['plane']))
 
+    # ============ 11) v0.66.2：显示设置 + Scene 输入属性
+    P('--- 11) 正面可见 / 只正交 / 面板输入')
+    for nm in ('frontref', 'backref', 'sideref'):
+        obs = [o for o in r['collection'].objects if o.name.startswith(nm)]
+        if not obs:
+            continue
+        ob = obs[0]
+        check(f'{nm} 只显示正面', ob.empty_image_side == 'FRONT',
+              ob.empty_image_side)
+        check(f'{nm} 勾选正交显示', ob.show_empty_image_orthographic is True)
+        check(f'{nm} 不勾透视显示', ob.show_empty_image_perspective is False)
+
+    check('Scene 有参考图目录属性',
+          hasattr(bpy.types.Scene, RF.REF_DIR_KEY), RF.REF_DIR_KEY)
+    check('Scene 有身高属性',
+          hasattr(bpy.types.Scene, RF.REF_HEIGHT_KEY), RF.REF_HEIGHT_KEY)
+
+    # 走 Scene 属性 + 算子（模拟面板点击流程）
+    sc[RF.REF_DIR_KEY] = tmp
+    sc[RF.REF_HEIGHT_KEY] = 1.72
+    res = bpy.ops.curve_hair.ref_import('EXEC_DEFAULT')
+    check('通过 Scene 属性调用算子成功', res == {'FINISHED'}, str(res))
+    pl2 = bpy.data.objects.get('1.72m')
+    check('按输入身高生成平面', pl2 is not None,
+          pl2.name if pl2 else None)
+    if pl2:
+        zs = [v.co.z for v in pl2.data.vertices]
+        check('平面顶部 = 输入的 1.72',
+              abs(max(zs) - 1.72) < 1e-5, f'{max(zs):.4f}')
+        check('平面高 1cm',
+              abs((max(zs) - min(zs)) - RF.HEIGHT_BAND) < 1e-6,
+              f'{max(zs) - min(zs):.4f}')
+
+    # 没选文件夹时算子应拒绝
+    sc[RF.REF_DIR_KEY] = ''
+    res2 = bpy.ops.curve_hair.ref_import('EXEC_DEFAULT')
+    check('没选文件夹时拒绝执行', res2 == {'CANCELLED'}, str(res2))
+
     curve_hair.unregister()
 
 
