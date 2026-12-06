@@ -303,32 +303,36 @@ def move_object_to_profiles(ob):
 
 # ---------------------------------------------------------------- 显示控制
 
-def _set_visible(ob, on, render=True):
+def _set_visible(ob, on, render=True, temp=None):
     """对象级显隐。
 
-    v0.55.1：【所有权划分】—— 这是 H / Alt+H 能正常工作的前提：
-      · hide_viewport / hide_render 归【插件】所有
+    v0.56.0：【以用户为准】。三层状态各归各的：
+      · hide_viewport / hide_render —— 【插件开关】层
         （组眼睛、视图模式、收纳同步只写这两项）
-      · hide_get() 归【用户】所有
-        —— 3D 视图 H（object.hide_view_set）只写它
-        —— Alt+H（object.hide_view_clear）只清全场景的它
-        —— 插件【隐藏】时不碰它，用户的临时隐藏状态得以保留
-        —— 插件【显示】时必须清掉它，否则用户按过 H 的对象点「显示」不出现
-           （v0.53.0 修的就是这个：只设 hide_viewport=False 时 visible_get 仍 False）
+      · hide_get() —— 【用户】层
+        3D 视图 H（object.hide_view_set）写它
+        Alt+H（object.hide_view_clear）清它
+      · temp 参数决定本函数要不要碰用户层：
+        temp=None  → 【不碰】（默认，所有批量操作走这条）
+        temp=True  → 一并显示（清 hide_get）
+        temp=False → 一并隐藏（置 hide_get）
+
+    为什么批量操作不碰用户层：
+      用户按 H 把某个对象藏起来，是用户的决定。之后切组眼睛、切视图模式
+      都不该把它变回来 —— 否则「插件操作会覆盖我的 H」。
+      想恢复就按 Alt+H（Blender 原生行为，全部显示）。
 
     实测（Blender 5.2 / GUI）：
-        H        → hide_get=True，hide_viewport 不变
-        Alt+H    → 全场景 hide_get=False，hide_viewport 不变
-        所以插件隐藏的对象 Alt+H 后依然隐藏（hide_viewport 还压着），不会被复活。
+      H     → hide_get=True，hide_viewport 不变
+      Alt+H → 全场景 hide_get=False，hide_viewport 不变
     """
     try:
         ob.hide_viewport = not on
     except Exception:
         pass
-    if on:
-        # 只在「显示」时清用户的临时隐藏；隐藏时保留，交给 H/Alt+H 自己管
+    if temp is not None:
         try:
-            ob.hide_set(False)
+            ob.hide_set(not temp)
         except Exception:
             pass
     if render:
@@ -375,7 +379,13 @@ def object_hidden(ob):
 
 
 def set_object_hidden(ob, hidden):
-    """写对象的显隐开关，并立刻同步视图层。"""
+    """写对象的显隐开关，并立刻同步视图层。
+
+    这是【用户显式操作】的入口（大纲对象行眼睛 / 捕获到的 H / Alt+H），
+    所以会一并把用户的临时隐藏层对齐：隐藏时置上、显示时清掉。
+    内部批量操作（组眼睛、视图模式）不走这里，用 sync_object_visibility，
+    不会碰用户层。
+    """
     if ob is None:
         return
     if hidden:
@@ -385,7 +395,27 @@ def set_object_hidden(ob, hidden):
             del ob[OBJ_HIDDEN]
         except Exception:
             pass
-    sync_object_visibility(ob)
+    sync_object_visibility(ob, explicit=True)
+
+
+def sync_object_visibility(ob, group_name=None, explicit=False):
+    """把对象的实际显隐对齐到 desired_visible() 的判定。
+
+    explicit=True 表示这是用户的显式指令：把 hide_get 也一起对齐。
+    explicit=False（默认）只写插件开关层（hide_viewport/hide_render），
+    保留用户按 H 的临时隐藏。
+    """
+    if ob is None:
+        return
+    want = desired_visible(ob, group_name)
+    _set_visible(ob, want, temp=want if explicit else None)
+    # 自己改过 hide_get（explicit 模式）就必须更新捕获快照，
+    # 否则下一轮 capture_user_hide 会把这次改动当成用户操作。
+    if explicit:
+        try:
+            _last_hide_get[ob.name] = bool(ob.hide_get())
+        except Exception:
+            pass
 
 
 def desired_visible(ob, group_name=None):
@@ -433,18 +463,6 @@ def desired_visible(ob, group_name=None):
     if mode == 'CURVE':
         return kind == T_CURVE
     return True
-
-
-def sync_object_visibility(ob, group_name=None):
-    """把对象的实际显隐对齐到 desired_visible() 的判定。
-
-    收纳进来的对象必须立刻跟随现有状态，否则会出现：
-      - 分组是隐藏的，但新收进来的对象还显示着
-      - 切到「只看网格」了，新收进来的曲线还显示着
-    """
-    if ob is None:
-        return
-    _set_visible(ob, desired_visible(ob, group_name))
 
 
 def set_group_visible(group_name, on):
@@ -587,9 +605,8 @@ def check_consistency():
 def resync_all():
     """把场景里所有插件对象的【插件显隐开关】重算一遍，返回修正条数。
 
-    不碰 hide_get()：用户按 H 做的临时隐藏保持原样（但插件判定为可见的
-    对象在 _set_visible(True) 时会被清掉临时隐藏 —— 这是刻意的，
-    否则点了「显示」还是看不见）。
+    v0.56.0：不再清用户的 hide_get —— 用户按 H 的临时隐藏会保留（并已被
+    capture_user_hide 并入 hc_obj_hidden）。这里只重算插件开关层。
     """
     n = 0
     for g in group_collections():
@@ -723,10 +740,125 @@ def migrate_selected(context, group_name):
     return results
 
 
+# ------------------------------------------------------ 用户 H / Alt+H 捕获
+#
+# 设计（v0.56.0，按用户要求「以用户为准」）：
+#   用户在 3D 视图按 H 隐藏对象，Blender 只写 hide_get()。我们把这个结果
+#   【并入插件开关】hc_obj_hidden —— 即「用户不想看它」。之后切组眼睛、
+#   切视图模式，对象都保持不显示，不会被插件的批量操作冲掉。
+#   按 Alt+H 时 hide_get 被全场景清掉，同样并入：开关打开、恢复显示。
+#
+# 为什么用 depsgraph 观察而不是拦截 keymap：
+#   · --background 下 keymap 是空的，无法可靠测试
+#   · 覆盖原生 H 会和用户自定义快捷键冲突
+#   而 hide_get 只有用户操作会写（插件批量操作只碰 hide_viewport/hide_render，
+#   实测两层完全隔离），所以观察它不会误伤插件的自身操作。
+
+_last_hide_get = {}         # 对象名 → 上一轮 hide_get()
+
+
+def _pending_objs():
+    """所有可能被用户 H 的插件对象。
+
+    包含两层：
+      · 分组集合里的对象（正常收纳过的）
+      · 根集合里还没分组的、但带插件标记的对象（刚创建/待收纳）
+    绝不包含用户的其它对象 —— 只认插件自己的标记。
+    """
+    out = []
+    seen = set()
+    for g in group_collections():
+        for ob in g.objects:
+            if ob.name not in seen:
+                seen.add(ob.name)
+                out.append(ob)
+    root = root_collection(create=False)
+    if root is not None:
+        for ob in root.objects:
+            if ob.name in seen:
+                continue
+            if ob.get(TYPE_TAG) or ob.get('hc_baked_from') or ob.get('hc_haircurve'):
+                seen.add(ob.name)
+                out.append(ob)
+    return out
+
+
+def capture_user_hide():
+    """把用户 H / Alt+H 造成的变化并入插件开关。
+
+    返回本次被捕获（状态有变）的对象名列表。
+
+    规则（只看用户层 hide_get）：
+      · hide_get = True  → hc_obj_hidden = True（用户不想看它）
+      · hide_get = False → 清 hc_obj_hidden（用户要它回来）
+
+    首次见到某对象时也按上述规则【采纳】当前状态 —— 否则「先按 H 再触发
+    捕获」的时序会漏掉，打开旧文件里已被 H 的对象也接不上。
+    只处理插件管的非轮廓对象；轮廓本来就永久隐藏，不参与。
+    """
+    global _last_hide_get
+    changed = []
+    for ob in _pending_objs():
+        if object_type(ob) == T_PROFILE:
+            continue
+        try:
+            cur = bool(ob.hide_get())
+        except Exception:
+            continue
+        prev = _last_hide_get.get(ob.name)
+        if prev is not None and cur == prev:
+            continue
+        _last_hide_get[ob.name] = cur
+
+        has_flag = bool(ob.get(OBJ_HIDDEN, False))
+        if cur and not has_flag:
+            # 用户按 H：标记为插件不显示，并把插件开关层也对齐
+            # （只写标记不够 —— desired_visible 变了但视图层还没变，
+            #   自检会报不一致；这里同步一次但不碰 hide_get，它已是 True）
+            ob[OBJ_HIDDEN] = True
+            sync_object_visibility(ob)
+            changed.append(ob.name)
+        elif (not cur) and has_flag:
+            # 用户 Alt+H：清掉开关，回到 desired 判定的显示状态
+            try:
+                del ob[OBJ_HIDDEN]
+            except Exception:
+                pass
+            sync_object_visibility(ob, explicit=True)
+            changed.append(ob.name)
+    return changed
+
+
+def prime_user_hide():
+    """记录当前 hide_get 快照（不产生任何动作）。
+
+    在插件批量操作前后调用，避免把插件自己造成的状态变化当成用户 H。
+    （插件操作不写 hide_get，理论上不会误判；这里作为额外保险。）
+    """
+    global _last_hide_get
+    _last_hide_get = {}
+    for ob in _pending_objs():
+        try:
+            _last_hide_get[ob.name] = bool(ob.hide_get())
+        except Exception:
+            pass
+
+
+def on_depsgraph_update(scene, depsgraph):
+    """depsgraph 回调：捕获用户 H / Alt+H。"""
+    try:
+        capture_user_hide()
+    except Exception:
+        pass
+
+
 def register():
-    """本模块只有工具函数，没有需要注册的类。"""
-    pass
+    if on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(on_depsgraph_update)
 
 
 def unregister():
-    pass
+    global _last_hide_get
+    if on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(on_depsgraph_update)
+    _last_hide_get = {}

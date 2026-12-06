@@ -1,3 +1,41 @@
+## [0.56.0] - 2026-12-06
+
+### 变更（按用户要求：以用户为准）
+用户按 H 隐藏插件管理的对象时，这个意图应当被**并入插件开关**，
+之后任何插件操作都不得把它变回来。
+
+- 新增 `capture_user_hide()`（挂在 `depsgraph_update_post`）：
+  观察用户层 `hide_get()` 的跃变，并入插件开关 `hc_obj_hidden`
+  - `hide_get()` 变 True → `hc_obj_hidden = True`（用户不想看它）
+  - `hide_get()` 变 False（Alt+H）→ 清掉 `hc_obj_hidden`
+  - 首次见到对象时也按当前状态采纳，避免时序漏判、旧文件接不上
+- `_set_visible()` 增加 `temp` 参数，明确区分两层：
+  - 批量操作（组眼睛、视图模式、收纳同步）`temp=None` —— **不碰用户层**
+  - 用户显式操作（大纲眼睛、Alt+H 捕获）`temp=want` —— 一并写 `hide_get`
+- **去掉「插件显示时清掉 hide_get」的旧行为** —— 那会覆盖用户的 H，
+  与「以用户为准」冲突
+- `sync_object_visibility(explicit=False)` 默认为批量语义，不碰用户层；
+  `set_object_hidden()` 走 `explicit=True`
+- 插件自己改过 `hide_get` 时同步更新捕获快照，避免下一轮误判成用户操作
+
+### 修复
+- 捕获只对**插件管的**对象生效：分组集合内的对象 + 根集合里带插件标记
+  的待收纳对象；用户的其它对象一律不碰
+- H 捕获后同时同步插件开关层，否则 `desired_visible` 变了但视图层没变，
+  一致性自检会报不一致
+
+### 测试
+- `tools/test_h_alt_h.py` 重写为 18 条（`--background` 可跑）：
+  H 被捕获为开关、切遍视图模式/组眼睛/resync 都不冲掉 H、
+  Alt+H 清开关、插件隐藏不被 Alt+H 复活、大纲眼睛与 H 同一开关、
+  曲线同样适用、散落对象不被误捕获
+- `test_hair_sets.py` 129 条
+
+### 说明
+H / Alt+H 的按键路径在 `--background` 下无法测（Blender 后台不加载 keymap），
+因此实现不依赖拦截按键，而是观察状态变化 —— 这样既不用覆盖原生快捷键，
+也能在后台测试。实测确认 `hide_viewport` 的读写不污染 `hide_get`。
+
 ## [0.55.1] - 2026-12-06
 
 ### 修复（H / Alt+H 交互）

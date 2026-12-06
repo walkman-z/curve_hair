@@ -399,11 +399,9 @@ def _draw_object_row(layout, context, ob, group_name, changed=frozenset()):
 
     相对最新快照有变动的对象，名字后面标一个 ● 提示。
 
-    v0.55.0：眼睛图标反映的是【对象开关 + 它在当前组/视图模式下是否该显示】
-    的综合判定（desired_visible），不是裸的 hide_viewport。
-    这样「只看网格」时组里的曲线眼睛是关的，和视口里一致。
-    另外用户按 H 临时隐藏（hide_get）时追加 (H) 后缀提示 —— 那是临时状态，
-    不参与开关判定，Alt+H 可恢复。
+    v0.56.0：用户按 H 的结果会被 capture_user_hide 并入 hc_obj_hidden，
+    所以眼睛图标直接反映 desired_visible() 即可 —— H 和对象行眼睛
+    现在是同一个开关，不会再出现「视口里看不见但眼睛显示可见」。
     """
     row = layout.row(align=True)
     row.label(text='', icon='BLANK1')       # 缩进
@@ -411,27 +409,20 @@ def _draw_object_row(layout, context, ob, group_name, changed=frozenset()):
     icon = {'curve': 'CURVE_DATA', 'mesh': 'MESH_DATA',
             'profile': 'MOD_CURVE'}.get(kind, 'OBJECT_DATA')
 
-    want = HS.desired_visible(ob, group_name)     # 开关体系判定
-    tmp_hidden = ob.hide_get() and not ob.hide_viewport   # 仅 H 临时隐藏
-    effective = want and not ob.hide_get()                # 用户此刻真看得见吗
-
+    want = HS.desired_visible(ob, group_name)   # 插件开关判定（含 H 捕获）
     is_changed = ob.name in changed
     if is_changed:
         icon = 'GREASEPENCIL'               # 有改动：用不同图标
 
     sub = row.row(align=True)
     sub.alignment = 'LEFT'
-    sub.active = effective
-    label = ob.name
-    if is_changed:
-        label += '  ●'
-    if tmp_hidden:
-        label += '  (H)'                    # 提示：被 H 临时隐藏，Alt+H 恢复
+    sub.active = want
+    label = ob.name + ('  ●' if is_changed else '')
     op = sub.operator('curve_hair.select_object', text=label, icon=icon,
                       emboss=False)
     op.name = ob.name
 
-    # 眼睛：反映【开关】状态（want），不是临时状态
+    # 眼睛：和 desired_visible 同源
     op = row.operator('curve_hair.object_toggle_visible', text='',
                       icon='HIDE_OFF' if want else 'HIDE_ON', emboss=False)
     op.name = ob.name
@@ -463,13 +454,8 @@ class CH_OT_select_object(bpy.types.Operator):
 class CH_OT_object_toggle_visible(bpy.types.Operator):
     """切换单个对象的显隐（对象级开关）
 
-    v0.55.0：这是对象自己的显隐开关（存 hc_obj_hidden），参与
-    desired_visible() 判定 —— 不是一次性覆盖实际状态。这样切换组眼睛/
-    视图模式时它会被正确保留，视图层和开关状态也始终对得上。
-
-    与 H 键的区别：
-      · 这个开关是持久的、属于插件开关体系
-      · H 键写 hide_get()（临时），不受插件管，Alt+H 可清
+    v0.56.0：和 3D 视图的 H / Alt+H 是同一个开关 —— 都落到 hc_obj_hidden。
+    H 键的结果由 hair_sets.capture_user_hide 捕获并入。
     """
     bl_idname = 'curve_hair.object_toggle_visible'
     bl_label = '切换对象显隐'
@@ -481,8 +467,7 @@ class CH_OT_object_toggle_visible(bpy.types.Operator):
         ob = bpy.data.objects.get(self.name)
         if ob is None:
             return {'CANCELLED'}
-        # 当前有效可见 → 关掉；当前不可见 → 打开
-        HS.set_object_hidden(ob, not HS.is_hidden(ob))
+        HS.set_object_hidden(ob, HS.desired_visible(ob))
         return {'FINISHED'}
 
 

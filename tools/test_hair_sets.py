@@ -415,15 +415,26 @@ def main():
     check('网格处于临时隐藏', m8.hide_get() is True)
     check('hide_viewport 仍是 False', m8.hide_viewport is False)
 
-    # 切「只看网格」
+    # v0.56.0：用户按 H 会被捕获并入插件开关（hc_obj_hidden）
+    HS.capture_user_hide()
+    check('H 已被捕获为插件不显示标记',
+          bool(m8.get(HS.OBJ_HIDDEN, False)) is True,
+          str(m8.get(HS.OBJ_HIDDEN)))
     HS.apply_view_mode('MESH')
     P(f'只看网格后: hide_viewport={m8.hide_viewport} '
       f'hide_get={m8.hide_get()} visible_get={m8.visible_get()}')
-    check('临时隐藏已清除', m8.hide_get() is False)
-    check('网格真的可见', m8.visible_get() is True)
+    # 以用户为准：用户 H 过的对象，切视图模式也不该被点亮
+    check('H 过的对象切视图模式仍不显示', m8.visible_get() is False,
+          f'visible={m8.visible_get()} hc_obj_hidden={m8.get(HS.OBJ_HIDDEN)}')
     check('曲线已隐藏', c8.hide_viewport is True)
 
-    # 反向：切回全部，被临时隐藏过的也应显示
+    # 用例想显示它：点大纲眼睛（等价 Alt+H）→ 开关打开，恢复可见
+    HS.set_object_hidden(m8, False)
+    HS.apply_view_mode('MESH')
+    check('显式打开后网格可见', m8.visible_get() is True,
+          f'visible={m8.visible_get()} hide_get={m8.hide_get()}')
+
+    # 切回全部后仍可见（开关是持久的，不会被视图模式冲掉）
     HS.apply_view_mode('BOTH')
     check('切回全部后网格仍可见', m8.visible_get() is True)
     check('切回全部后曲线可见', c8.visible_get() is True)
@@ -565,11 +576,21 @@ def main():
     check('全部模式下收纳的曲线立刻显示', ce.hide_viewport is False,
           str(ce.hide_viewport))
 
-    # ---- f) 临时隐藏过的对象收纳后，按当前状态重置
+    # ---- f) 已收纳的对象被用户 H 后，切模式也不该被点亮（以用户为准）
     cf = _mk_curve('sync.f')
-    cf.hide_set(True)
     HS.move_object_to_group(cf, '同步测试组')
-    check('临时隐藏过的对象收纳后按状态显示',
+    cf.hide_set(True)               # 收纳后用户按 H
+    HS.capture_user_hide()
+    check('H 过的对象收纳后仍不显示（以用户为准）',
+          bool(cf.get(HS.OBJ_HIDDEN, False)) is True,
+          f'hc_obj_hidden={cf.get(HS.OBJ_HIDDEN)} '
+          f'hide_viewport={cf.hide_viewport}')
+    HS.apply_view_mode('BOTH')
+    check('切视图模式不会点亮 H 过的对象', cf.visible_get() is False,
+          f'visible={cf.visible_get()}')
+    # 显式打开后应当真的可见
+    HS.set_object_hidden(cf, False)
+    check('显式打开后可见',
           cf.hide_get() is False and cf.hide_viewport is False,
           f'hide_get={cf.hide_get()} hide_viewport={cf.hide_viewport}')
 

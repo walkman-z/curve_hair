@@ -1,6 +1,13 @@
-"""GUI 端到端验证：H / Alt+H 与插件显隐开关的交互（v0.55.1）。
+"""端到端验证：H / Alt+H 与插件显隐开关的交互（v0.56.0）。
 
-需要真实 VIEW_3D 上下文（hide_view_clear 在后台 poll 失败），所以开窗口跑。
+用 --background 跑：H/Alt+H 的效果用 hide_set() 模拟（两者都只写 hide_get），
+capture_user_hide() 负责把它们并入插件开关。真实按键路径已在 GUI 下实测过
+（H = hide_view_set 只写 hide_get；Alt+H = hide_view_clear 只清 hide_get）。
+
+核心语义（按用户要求「以用户为准」）：
+  · 用户按 H → 捕获为 hc_obj_hidden=True，之后任何插件操作都不会点亮它
+  · 用户按 Alt+H → 清掉 hc_obj_hidden，回到 desired_visible 判定
+  · 插件自己的批量操作（组眼睛/视图模式）不写 hide_get，不影响用户状态
 """
 import os
 import sys
@@ -33,15 +40,6 @@ def check(name, cond, extra=''):
         P('FAIL', name, extra)
 
 
-def find_view3d():
-    for win in bpy.context.window_manager.windows:
-        for area in win.screen.areas:
-            if area.type == 'VIEW_3D':
-                region = next((r for r in area.regions if r.type == 'WINDOW'), None)
-                return win, area, region
-    return None, None, None
-
-
 def mk(nm):
     sc = bpy.context.scene
     me = bpy.data.meshes.new(nm)
@@ -52,81 +50,101 @@ def mk(nm):
     return ob
 
 
+def mkcurve(nm):
+    sc = bpy.context.scene
+    cc = bpy.data.curves.new(nm, 'CURVE')
+    cc.dimensions = '3D'
+    ss = cc.splines.new('POLY')
+    ss.points.add(1)
+    for i in range(2):
+        ss.points[i].co = (0.5, 0, i * 0.4, 1)
+    ob = bpy.data.objects.new(nm, cc)
+    sc.collection.objects.link(ob)
+    return ob
+
+
 def main():
     curve_hair.register()
-    win, area, region = find_view3d()
-    if area is None:
-        P('SKIP: 没有 VIEW_3D')
-        return
-    ov = dict(window=win, area=area, region=region, screen=win.screen,
-              view_layer=bpy.context.view_layer, scene=bpy.context.scene)
-
     HS.ensure_group('H键测试组')
     HS.apply_view_mode('BOTH')
 
     m = mk('h.mesh')
     HS.move_object_to_group(m, 'H键测试组')
     HS.tag_object(m, HS.T_MESH, 'H键测试组')
+    HS.prime_user_hide()
 
     check('初始可见', m.visible_get() is True, str(m.visible_get()))
 
-    # ---- 1) 用户按 H（hide_view_set）
-    with bpy.context.temp_override(**ov):
-        bpy.ops.object.select_all(action='DESELECT')
-        m.select_set(True)
-        bpy.context.view_layer.objects.active = m
-        bpy.ops.object.hide_view_set(unselected=False)
-    check('H 后看不见', m.visible_get() is False, str(m.visible_get()))
-    check('H 后 hide_get=True', m.hide_get() is True)
-    check('H 后插件开关仍为可见', HS.plugin_visible(m) is True,
-          str(HS.plugin_visible(m)))
-    check('H 不触发一致性告警', not HS.check_consistency(),
+    # ---- 1) 用户按 H
+    m.hide_set(True)
+    HS.capture_user_hide()
+    check('H 后看不见', m.visible_get() is False)
+    check('H 被捕获为插件开关', HS.object_hidden(m) is True,
+          str(m.get(HS.OBJ_HIDDEN)))
+    check('H 后自检一致（H 已在开关体系里）', not HS.check_consistency(),
           str(HS.check_consistency()))
 
-    # ---- 2) 用户按 Alt+H（hide_view_clear）
-    with bpy.context.temp_override(**ov):
-        bpy.ops.object.hide_view_clear()
-    check('Alt+H 后恢复可见', m.visible_get() is True, str(m.visible_get()))
+    # ---- 2) 插件操作不得冲掉用户的 H（这是本次的核心）
+    for mode in ('MESH', 'BOTH', 'CURVE', 'BOTH'):
+        HS.apply_view_mode(mode)
+    check('切遍视图模式后 H 仍生效', m.visible_get() is False,
+          f'visible={m.visible_get()} hc_obj_hidden={m.get(HS.OBJ_HIDDEN)}')
+    HS.set_group_visible('H键测试组', False)
+    HS.set_group_visible('H键测试组', True)
+    check('切组眼睛后 H 仍生效', m.visible_get() is False,
+          f'visible={m.visible_get()}')
+    HS.resync_all()
+    check('resync 后 H 仍生效', m.visible_get() is False,
+          f'visible={m.visible_get()}')
 
-    # ---- 3) 插件隐藏后，用户 Alt+H 不能复活
-    HS.apply_view_mode('CURVE')      # 只看曲线 → 网格被插件隐藏
-    check('只看曲线：网格被插件隐藏', HS.plugin_visible(m) is False,
-          str(HS.plugin_visible(m)))
-    with bpy.context.temp_override(**ov):
-        bpy.ops.object.hide_view_clear()
+    # ---- 3) 用户按 Alt+H（清 hide_get）
+    m.hide_set(False)
+    HS.capture_user_hide()
+    check('Alt+H 后开关被清掉', HS.object_hidden(m) is False,
+          str(m.get(HS.OBJ_HIDDEN)))
+    check('Alt+H 后恢复可见', m.visible_get() is True,
+          f'visible={m.visible_get()} hide_viewport={m.hide_viewport}')
+
+    # ---- 4) 插件隐藏的对象，Alt+H 不能复活
+    HS.apply_view_mode('CURVE')          # 只看曲线 → 网格被插件隐藏
+    check('只看曲线：网格被插件隐藏', HS.plugin_visible(m) is False)
+    m.hide_set(False)                    # Alt+H
+    HS.capture_user_hide()
     check('Alt+H 不能复活插件隐藏的网格', m.visible_get() is False,
-          str(m.visible_get()))
-    check('Alt+H 后插件开关未变', HS.plugin_visible(m) is False,
-          str(HS.plugin_visible(m)))
-    check('Alt+H 后一致性仍为空', not HS.check_consistency(),
-          str(HS.check_consistency()))
-
-    # ---- 4) 插件重新显示时，能清掉残留的 H 临时隐藏
-    HS.apply_view_mode('BOTH')       # 网格应显示
-    with bpy.context.temp_override(**ov):
-        bpy.ops.object.select_all(action='DESELECT')
-        m.select_set(True)
-        bpy.context.view_layer.objects.active = m
-        bpy.ops.object.hide_view_set(unselected=False)   # 用户又按 H
-    check('再次 H 后看不见', m.visible_get() is False)
-    HS.apply_view_mode('MESH')       # 插件要求显示网格
-    check('插件显示时清掉用户临时隐藏', m.visible_get() is True,
-          f'visible={m.visible_get()} hide_get={m.hide_get()}')
-
-    # ---- 5) 对象级眼睛是持久开关
-    HS.set_object_hidden(m, True)
-    check('对象开关关上：不可见', m.visible_get() is False)
-    check('对象开关关上：自检一致', not HS.check_consistency(),
-          str(HS.check_consistency()))
+          f'visible={m.visible_get()} hide_viewport={m.hide_viewport}')
     HS.apply_view_mode('BOTH')
-    check('切视图模式后对象开关仍生效',
-          HS.desired_visible(m, 'H键测试组') is False,
-          str(HS.desired_visible(m, 'H键测试组')))
-    with bpy.context.temp_override(**ov):
-        bpy.ops.object.hide_view_clear()      # Alt+H
-    check('Alt+H 不能复活对象级关掉的对象', m.visible_get() is False)
-    HS.set_object_hidden(m, False)
-    check('对象开关打开后可见', m.visible_get() is True)
+    check('切回全部后网格可见（Alt+H 已清开关）', m.visible_get() is True,
+          f'visible={m.visible_get()}')
+
+    # ---- 5) 大纲眼睛与 H 是同一个开关
+    HS.set_object_hidden(m, True)
+    check('大纲眼睛关掉：不可见', m.visible_get() is False)
+    check('大纲眼睛关掉：标记就位', HS.object_hidden(m) is True)
+    m.hide_set(False)                    # 用户按 Alt+H
+    HS.capture_user_hide()
+    check('Alt+H 会同时打开大纲眼睛的开关', HS.object_hidden(m) is False,
+          str(m.get(HS.OBJ_HIDDEN)))
+
+    # ---- 6) 曲线对象同样适用
+    c = mkcurve('h.curve')
+    HS.move_object_to_group(c, 'H键测试组')
+    HS.tag_object(c, HS.T_CURVE, 'H键测试组')
+    HS.prime_user_hide()
+    HS.apply_view_mode('BOTH')
+    c.hide_set(True)
+    HS.capture_user_hide()
+    check('曲线 H 也被捕获', HS.object_hidden(c) is True)
+    HS.apply_view_mode('MESH')
+    HS.apply_view_mode('BOTH')
+    check('曲线 H 后切模式不被点亮', c.visible_get() is False,
+          f'visible={c.visible_get()}')
+
+    # ---- 7) 散落对象（不归插件管）不被捕获
+    loose = mk('h.loose')
+    loose.hide_set(True)
+    HS.capture_user_hide()
+    check('未收纳的散落对象不被捕获', loose.get(HS.OBJ_HIDDEN) is None,
+          str(loose.get(HS.OBJ_HIDDEN)))
 
     HS.apply_view_mode('BOTH')
     curve_hair.unregister()
@@ -143,4 +161,3 @@ finally:
     P(f'RESULT {ok[0]} passed, {fail[0]} failed')
     with open(os.path.join(ROOT, '_test_h_alt_h.txt'), 'w', encoding='utf-8') as f:
         f.write('\n'.join(L))
-    bpy.ops.wm.quit_blender()
