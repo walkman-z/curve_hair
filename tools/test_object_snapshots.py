@@ -329,6 +329,59 @@ def main():
     check('快照仍存在时原对象求值正常', bbox_of(hair)[0] > 0,
           str(bbox_of(hair)))
 
+    # ============ 8c) v0.67.2：轮廓定位靠 uid，不依赖当前修改器
+    P('--- 8c) 轮廓定位鲁棒性')
+    # 重建一个干净的场景验证三种情况
+    p3 = mk_prof('snap.prof3', 1.0)
+    h3 = mk_curve('snap.hair3')
+    add_c2t(h3, p3)
+    HS.migrate_object(h3, 'g1')
+    HS.apply_view_mode('CURVE')
+    snap3 = OS.create_snapshot(h3, 'v3')
+    check('快照记录了原轮廓 uid',
+          bool(snap3.get(OS.SNAP_ORIG_PROFILE_UID)),
+          str(snap3.get(OS.SNAP_ORIG_PROFILE_UID)))
+    check('原轮廓 uid 与源对象一致',
+          snap3.get(OS.SNAP_ORIG_PROFILE_UID) == MK.curve_uid(p3),
+          f'{snap3.get(OS.SNAP_ORIG_PROFILE_UID)} vs {MK.curve_uid(p3)}')
+
+    # 场景 A：删掉源对象的所有修改器，应用仍应成功
+    for mm in list(h3.modifiers):
+        h3.modifiers.remove(mm)
+    check('删修改器后源对象确实没有 C&T',
+          not any(mm.type == 'NODES' for mm in h3.modifiers))
+    ok_a, msg_a = OS.apply_snapshot(snap3, h3)
+    check('修改器被删后应用仍成功', ok_a is True, msg_a)
+    check('修改器已还原',
+          any(mm.type == 'NODES' for mm in h3.modifiers),
+          str([mm.type for mm in h3.modifiers]))
+
+    # 场景 B：把 C&T 指向另一个轮廓，应用不能污染新轮廓
+    p4 = mk_prof('snap.prof4', 2.0)      # 故意不同尺寸
+    w4_before = bbox_of(p4)[0]
+    for mm in h3.modifiers:
+        if mm.type == 'NODES':
+            mm.properties.inputs['Socket_3']['value'] = p4
+    ok_b, msg_b = OS.apply_snapshot(snap3, h3)
+    check('换了轮廓后应用仍成功', ok_b is True, msg_b)
+    check('新轮廓未被污染（宽度不变）',
+          abs(bbox_of(p4)[0] - w4_before) < 1e-6,
+          f'{w4_before} -> {bbox_of(p4)[0]}')
+    check('应用后 C&T 指回原轮廓',
+          any(mm.type == 'NODES'
+              and mm.properties.inputs['Socket_3']['value'] == p3
+              for mm in h3.modifiers),
+          str([mm.properties.inputs['Socket_3']['value'].name
+               if mm.type == 'NODES' else None for mm in h3.modifiers]))
+
+    # 场景 C：show_snapshot 必须拒绝轮廓副本
+    pc3 = OS.snapshot_profile_ob(snap3)
+    check('show_snapshot 拒绝轮廓副本',
+          OS.show_snapshot(pc3) is False,
+          str(OS.show_snapshot(pc3)))
+    check('轮廓副本仍是隐藏的', pc3.hide_viewport is True,
+          str(pc3.hide_viewport))
+
     # ============ 9) 轮廓副本丢失检测
     P('\n=== 9) 轮廓副本丢失检测')
     p_copy2 = OS.snapshot_profile_ob(hs)

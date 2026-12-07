@@ -53,6 +53,7 @@ SNAP_TIME = 'hc_snap_time'              # 创建时间字符串
 SNAP_NOTE = 'hc_snap_note'              # 用户备注
 SNAP_SOURCE_NAME = 'hc_snap_source_name'  # 源对象当时名字
 SNAP_PROFILE = 'hc_snap_profile'        # 轮廓副本名（仅发型曲线）
+SNAP_ORIG_PROFILE_UID = 'hc_snap_orig_profile_uid'  # 原轮廓的 uid（应用时定位用）
 SNAP_IS_PROFILE_COPY = 'hc_snap_profile_copy'  # 标记：这是轮廓副本
 
 SNAP_TYPE_TAG = 'hc_snap_type'          # 源对象的类型（curve/mesh/profile）
@@ -299,6 +300,12 @@ def create_snapshot(ob, note=''):
     if ob.type == 'CURVE':
         prof, _kind = MK.curve_profile(ob)
         if prof is not None and prof != ob:
+            # 记录原轮廓的 uid —— 应用快照时按它定位，不依赖源对象当前的修改器
+            # （用户可能删掉/换掉修改器，那时靠 curve_profile() 找不到原轮廓）
+            try:
+                snap[SNAP_ORIG_PROFILE_UID] = MK.ensure_uid(prof)
+            except Exception:
+                pass
             p_copy = _copy_profile_for(uid, ver, prof, col)
             if p_copy is not None:
                 try:
@@ -314,8 +321,14 @@ def create_snapshot(ob, note=''):
 # ---------------------------------------------------------------- 显隐
 
 def show_snapshot(snap):
-    """只显示这一个快照，隐藏同源对象的其它快照和源对象本身。"""
+    """只显示这一个快照，隐藏同源对象的其它快照和源对象本身。
+
+    v0.67.2：拒绝轮廓副本 —— 它和快照共享 SNAP_OF，但它不是「版本」，
+    显示出来会变成一根孤立的轮廓曲线。
+    """
     if snap is None:
+        return False
+    if is_profile_copy(snap):
         return False
     uid = snap_uid_of(snap)
     if not uid:
@@ -383,8 +396,8 @@ def hide_all_snapshots():
     return n
 
 
-def _find_source(uid):
-    """按 uid 找源对象。"""
+def _find_by_uid(uid):
+    """按 hc_uid 找对象（跳过快照/轮廓副本）。"""
     if not uid:
         return None
     for o in bpy.data.objects:
@@ -393,6 +406,11 @@ def _find_source(uid):
         if MK.curve_uid(o) == uid:
             return o
     return None
+
+
+def _find_source(uid):
+    """按 uid 找源对象（同 _find_by_uid，语义化别名）。"""
+    return _find_by_uid(uid)
 
 
 # ---------------------------------------------------------------- 应用
@@ -416,9 +434,17 @@ def apply_snapshot(snap, target):
     p_copy = snapshot_profile_ob(snap)
     orig_prof = None
     if p_copy is not None:
-        orig_prof, _kind = MK.curve_profile(target)
+        # v0.67.2：优先按【快照记录的原轮廓 uid】定位。
+        # 不能只靠 MK.curve_profile(target) —— 用户可能删掉了修改器，
+        # 或者把 C&T 指向了别的轮廓（那种情况下会误改新轮廓）。
+        want_uid = snap.get(SNAP_ORIG_PROFILE_UID)
+        if want_uid:
+            orig_prof = _find_by_uid(want_uid)
         if orig_prof is None:
-            return False, '原对象没有轮廓，无法应用'
+            orig_prof, _kind = MK.curve_profile(target)
+        if orig_prof is None:
+            return False, ('原对象的轮廓已不存在（快照记录的原轮廓 uid 找不到，'
+                           '当前对象也没有轮廓）')
         if orig_prof == target:
             return False, '原对象的轮廓就是它自己，无法应用'
         try:
