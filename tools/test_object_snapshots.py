@@ -312,6 +312,23 @@ def main():
           abs(width_of(hair) - w_before) < 1e-5,
           f'{w_before} vs {width_of(hair)}')
 
+    # ============ 8b) v0.67.1：应用快照后 C&T 不能指向轮廓副本
+    P('--- 8b) C&T 指针不能指向快照副本')
+    # 此时 hair 的 C&T 应当仍指向原轮廓 prof（不是 P__snap_v001）
+    refs = []
+    for mm in hair.modifiers:
+        if mm.type == 'NODES':
+            try:
+                v = mm.properties.inputs['Socket_3']['value']
+                refs.append(v.name if v else None)
+            except Exception:
+                pass
+    check('应用后 C&T 指向原轮廓（不依赖快照集合）',
+          refs and all(r == prof.name for r in refs),
+          f'{refs} vs 期望 {prof.name}')
+    check('快照仍存在时原对象求值正常', bbox_of(hair)[0] > 0,
+          str(bbox_of(hair)))
+
     # ============ 9) 轮廓副本丢失检测
     P('\n=== 9) 轮廓副本丢失检测')
     p_copy2 = OS.snapshot_profile_ob(hs)

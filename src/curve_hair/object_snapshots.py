@@ -414,6 +414,7 @@ def apply_snapshot(snap, target):
 
     # ---- 轮廓（先处理，避免曲线重建后引用失效）
     p_copy = snapshot_profile_ob(snap)
+    orig_prof = None
     if p_copy is not None:
         orig_prof, _kind = MK.curve_profile(target)
         if orig_prof is None:
@@ -451,7 +452,40 @@ def apply_snapshot(snap, target):
     except Exception as e:
         return False, f'重建修改器失败：{e}'
 
+    # ---- 修正几何节点修改器的对象引用（v0.67.1）
+    #
+    # 坑：快照的 C&T 指向【轮廓副本】，直接照搬设置会让原对象的 C&T 也指向
+    # 副本 —— 那原对象就依赖快照集合了，删快照就断。
+    # 这里把「指向快照轮廓副本」的引用改回「指向原对象的轮廓」。
+    _repoint_profile_refs(target, p_copy, orig_prof)
+
     return True, '已应用'
+
+
+def _repoint_profile_refs(target, snap_prof, orig_prof):
+    """把 target 上指向 snap_prof 的几何节点对象输入，改回 orig_prof。"""
+    if target is None or snap_prof is None or orig_prof is None:
+        return
+    if orig_prof == snap_prof:
+        return
+    for m in target.modifiers:
+        if m.type != 'NODES' or m.node_group is None:
+            continue
+        for item in m.node_group.interface.items_tree:
+            if getattr(item, 'in_out', '') != 'INPUT':
+                continue
+            if getattr(item, 'socket_type', '') != 'NodeSocketObject':
+                continue
+            ident = item.identifier
+            try:
+                cur = m.properties.inputs[ident]['value']
+            except Exception:
+                continue
+            if cur == snap_prof:
+                try:
+                    m.properties.inputs[ident]['value'] = orig_prof
+                except Exception:
+                    pass
 
 
 _MOD_ATTRS = (
@@ -501,24 +535,12 @@ def _copy_modifier_settings(src, dst):
 
 # ---------------------------------------------------------------- 删除
 
-def _remove_data_of(ob):
-    """对象删除后，如果 data 没有使用者就清理掉（避免孤儿数据）。"""
-    data = ob.data
-    if data is None or data.users > 0:
-        return
-    try:
-        if isinstance(data, bpy.types.Mesh):
-            bpy.data.meshes.remove(data)
-        elif isinstance(data, bpy.types.Curve):
-            bpy.data.curves.remove(data)
-    except Exception:
-        pass
-
-
 def delete_snapshot(snap):
-    """删除快照对象，连带清理它的轮廓副本。"""
+    """删除快照对象，连带清理它的轮廓副本和空集合。"""
     if snap is None or not is_snapshot(snap):
         return False
+    # 先记下 uid（对象删掉后就取不到了）
+    uid = snap_uid_of(snap)
     # 先删轮廓副本
     if not is_profile_copy(snap):
         p = snapshot_profile_ob(snap)
@@ -546,6 +568,11 @@ def delete_snapshot(snap):
                 bpy.data.curves.remove(data)
         except Exception:
             pass
+    # v0.67.1：API 层也自动清理空集合（不只算子层做）
+    try:
+        cleanup_empty_collection(uid)
+    except Exception:
+        pass
     return True
 
 
