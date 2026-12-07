@@ -264,6 +264,24 @@ def remove_group(name, move_to_root=True):
 
 # ---------------------------------------------------------------- 对象归属
 
+SNAP_OF_TAG = 'hc_snap_of'          # 快照对象上的标记（源对象 uid）
+SNAP_PROFILE_COPY = 'hc_snap_profile_copy'   # 轮廓副本标记
+
+
+def is_snapshot(ob):
+    """是不是快照对象（含轮廓副本）。快照一律不参与分组 / 视图模式 / 烘焙。
+
+    v0.67.0：快照改为真实对象存于 HC 快照 集合下，必须在这里排除，
+    否则会被当成普通发型对象纳入管理。
+    """
+    if ob is None:
+        return False
+    try:
+        return bool(ob.get(SNAP_OF_TAG)) or bool(ob.get(SNAP_PROFILE_COPY))
+    except Exception:
+        return False
+
+
 def object_type(ob):
     """对象的分类：curve / mesh / profile；未知返回 None。
 
@@ -271,6 +289,8 @@ def object_type(ob):
     之前会返回 None 导致「只看网格」跳过它们（用户反馈网格不显示）。
     """
     if ob is None:
+        return None
+    if is_snapshot(ob):
         return None
     t = ob.get(TYPE_TAG)
     if t:
@@ -715,6 +735,8 @@ def apply_view_mode(mode):
     root = root_collection(create=False)
     if root is not None:
         for ob in root.objects:
+            if is_snapshot(ob):
+                continue
             if ob.get(TYPE_TAG) == T_PROFILE:
                 continue
             if not (ob.get(TYPE_TAG) or ob.get('hc_baked_from')
@@ -971,6 +993,8 @@ def check_consistency():
     root = root_collection(create=False)
     if root is not None:
         for ob in root.objects:
+            if is_snapshot(ob):
+                continue
             if ob.get(TYPE_TAG) == T_PROFILE:
                 continue
             if not (ob.get(TYPE_TAG) or ob.get('hc_baked_from')
@@ -1043,6 +1067,8 @@ def migrate_object(ob, group_name):
 
     if ob is None or not group_name:
         return None
+    if is_snapshot(ob):
+        return None          # 快照不参与分组管理
 
     short = short_name(group_name)
     col = ensure_group(short)
@@ -1181,6 +1207,8 @@ def _pending_objs():
     seen = set()
     for g in group_collections():
         for ob in g.objects:
+            if is_snapshot(ob):
+                continue
             if ob.name not in seen:
                 seen.add(ob.name)
                 out.append(ob)
@@ -1318,6 +1346,8 @@ def _all_plugin_objects():
     seen = set()
     for g in group_collections():
         for ob in g.objects:
+            if is_snapshot(ob):
+                continue
             pid = _oid(ob)
             if pid is None or pid in seen:
                 continue

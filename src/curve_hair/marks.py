@@ -1698,6 +1698,8 @@ def _bake_targets(HS):
             for ob in g.objects:
                 if ob.type != 'CURVE':
                     continue
+                if HS.is_snapshot(ob):
+                    continue        # 快照不参与烘焙
                 if HS.object_type(ob) == HS.T_PROFILE:
                     continue
                 if not _can_bake(ob):

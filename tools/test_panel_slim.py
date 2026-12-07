@@ -7,7 +7,7 @@
   1) 旧面板类和 tab 算子已移除
   2) 新面板只有三个控件
   3) 面板 draw 不崩溃（有/无选中曲线两种情况）
-  4) 发型集合 / 版本快照面板仍在
+  4) 发型集合 / 对象快照 / 参考图面板仍在
 
 blender -b --factory-startup -P tools/test_panel_slim.py
 """
@@ -92,7 +92,9 @@ def main():
     # ---- 2) 新面板在
     check('轮廓 Shape 面板已注册', hasattr(bpy.types, 'CH_PT_profile_tools'))
     check('发型集合面板仍在', hasattr(bpy.types, 'CH_PT_sets'))
-    check('版本快照面板仍在', hasattr(bpy.types, 'CH_PT_snapshots'))
+    # v0.67.0：旧的 Text 快照面板已移除，改为对象快照面板
+    check('对象快照面板已注册', hasattr(bpy.types, 'CH_PT_object_snaps'))
+    check('参考图面板已注册', hasattr(bpy.types, 'CH_PT_reference'))
 
     # ---- 3) 面板绘制（无选中曲线）
     lay = FakeLayout()

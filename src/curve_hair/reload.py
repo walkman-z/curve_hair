@@ -27,7 +27,7 @@ PKG = __name__.rsplit('.', 1)[0] if '.' in __name__ else __name__
 MODULE_ORDER = (
     'items', 'profiles', 'profile_frame', 'tube2', 'marks', 'hair', 'panel',
     'hair_sets', 'hair_outliner', 'mesh_tools', 'hair_init',
-    'reference', 'snapshots',
+    'reference', 'object_snapshots',
 )
 
 # 不参与热重载的类（被 Scene 的 CollectionProperty 引用，注销会崩）

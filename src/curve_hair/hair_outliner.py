@@ -424,12 +424,12 @@ def _draw_group_row(layout, context, col, flt):
 
 
 def _changed_set():
-    """相对最新快照有变动的对象名集合（失败时返回空集）。"""
-    try:
-        from . import snapshots as SN
-        return SN.changed_names()
-    except Exception:
-        return set()
+    """「有变动」的对象名集合。
+
+    v0.67.0：旧的 Text 快照方案已移除（改为基于对象快照），
+    这里不再做变动检测，返回空集。行渲染的 ● 标记逻辑保留但不会触发。
+    """
+    return set()
 
 
 def _draw_object_row(layout, context, ob, group_name, changed=frozenset()):
