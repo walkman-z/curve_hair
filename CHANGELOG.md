@@ -1,3 +1,40 @@
+## [0.67.3] - 2026-12-09
+
+### 修复
+- **点「初始化分组」时报错**（用户反馈）
+  ```
+  File reference.py, line 311, in draw
+      sc[REF_DIR_KEY] = ''
+  AttributeError: Writing to ID classes in this context is not allowed:
+                  Scene, Scene data-block, error setting Scene.hc_ref_dir
+  ```
+  - 根因：Blender 的 `Panel.draw()` **禁止写 ID 数据块**（必须只读）。
+    v0.66.3 为了修「身高输入框显示不出来」，在 `draw()` 里加了：
+    ```python
+    if sc.get(REF_DIR_KEY) is None:
+        sc[REF_DIR_KEY] = ''      # ← 非法
+    ```
+    这段平时没人触发；但**任何面板重绘都会跑到它**，于是点「初始化分组」
+    （会刷新所有面板）就炸了。
+  - 修复：改用 **RNA 属性 + getter/setter**，`draw()` 完全只读：
+    ```python
+    setattr(Scene, 'hc_ref_height', FloatProperty(
+        get=lambda self: 1.60 if self.get(KEY) is None else self.get(KEY),
+        set=lambda self, v: self.__setitem__(KEY, float(v))))
+    ```
+    `sc.hc_ref_height` 走 RNA 时 getter 自动兜底，不需要在 draw 里补写。
+
+### 排查
+- AST 扫描了全部 15 个模块的 `draw()` 函数：**0 处**下标写入
+  （修复前 reference.py 有 2 处）
+- `depsgraph_update_post` / `load_post` handler 里有 6 处写入 —— 那些是合法的，
+  Blender 只禁止在 `draw()` 里写
+
+### 测试
+- `test_reference.py` 增至 114 条，新增「draw 只读约束」6 条：
+  RNA 属性可读、真实调 `draw()` 不抛异常、连续 5 次 draw 不崩
+  （模拟被其它面板操作触发重绘）
+
 ## [0.67.2] - 2026-12-07
 
 ### 修复（第二轮 review 发现）

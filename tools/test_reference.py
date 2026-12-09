@@ -306,6 +306,90 @@ def main():
     res2 = bpy.ops.curve_hair.ref_import('EXEC_DEFAULT')
     check('没选文件夹时拒绝执行', res2 == {'CANCELLED'}, str(res2))
 
+    # ============ 12) v0.67.3：draw() 里不能写 ID 数据块
+    P('--- 12) draw 只读约束')
+    check('hc_ref_dir 通过 RNA 可读',
+          isinstance(sc.hc_ref_dir, str), repr(sc.hc_ref_dir))
+    # 前面用例可能改过身高，这里只验证「能读到数值」而不是死值
+    check('hc_ref_height 通过 RNA 读到数值',
+          isinstance(sc.hc_ref_height, float) and sc.hc_ref_height > 0,
+          repr(sc.hc_ref_height))
+    # 未写入过时 getter 应兜底返回 1.60
+    if sc.get(RF.REF_HEIGHT_KEY) is None:
+        check('未设值时 getter 兜底 1.60',
+              abs(sc.hc_ref_height - 1.60) < 1e-5, repr(sc.hc_ref_height))
+
+    # 真实调 draw，确认不抛异常（重点是「不写 ID」）
+    class _DL:
+        def __init__(self):
+            self.rec = []
+
+        def box(self):
+            return self
+
+        def row(self, align=False):
+            return self
+
+        def column(self, align=False):
+            return self
+
+        def separator(self):
+            pass
+
+        def label(self, text='', icon='NONE'):
+            self.rec.append(('label', text))
+
+        def prop(self, *a, **k):
+            self.rec.append(('prop', str(a[1]) if len(a) > 1 else '?'))
+
+        def operator(self, idn, **k):
+            self.rec.append(('op', idn))
+            return type('O', (), {})()
+
+    class _DC:
+        def __init__(self, scene):
+            self.scene = scene
+
+    lay = _DL()
+    panel = bpy.types.CH_PT_reference
+    fake_self = type('S', (), {'layout': lay})()
+    try:
+        panel.draw(fake_self, _DC(sc))
+        drew = True
+        err = ''
+    except Exception as e:
+        drew = False
+        err = f'{type(e).__name__}: {e}'
+    check('draw 不抛「Writing to ID classes」异常', drew, err)
+    if drew:
+        kinds = [r[0] for r in lay.rec]
+        check('draw 画出了身高输入框',
+              any(r[0] == 'prop' and 'hc_ref_height' in r[1]
+                  for r in lay.rec),
+              str(lay.rec))
+        check('draw 画出了目录输入框',
+              any(r[0] == 'prop' and 'hc_ref_dir' in r[1]
+                  for r in lay.rec),
+              str(lay.rec))
+        check('draw 画出了导入按钮',
+              'curve_hair.ref_import' in kinds or
+              any(r[0] == 'op' and 'ref_import' in r[1] for r in lay.rec),
+              str(lay.rec))
+
+    # 连续 draw 多次（模拟面板被其它操作触发重绘）不能崩
+    ok_many = True
+    err_many = ''
+    for _ in range(5):
+        try:
+            lay2 = _DL()
+            panel.draw(type('S', (), {'layout': lay2})(), _DC(sc))
+        except Exception as e:
+            ok_many = False
+            err_many = f'{type(e).__name__}: {e}'
+            break
+    check('连续 5 次 draw 不崩（模拟任何面板重绘）', ok_many, err_many)
+
+
     curve_hair.unregister()
 
 
