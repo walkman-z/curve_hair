@@ -204,18 +204,19 @@ class _FakeOp:
 
 
 class _FakeLayout:
-    def __init__(self, rec=None, none_mode=False):
+    def __init__(self, rec=None, none_mode=False, enabled=True):
         self.rec = rec if rec is not None else []
         self.none_mode = none_mode
+        self.enabled = enabled
 
     def row(self, align=False):
-        return _FakeLayout(self.rec, self.none_mode)
+        return _FakeLayout(self.rec, self.none_mode, self.enabled)
 
     def column(self, align=False):
-        return _FakeLayout(self.rec, self.none_mode)
+        return _FakeLayout(self.rec, self.none_mode, self.enabled)
 
     def box(self):
-        return _FakeLayout(self.rec, self.none_mode)
+        return _FakeLayout(self.rec, self.none_mode, self.enabled)
 
     def separator(self):
         pass
@@ -229,6 +230,8 @@ class _FakeLayout:
         op = _FakeOp(self.rec, idname)
         for k, v in kw.items():
             setattr(op, k, v)
+        # 记录按钮所在（子）布局容器的 enabled 状态
+        object.__setattr__(op, 'container_enabled', self.enabled)
         self.rec.append(('op', idname, op))
         return op
 
@@ -334,7 +337,19 @@ def main():
     OS.CH_PT_object_snaps.draw(_FakeSelf(rec), _FakeCtx(m))
     ids = ops_of(rec.rec)
     check('面板画出应用快照按钮', 'curve_hair.snap_apply' in ids, str(ids))
-    check('面板画出隐藏全部快照按钮', 'curve_hair.snap_hide_all' in ids, str(ids))
+    # 新交互：没有预览态时不画冗余的「退出预览」按钮
+    check('无预览时不画退出预览按钮',
+          'curve_hair.snap_hide_all' not in ids, str(ids))
+    # 预览时顶部横幅必须画出退出预览按钮
+    OS.show_snapshot(snap_m2)
+    rec = _FakeLayout()
+    OS.CH_PT_object_snaps.draw(_FakeSelf(rec), _FakeCtx(m))
+    ids_preview = ops_of(rec.rec)
+    check('预览态画出退出预览按钮',
+          'curve_hair.snap_hide_all' in ids_preview, str(ids_preview))
+    OS.show_original(m)
+    rec = _FakeLayout()
+    OS.CH_PT_object_snaps.draw(_FakeSelf(rec), _FakeCtx(m))
     apply_ops = [x[2] for x in rec.rec if x[0] == 'op'
                  and x[1] == 'curve_hair.snap_apply']
     check('正常快照的应用按钮可用', apply_ops and apply_ops[0].enabled is True,
@@ -351,9 +366,10 @@ def main():
     b_ops = [x[2] for x in rec.rec if x[0] == 'op'
              and x[1] == 'curve_hair.snap_apply']
     check('损坏快照仍画应用按钮', bool(b_ops), str(ops_of(rec.rec)))
-    check('损坏快照应用按钮被禁用',
-          b_ops and b_ops[0].enabled is False,
-          str([o.enabled for o in b_ops]))
+    check('损坏快照应用按钮位于 enabled=False 的子布局',
+          b_ops and getattr(b_ops[0], 'container_enabled', True) is False,
+          str([(o.enabled, getattr(o, 'container_enabled', None))
+               for o in b_ops]))
 
     # ---- 摄像机 / 空物体：不画创建 / 应用 / 显示原对象
     cam_data = bpy.data.cameras.new('fx.cam')
