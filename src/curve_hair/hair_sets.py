@@ -38,28 +38,62 @@ T_PROFILE = 'profile'  # 轮廓曲线
 # ---------------------------------------------------------------- 根集合
 
 def root_collection(create=True):
-    """插件的根集合「HC 头发」。"""
+    """插件的根集合「HC 头发」。
+
+    v0.69.0：优先按 `hc_root` 标记查找。同名但【没有标记】的集合是用户
+    自己的数据（或旧版本遗留），绝不复用 —— 创建时编号避让并打上标记。
+    """
+    # 1) 标记优先（用户可能改了集合名）
+    for c in bpy.data.collections:
+        if c.get('hc_root'):
+            return c
+    # 2) 名字对上了但也要有标记才算我们的
     col = bpy.data.collections.get(ROOT_NAME)
-    if col is not None:
+    if col is not None and col.get('hc_root'):
         return col
     if not create:
         return None
-    col = bpy.data.collections.new(ROOT_NAME)
+    # 3) 名字被无标记集合占着 → 编号避让，绝不搬用户的集合
+    base = ROOT_NAME
+    cand = base
+    i = 2
+    while bpy.data.collections.get(cand) is not None:
+        cand = f'{base} ({i})'
+        i += 1
+    col = bpy.data.collections.new(cand)
     bpy.context.scene.collection.children.link(col)
     col['hc_root'] = True
     return col
 
 
 def profiles_collection(create=True):
-    """轮廓专用集合（挂在根集合下）。"""
+    """轮廓专用集合（挂在根集合下）。
+
+    v0.69.0：和根集合一样，优先按 `hc_profiles` 标记查找；同名但无标记
+    的集合（用户自己的「HC 轮廓」）绝不复用，编号避让。
+    """
+    # 1) 标记优先
+    for c in bpy.data.collections:
+        if c.get('hc_profiles'):
+            return c
+    # 2) 名字对上了但也要有标记
+    col = bpy.data.collections.get(PROFILES_COLL_NAME)
+    if col is not None and col.get('hc_profiles'):
+        return col
+    if not create:
+        return None
     root = root_collection(create)
     if root is None:
         return None
-    col = bpy.data.collections.get(PROFILES_COLL_NAME)
-    if col is None and create:
-        col = bpy.data.collections.new(PROFILES_COLL_NAME)
-        root.children.link(col)
-        col['hc_profiles'] = True
+    base = PROFILES_COLL_NAME
+    cand = base
+    i = 2
+    while bpy.data.collections.get(cand) is not None:
+        cand = f'{base} ({i})'
+        i += 1
+    col = bpy.data.collections.new(cand)
+    root.children.link(col)
+    col['hc_profiles'] = True
     return col
 
 
@@ -139,15 +173,17 @@ def short_name(coll_or_name):
     return name
 
 
-def find_group_coll(short_name):
+def find_group_coll(name):
     """按短名找分组集合（只认带标记的，绝不返回用户的同名集合）。"""
-    want = coll_name(short_name)
+    tag = short_name(name)
+    want = coll_name(tag)
     col = bpy.data.collections.get(want)
-    if col is not None and col.get(GROUP_TAG):
+    # 标记必须【等于】这个短名，不能只判 truthy（否则别的分组撞名会被误认）
+    if col is not None and col.get(GROUP_TAG) == tag:
         return col
     # 名字被占但标记不在（比如用户手动改了名）：按标记扫
     for c in bpy.data.collections:
-        if c.get(GROUP_TAG) == short_name:
+        if c.get(GROUP_TAG) == tag:
             return c
     return None
 
@@ -250,14 +286,22 @@ def remove_group(name, move_to_root=True):
         return False
     short = col.get(GROUP_TAG) or short_name(col)
     root = root_collection(create=False)
-    if move_to_root and root is not None:
-        for ob in list(col.objects):
+    for ob in list(col.objects):
+        if move_to_root and root is not None:
             if ob.name not in root.objects:
                 root.objects.link(ob)
+        try:
             col.objects.unlink(ob)
-            # 清掉归属标记（否则残留旧组名，UI 会误判）
-            if ob.get(GROUP_OF) == short:
+        except Exception:
+            pass
+        # 清掉归属标记（否则残留旧组名，UI 会误判）
+        if ob.get(GROUP_OF) == short:
+            try:
                 del ob[GROUP_OF]
+            except Exception:
+                pass
+        # 组没了，显隐要按【当前视图模式/对象眼睛】重新算一遍
+        sync_object_visibility(ob)
     bpy.data.collections.remove(col)
     return True
 
@@ -356,13 +400,24 @@ def move_object_to_group(ob, group_name, detach_all=True):
 
 def move_object_to_profiles(ob):
     """把轮廓对象移入轮廓集合。"""
+    if ob is None or is_snapshot(ob):
+        return False
     col = profiles_collection(create=True)
-    if col is None or ob is None:
+    if col is None:
         return False
     for c in list(ob.users_collection):
-        c.objects.unlink(ob)
+        try:
+            c.objects.unlink(ob)
+        except Exception:
+            pass
     if ob.name not in col.objects:
         col.objects.link(ob)
+    # 轮廓不归任何分组，旧的归属标记必须清掉
+    if ob.get(GROUP_OF) is not None:
+        try:
+            del ob[GROUP_OF]
+        except Exception:
+            pass
     tag_object(ob, T_PROFILE)
     _set_visible(ob, False)
     # 确保集合没被大纲排除（否则里面的对象不可访问）
@@ -458,9 +513,19 @@ def set_object_hidden(ob, hidden):
     所以会一并把用户的临时隐藏层对齐：隐藏时置上、显示时清掉。
     内部批量操作（组眼睛、视图模式）不走这里，用 sync_object_visibility，
     不会碰用户层。
+
+    v0.69.0：点击大纲眼睛也算「用户显式接管」，清掉 JUST_ADOPTED 的临时
+    强制可见标记；另外用户点「显示」但其它开关（视图模式/组眼睛）仍判定
+    不可见时，只用 hide_viewport 隐藏，绝不写 hide_set(True) —— 否则下次
+    载入时会被 capture_user_hide 固化成 hc_obj_hidden=True（闭眼闭环）。
     """
     if ob is None:
         return
+    if ob.get(JUST_ADOPTED):
+        try:
+            del ob[JUST_ADOPTED]
+        except Exception:
+            pass
     if hidden:
         ob[OBJ_HIDDEN] = True
     else:
@@ -468,20 +533,28 @@ def set_object_hidden(ob, hidden):
             del ob[OBJ_HIDDEN]
         except Exception:
             pass
-    sync_object_visibility(ob, explicit=True)
+    want = desired_visible(ob)
+    # 只有「用户明确要隐藏」时才把 hide_get 置上（供 Alt+H 捕获配对）；
+    # 用户点显示但 desired 仍为 False → temp=True，不写 hide_set(True)。
+    temp = False if (hidden and not want) else True
+    sync_object_visibility(ob, explicit=True, temp=temp)
 
 
-def sync_object_visibility(ob, group_name=None, explicit=False):
+def sync_object_visibility(ob, group_name=None, explicit=False, temp=None):
     """把对象的实际显隐对齐到 desired_visible() 的判定。
 
     explicit=True 表示这是用户的显式指令：把 hide_get 也一起对齐。
     explicit=False（默认）只写插件开关层（hide_viewport/hide_render），
     保留用户按 H 的临时隐藏。
+
+    temp 可显式覆盖用户层（见 set_object_hidden 的闭眼闭环说明）。
     """
     if ob is None:
         return
     want = desired_visible(ob, group_name)
-    _set_visible(ob, want, temp=want if explicit else None)
+    if temp is None:
+        temp = want if explicit else None
+    _set_visible(ob, want, temp=temp)
     # 自己改过 hide_get（explicit 模式）就必须更新捕获快照，
     # 否则下一轮 capture_user_hide 会把这次改动当成用户操作。
     if explicit:
@@ -587,6 +660,11 @@ def desired_visible(ob, group_name=None):
         except Exception:
             pass
 
+    # 刚复制/分离出来的对象：暂时强制可见（见 adopt_new_objects）。
+    # 眼睛图标必须和实际一致，否则会显示成闭眼、点一下反而消失。
+    if ob.get(JUST_ADOPTED):
+        return True
+
     if object_hidden(ob):
         return False
 
@@ -605,6 +683,19 @@ def desired_visible(ob, group_name=None):
     if mode == 'CURVE':
         return kind == T_CURVE
     return True
+
+
+def eye_visible(ob, group_name=None):
+    """大纲眼睛图标该显示「睁开」还是「闭上」。
+
+    和 desired_visible 的区别：JUST_ADOPTED 的对象实际被强制可见，
+    眼睛也必须显示为睁开（否则用户点一下反而把它隐藏掉）。
+    """
+    if ob is None:
+        return False
+    if ob.get(JUST_ADOPTED):
+        return True
+    return desired_visible(ob, group_name)
 
 
 def set_group_visible(group_name, on):
@@ -721,6 +812,8 @@ def apply_view_mode(mode):
         except Exception:
             pass
         for ob in g.objects:
+            if is_snapshot(ob):
+                continue
             if ob.get(JUST_ADOPTED):
                 try:
                     del ob[JUST_ADOPTED]
@@ -756,6 +849,14 @@ def apply_view_mode(mode):
         for ob in pc.objects:
             clear_individual_overrides(ob)
     hide_profiles()
+
+    # 切换视图模式后把正在预览的快照也收起来，避免原对象和快照叠在一起。
+    # 局部 import + try 避免 hair_sets ←→ object_snapshots 的循环依赖。
+    try:
+        from . import object_snapshots as OS
+        OS.hide_all_snapshots()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- 分组着色
@@ -837,6 +938,8 @@ def _iter_plugin_objects_for_color():
         for ob in g.objects:
             if ob.name in seen:
                 continue
+            if is_snapshot(ob):
+                continue
             if object_type(ob) == T_PROFILE:
                 continue
             seen.add(ob.name)
@@ -845,6 +948,8 @@ def _iter_plugin_objects_for_color():
     if root is not None:
         for ob in root.objects:
             if ob.name in seen:
+                continue
+            if is_snapshot(ob):
                 continue
             if object_type(ob) == T_PROFILE:
                 continue
@@ -977,6 +1082,8 @@ def check_consistency():
     for g in group_collections():
         short = g.get(GROUP_TAG) or short_name(g)
         for ob in g.objects:
+            if is_snapshot(ob):
+                continue
             if ob.get(JUST_ADOPTED):
                 continue    # 刚复制/分离出来，故意强制可见（见 adopt_new_objects）
             want = desired_visible(ob, short)
@@ -1037,10 +1144,32 @@ def resync_all():
     for g in group_collections():
         short = g.get(GROUP_TAG) or short_name(g)
         for ob in g.objects:
+            if is_snapshot(ob):
+                continue
             before = plugin_visible(ob)
             sync_object_visibility(ob, short)
             if plugin_visible(ob) != before:
                 n += 1
+
+    # v0.69.0：根集合里未分组的插件对象也要同步（和 apply_view_mode /
+    # check_consistency 保持一致），否则 resync 永远修不到它们。
+    root = root_collection(create=False)
+    if root is not None:
+        for ob in root.objects:
+            if is_snapshot(ob):
+                continue
+            if object_type(ob) == T_PROFILE:
+                continue
+            if not (ob.get(TYPE_TAG) or ob.get('hc_baked_from')
+                    or ob.get('hc_baked_from_name')):
+                continue
+            if ob.get(JUST_ADOPTED):
+                continue
+            before = plugin_visible(ob)
+            sync_object_visibility(ob)
+            if plugin_visible(ob) != before:
+                n += 1
+
     hide_profiles()
     return n
 
@@ -1051,6 +1180,19 @@ def _remember(*objs):
         pid = _oid(o) if o is not None else None
         if pid is not None:
             _known_object_ids.add(pid)
+
+
+def _apply_group_color(ob, group_name):
+    """分组着色开启时，把目标分组颜色同步到刚收纳的对象上。"""
+    if ob is None or not color_tint_enabled():
+        return
+    try:
+        rgb = group_color(group_name) if group_name else DEFAULT_GROUP_COLOR
+        if _ORIG_COLOR_KEY not in ob.keys():
+            ob[_ORIG_COLOR_KEY] = [float(c) for c in ob.color]
+        ob.color = (rgb[0], rgb[1], rgb[2], 1.0)
+    except Exception:
+        pass
 
 
 def migrate_object(ob, group_name):
@@ -1089,7 +1231,13 @@ def migrate_object(ob, group_name):
         if ob.name not in col.objects:
             col.objects.link(ob)
         tag_object(ob, T_MESH, short)
+        if ob.get(JUST_ADOPTED):
+            try:
+                del ob[JUST_ADOPTED]
+            except Exception:
+                pass
         sync_object_visibility(ob, short)
+        _apply_group_color(ob, short)
         _remember(ob)
         done['mesh'] = True
         return done
@@ -1106,7 +1254,14 @@ def migrate_object(ob, group_name):
     if ob.name not in col.objects:
         col.objects.link(ob)
     tag_object(ob, T_CURVE, short)
+    # 明确由用户收纳：临时「刚采纳」强制可见标记失去意义
+    if ob.get(JUST_ADOPTED):
+        try:
+            del ob[JUST_ADOPTED]
+        except Exception:
+            pass
     sync_object_visibility(ob, short)
+    _apply_group_color(ob, short)
     _remember(ob)
     done['curve'] = True
 
@@ -1124,12 +1279,17 @@ def migrate_object(ob, group_name):
     # 由它烘焙出的网格
     # v0.63.0：按【UID】匹配（曲线改名后仍然认得出）。
     # 旧文件里 hc_baked_from 存的还是名字 —— baked_by() 内部会兜底按名字比。
-    baked = [m for m in bpy.data.objects if MK.baked_by(m, ob)]
-    # 退路：命名约定 <曲线名>_mesh（标记完全丢失的情况）
+    baked = [m for m in bpy.data.objects
+             if not is_snapshot(m) and MK.baked_by(m, ob)]
+    # 退路：命名约定 <曲线名>_mesh（标记完全丢失的情况）。
+    # 注意：如果这个网格已经明确指向【别的曲线】，绝不能抢过来。
     if not baked:
         alt = bpy.data.objects.get(f'{ob.name}_mesh')
-        if alt is not None and alt.type == 'MESH':
-            baked = [alt]
+        if alt is not None and alt.type == 'MESH' and not is_snapshot(alt):
+            has_other_src = bool(alt.get('hc_baked_from')
+                                 or alt.get('hc_baked_from_name'))
+            if not has_other_src or MK.baked_by(alt, ob):
+                baked = [alt]
     for m in baked:
         for c in list(m.users_collection):
             try:
@@ -1139,7 +1299,13 @@ def migrate_object(ob, group_name):
         if m.name not in col.objects:
             col.objects.link(m)
         tag_object(m, T_MESH, short)
+        if m.get(JUST_ADOPTED):
+            try:
+                del m[JUST_ADOPTED]
+            except Exception:
+                pass
         sync_object_visibility(m, short)
+        _apply_group_color(m, short)
         _remember(m)
     done['mesh'] = bool(baked)
 
@@ -1155,6 +1321,8 @@ def migratable_objects(context):
     """当前选中里可以收纳进分组的对象（曲线 + 网格，排除轮廓）。"""
     out = []
     for ob in context.selected_objects:
+        if is_snapshot(ob):
+            continue
         if ob.type not in {'CURVE', 'MESH'}:
             continue
         if ob.get(TYPE_TAG) == T_PROFILE:
@@ -1216,6 +1384,8 @@ def _pending_objs():
     if root is not None:
         for ob in root.objects:
             if ob.name in seen:
+                continue
+            if is_snapshot(ob):
                 continue
             if ob.get(TYPE_TAG) or ob.get('hc_baked_from') or ob.get('hc_baked_from_name') or ob.get('hc_haircurve'):
                 seen.add(ob.name)
@@ -1348,6 +1518,8 @@ def _all_plugin_objects():
         for ob in g.objects:
             if is_snapshot(ob):
                 continue
+            if object_type(ob) == T_PROFILE:
+                continue        # 轮廓不参与自动纳管（永不显示）
             pid = _oid(ob)
             if pid is None or pid in seen:
                 continue
@@ -1359,6 +1531,10 @@ def _all_plugin_objects():
             pid = _oid(ob)
             if pid is None or pid in seen:
                 continue
+            if is_snapshot(ob):
+                continue
+            if object_type(ob) == T_PROFILE:
+                continue        # 防止轮廓对象被强行点亮
             if (ob.get(TYPE_TAG) or ob.get('hc_baked_from')
                     or ob.get('hc_baked_from_name')):
                 seen.add(pid)
@@ -1455,21 +1631,47 @@ def adopt_new_objects():
             adopted.append(ob.name)
         except Exception:
             pass
+
+    # ABA 指针清理：对象删除后 _known_object_ids / _last_hide_get 还留着
+    # 已失效的 as_pointer，长期积累（指针复用还可能误判）。只保留仍存活的。
+    try:
+        live = {_oid(o) for o in bpy.data.objects}
+    except Exception:
+        live = set()
+    _known_object_ids.intersection_update(live)
+    for pid in list(_last_hide_get):
+        if pid not in live:
+            try:
+                del _last_hide_get[pid]
+            except Exception:
+                pass
     return adopted
 
 
+_IN_DEPSGRAPH = False       # 模块级重入守卫（depsgraph 回调里可能再次触发更新）
+
+
+@bpy.app.handlers.persistent
 def on_depsgraph_update(scene, depsgraph):
     """depsgraph 回调：捕获用户 H / Alt+H + 采纳新对象。"""
+    global _IN_DEPSGRAPH
+    if _IN_DEPSGRAPH:
+        return
+    _IN_DEPSGRAPH = True
     try:
-        adopt_new_objects()
-    except Exception:
-        pass
-    try:
-        capture_user_hide()
-    except Exception:
-        pass
+        try:
+            adopt_new_objects()
+        except Exception:
+            pass
+        try:
+            capture_user_hide()
+        except Exception:
+            pass
+    finally:
+        _IN_DEPSGRAPH = False
 
 
+@bpy.app.handlers.persistent
 def on_load_post(*_args):
     """打开/新建文件后重建「已知对象」名单。
 
@@ -1500,9 +1702,11 @@ def register():
 
 
 def unregister():
-    global _last_hide_get
-    if on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
+    global _last_hide_get, _known_object_ids
+    # 用 while 而不是 if：热重载期间若 handler 被重复挂上，一次清干净。
+    while on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(on_depsgraph_update)
-    if on_load_post in bpy.app.handlers.load_post:
+    while on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(on_load_post)
     _last_hide_get = {}
+    _known_object_ids = set()

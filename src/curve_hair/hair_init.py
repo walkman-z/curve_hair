@@ -96,12 +96,13 @@ def ensure_c2t_group():
 
     返回 (node_group, error)。拿不到时 error 是给用户看的说明。
     """
-    # 1) 文件里已有（用户可能已经用过）
+    # 1) 文件里已有（用户可能已经用过）—— 只认 GEOMETRY 节点组。
+    #    同名 Shader/Compositor 节点组（用户自己的资产）不能被误当成 C&T。
     for ng in bpy.data.node_groups:
-        if ng.name == C2T_GROUP_NAME:
+        if ng.type == 'GEOMETRY' and ng.name == C2T_GROUP_NAME:
             return ng, None
     for ng in bpy.data.node_groups:
-        if C2T_GROUP_NAME in ng.name:
+        if ng.type == 'GEOMETRY' and C2T_GROUP_NAME in ng.name:
             return ng, None
     # 2) 从 Blender 自带的 Essentials 资产加载
     try:
@@ -110,12 +111,28 @@ def ensure_c2t_group():
         if not os.path.exists(path):
             return None, (f'找不到 Blender 自带的几何节点资产：\n{path}')
         name = None
+        before = {g.as_pointer() for g in bpy.data.node_groups}
         with bpy.data.libraries.load(path, link=False) as (src, dst):
-            names = [n for n in src.node_groups if C2T_GROUP_NAME in n]
+            # 精确同名优先，避免加载到别的「Curve to Tube ...」变体
+            names = [n for n in src.node_groups if n == C2T_GROUP_NAME]
+            if not names:
+                names = [n for n in src.node_groups if C2T_GROUP_NAME in n]
             if names:
                 name = names[0]
                 dst.node_groups = [name]
-        ng = bpy.data.node_groups.get(name) if name else None
+        # 同名 Shader 节点组占着名字时，Blender 会把加载的几何节点组改名
+        # （Curve to Tube.001），所以不能按名字取 —— 用加载前后的差集找。
+        loaded = [g for g in bpy.data.node_groups
+                  if g.as_pointer() not in before]
+        ng = None
+        for g in loaded:
+            if g.type == 'GEOMETRY' and C2T_GROUP_NAME in g.name:
+                ng = g
+                break
+        if ng is None and name:
+            cand = bpy.data.node_groups.get(name)
+            if cand is not None and cand.type == 'GEOMETRY':
+                ng = cand
         if ng is None:
             return None, '没能从 Essentials 资产里加载 Curve to Tube 节点组'
         return ng, None
@@ -190,15 +207,46 @@ def _attach_c2t(hair_ob, prof_ob, ng):
         except Exception:
             # 少数输入是 object 引用，单独处理
             pass
-    # Profile Object 要按 identifier 写对象引用
+    # Profile Object 要按 identifier 写对象引用；绑定不上就明确失败，
+    # 不能静默吞掉（否则用户得到一条没有轮廓、烘不出管体的曲线）。
     try:
         inputs['Socket_3']['value'] = prof_ob
     except Exception:
         try:
             mod.properties.inputs['Socket_3'] = prof_ob
+        except Exception as e:
+            raise RuntimeError(f'无法把轮廓绑定到 Curve to Tube：{e}')
+    return mod
+
+
+def _discard_curve_object(ob):
+    """删除中途创建失败的曲线对象及其数据块（不留孤儿）。"""
+    if ob is None:
+        return
+    data = getattr(ob, 'data', None)
+    try:
+        bpy.data.objects.remove(ob, do_unlink=True)
+    except Exception:
+        pass
+    if data is not None:
+        try:
+            if data.users == 0:
+                bpy.data.curves.remove(data)
         except Exception:
             pass
-    return mod
+
+
+def _sync_new_curve_color(hair):
+    """分组着色开启时，新曲线同步默认色（根集合未分组对象）。"""
+    if not HS.color_tint_enabled():
+        return
+    try:
+        rgb = HS.DEFAULT_GROUP_COLOR
+        if HS._ORIG_COLOR_KEY not in hair.keys():
+            hair[HS._ORIG_COLOR_KEY] = [float(c) for c in hair.color]
+        hair.color = (rgb[0], rgb[1], rgb[2], 1.0)
+    except Exception:
+        pass
 
 
 def create_initial_hair():
@@ -212,6 +260,14 @@ def create_initial_hair():
     if ng is None:
         raise RuntimeError(err or 'Curve to Tube 节点组不可用')
 
+    # v0.69.0：先安全退出编辑模式，否则连续两次调用 / 从 Cube 的 EDIT_MESH
+    # 调用时会把旧对象留在编辑态，切选中还可能跨类型同时处于 EDIT。
+    if bpy.context.mode != 'OBJECT':
+        try:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        except Exception:
+            pass
+
     root = HS.root_collection(create=True)
     if root is None:
         raise RuntimeError('无法创建根集合「HC 头发」')
@@ -220,54 +276,70 @@ def create_initial_hair():
     hair_name = next_named('hair')
     prof_name = next_named('profile')
 
-    prof = _make_profile(prof_name)
-    hair = _make_hair(hair_name)
-
-    # 轮廓进「HC 轮廓」集合（永不显示），曲线进根集合
-    for c in list(prof.users_collection):
-        c.objects.unlink(prof)
-    if pcol is not None:
-        pcol.objects.link(prof)
-    else:
-        root.objects.link(prof)
-
-    for c in list(hair.users_collection):
-        c.objects.unlink(hair)
-    root.objects.link(hair)
-
-    # 标记 + 显隐
-    HS.tag_object(hair, HS.T_CURVE)
-    prof.hide_viewport = True
-    prof.hide_render = True
-    # 曲线：让用户立刻能看见并编辑（不受当前视图模式影响）
-    hair.hide_viewport = False
-    hair.hide_render = False
+    prof = None
+    hair = None
     try:
-        hair.hide_set(False)
-    except Exception:
-        pass
-    try:
-        hair[HS.JUST_ADOPTED] = True
-    except Exception:
-        pass
+        prof = _make_profile(prof_name)
+        hair = _make_hair(hair_name)
 
-    _attach_c2t(hair, prof, ng)
+        # 轮廓进「HC 轮廓」集合（永不显示），曲线进根集合
+        for c in list(prof.users_collection):
+            c.objects.unlink(prof)
+        if pcol is not None:
+            pcol.objects.link(prof)
+        else:
+            root.objects.link(prof)
 
-    # 登记，避免被 adopt_new_objects 误处理
-    try:
-        HS._remember(hair, prof)
-        HS.prime_user_hide()
-    except Exception:
-        pass
+        for c in list(hair.users_collection):
+            c.objects.unlink(hair)
+        root.objects.link(hair)
 
-    # 选中并进入编辑态的关键一步：设为活动对象
-    try:
-        for ob in bpy.context.selected_objects:
-            ob.select_set(False)
-        hair.select_set(True)
-        bpy.context.view_layer.objects.active = hair
+        # 标记 + 显隐
+        HS.tag_object(hair, HS.T_CURVE)
+        prof.hide_viewport = True
+        prof.hide_render = True
+        # 曲线：让用户立刻能看见并编辑（不受当前视图模式影响）
+        hair.hide_viewport = False
+        hair.hide_render = False
+        try:
+            hair.hide_set(False)
+        except Exception:
+            pass
+        try:
+            hair[HS.JUST_ADOPTED] = True
+        except Exception:
+            pass
+
+        _attach_c2t(hair, prof, ng)
+
+        # 确保轮廓集合没被大纲排除（否则里面对象不可访问）
+        try:
+            HS.unhide_profile_collection()
+        except Exception:
+            pass
+
+        _sync_new_curve_color(hair)
+
+        # 登记，避免被 adopt_new_objects 误处理
+        try:
+            HS._remember(hair, prof)
+            HS.prime_user_hide()
+        except Exception:
+            pass
+
+        # 选中并进入编辑态的关键一步：设为活动对象
+        try:
+            for ob in list(bpy.context.selected_objects):
+                ob.select_set(False)
+            hair.select_set(True)
+            bpy.context.view_layer.objects.active = hair
+        except Exception:
+            pass
     except Exception:
-        pass
+        # 中途失败：清掉已创建的对象/数据块，不留孤儿
+        _discard_curve_object(hair)
+        _discard_curve_object(prof)
+        raise
 
     return {'hair': hair, 'profile': prof,
             'group': HS.short_name(root)}

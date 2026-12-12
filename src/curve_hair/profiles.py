@@ -146,14 +146,15 @@ class CH_OT_haircurve_apply_bevel(bpy.types.Operator):
         prof = active_item(context, "profile")
         if not is_profile(prof):
             return False
-        return any(is_item(o, "haircurve") and o.select_get()
-                   for o in bpy.data.objects)
+        # 用 context.selected_objects：已排除集合里的对象调 select_get() 会崩
+        return any(is_item(o, "haircurve")
+                   for o in getattr(context, 'selected_objects', ()))
 
     def execute(self, context):
         prof = _active_profile(context)
         count = 0
-        for obj in bpy.data.objects:
-            if not (is_item(obj, "haircurve") and obj.select_get()):
+        for obj in getattr(context, 'selected_objects', ()):
+            if not is_item(obj, "haircurve"):
                 continue
             c = obj.data
             c.dimensions = '3D'
@@ -291,28 +292,38 @@ def ensure_in_view_layer(ob):
     except Exception:
         return False
 
-    # 通用兜底：逐层解除它所在集合的 exclude
-    def find_lc(lc, target_col):
-        if lc.collection == target_col:
-            return lc
+    # 通用兜底：找出从根到目标集合的整条 LayerCollection 链，
+    # 沿途每一层都解除 exclude。只解除目标集合自己是不够的 ——
+    # 如果它的父集合被 exclude，对象依然进不了 view layer（用户反馈过）。
+    def find_path(lc, target_col, path):
+        here = path + [lc]
+        try:
+            if lc.collection == target_col:
+                return here
+        except Exception:
+            pass
         for ch in lc.children:
-            r = find_lc(ch, target_col)
+            r = find_path(ch, target_col, here)
             if r is not None:
                 return r
         return None
 
-    fixed = False
-    for col in list(ob.users_collection):
-        lc = find_lc(vl.layer_collection, col)
-        if lc is not None and lc.exclude:
+    changed = False
+    for col in list(getattr(ob, 'users_collection', ()) or ()):
+        chain = find_path(vl.layer_collection, col, [])
+        if not chain:
+            continue
+        for node in chain:
+            if not getattr(node, 'exclude', False):
+                continue
             try:
-                lc.exclude = False
-                fixed = True
+                node.exclude = False
+                changed = True
             except Exception:
                 pass
-    if fixed:
+    if changed:
         try:
-            bpy.context.view_layer.update()
+            vl.update()
         except Exception:
             pass
     try:
@@ -321,13 +332,26 @@ def ensure_in_view_layer(ob):
         return False
 
 
+def _is_snapshot_obj(ob):
+    """快照对象 / 快照里的轮廓副本：它们不该算作"使用轮廓的曲线"。"""
+    if ob is None:
+        return False
+    try:
+        return bool(ob.get('hc_snap_of')) or bool(ob.get('hc_snap_profile_copy'))
+    except Exception:
+        return False
+
+
 def curves_using_profile(prof):
-    """所有正在使用该轮廓对象的曲线（倒角物体或 Curve to Tube 的 Profile Object）。"""
+    """所有正在使用该轮廓对象的曲线（倒角物体或 Curve to Tube 的 Profile Object）。
+    跳过版本快照对象（快照的 C&T 指向的是轮廓副本，不参与共享计数）。"""
     if prof is None:
         return []
     out = []
     for ob in bpy.data.objects:
         if ob.type != 'CURVE' or ob is prof:
+            continue
+        if _is_snapshot_obj(ob):
             continue
         p, _kind = profile_source(ob)
         if p == prof:
@@ -335,26 +359,80 @@ def curves_using_profile(prof):
     return out
 
 
+def _input_socket(mod, key):
+    """取几何节点修改器的某个输入，兼容「属性访问」与「字典下标」两种形态。"""
+    try:
+        inputs = mod.properties.inputs
+    except Exception:
+        return None
+    try:
+        return inputs[key]
+    except Exception:
+        pass
+    try:
+        return getattr(inputs, key)
+    except Exception:
+        return None
+
+
+def _socket_get(sock):
+    try:
+        return sock.value
+    except Exception:
+        pass
+    try:
+        return sock['value']
+    except Exception:
+        return None
+
+
+def _socket_set(sock, val):
+    try:
+        sock.value = val
+        return True
+    except Exception:
+        pass
+    try:
+        sock['value'] = val
+        return True
+    except Exception:
+        return False
+
+
 def set_curve_profile(curve, prof):
-    """把曲线使用的轮廓换成 prof（自动识别倒角 / Curve to Tube 两种来源）。"""
+    """把曲线使用的轮廓换成 prof（自动识别倒角 / Curve to Tube 两种来源）。
+
+    与 profile_source() 对称：只在 'Curve to Tube' 节点组里找，跳过
+    'Smooth by Angle' 之类的其它几何节点组；Socket_3 / Socket_27 都支持。
+    """
+    if curve is None:
+        return False
     old, kind = profile_source(curve)
     if kind == 'BEVEL':
-        curve.data.bevel_object = prof
-        return True
-    if kind == 'TUBE':
-        for m in curve.modifiers:
-            if m.type != 'NODES' or m.node_group is None:
+        try:
+            curve.data.bevel_object = prof
+            return True
+        except Exception:
+            return False
+    for m in curve.modifiers:
+        if m.type != 'NODES' or m.node_group is None:
+            continue
+        if 'Curve to Tube' not in m.node_group.name:
+            continue
+        for key in ('Socket_3', 'Socket_27'):
+            sock = _input_socket(m, key)
+            if sock is None:
                 continue
-            try:
-                cur = m.properties.inputs.Socket_3.value
-            except Exception:
+            cur = _socket_get(sock)
+            if isinstance(cur, bpy.types.Object):
+                if cur is not old:
+                    # 这个 socket 指着别的物体，不要抢
+                    continue
+            elif key == 'Socket_27':
+                # Socket_27 常是「Profile Geometry」几何输入，塞物体无意义
                 continue
-            if cur == old:
-                try:
-                    m.properties.inputs.Socket_3.value = prof
-                    return True
-                except Exception:
-                    return False
+            if _socket_set(sock, prof):
+                return True
     return False
 
 
@@ -369,6 +447,14 @@ def instance_profile(prof, curve):
     # 复制对象【和曲线数据】。注意 bpy Objects.copy() 默认共享 data，
     # 不显式复制数据的话改新轮廓会连带改原轮廓（实测踩过）。
     new_prof = prof.copy()
+    from . import marks as MK
+    # 自定义属性也会被 copy() 带过来：hc_uid 必须删掉，
+    # 否则新轮廓和原轮廓共享同一个 UID（改名/烘焙/快照关联都会串）。
+    try:
+        if MK.CURVE_UID in new_prof.keys():
+            del new_prof[MK.CURVE_UID]
+    except Exception:
+        pass
     if prof.data is not None:
         new_prof.data = prof.data.copy()
     new_prof.name = f"{prof.name}.独享"
@@ -386,7 +472,6 @@ def instance_profile(prof, curve):
     if prof.get('hc_profile'):
         new_prof['hc_profile'] = 1
     # 把标记也带过去（hc_marks 存在对象上，copy() 已带；保险起见再同步一次）
-    from . import marks as MK
     seam, sharp = MK.get_marks(prof)
     if seam or sharp:
         MK.set_marks(new_prof, seam, sharp)
@@ -458,17 +543,27 @@ class CH_OT_profile_instance_for_curve(bpy.types.Operator):
             op.snap0 = op._snapshot()
             op.dirty = False
             op.fit = PF.fit_of(op._splines())
+            # 交互状态一起清空：历史栈里是【原轮廓】的快照，
+            # 留着会让 Ctrl+Z 把原轮廓的点写进新轮廓。
+            op.hist = []
+            op.xform = None
+            op.marquee = None
+            op._marquee_cur = None
+            op.drag = None
             op.sel = []
             op.hover = None
             op.changed = True
             op.target_curve = curve.name
-            if context.area is not None:
+            if getattr(context, 'area', None) is not None:
                 context.area.tag_redraw()
         else:
-            context.view_layer.objects.active = new_prof
+            # 帧编辑器没开：保持原发型曲线为活动对象。
+            # 新轮廓在「HC 轮廓」集合里（可能是被排除/隐藏的集合），
+            # 把它设为 active 会在集合被 exclude 时抛 RuntimeError，
+            # 未被排除时又会让 N 面板显示轮廓本身而变空。
             try:
-                new_prof.select_set(True)
-            except RuntimeError:
+                context.view_layer.objects.active = curve
+            except Exception:
                 pass
 
         self.report({'INFO'},
@@ -539,9 +634,16 @@ def profile_source(obj):
 
 
 def selected_curve_profile(context):
-    """当前选中的曲线（或活动物体）所用的轮廓对象；找不到返回 (None, None, None)。"""
+    """当前选中的曲线（或活动物体）所用的轮廓对象；找不到返回 (None, None, None)。
+
+    快照对象（hc_snap_of / hc_snap_profile_copy）不算 —— 用户在看版本对比时
+    N 面板不该冒出一个"快照用的轮廓"。
+    """
     obj = context.active_object
-    if obj is None or obj.type != 'CURVE':
-        obj = next((o for o in context.selected_objects if o.type == 'CURVE'), None)
+    if obj is None or obj.type != 'CURVE' or _is_snapshot_obj(obj):
+        obj = next((o for o in getattr(context, 'selected_objects', ())
+                    if o.type == 'CURVE' and not _is_snapshot_obj(o)), None)
+    if obj is None:
+        return None, None, None
     prof, kind = profile_source(obj)
     return obj, prof, kind

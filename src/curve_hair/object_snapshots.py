@@ -57,6 +57,41 @@ SNAP_ORIG_PROFILE_UID = 'hc_snap_orig_profile_uid'  # 原轮廓的 uid（应用�
 SNAP_IS_PROFILE_COPY = 'hc_snap_profile_copy'  # 标记：这是轮廓副本
 
 SNAP_TYPE_TAG = 'hc_snap_type'          # 源对象的类型（curve/mesh/profile）
+SNAP_LAST_VER = 'hc_snap_last_ver'      # 源对象 / 快照集合上：已分配过的最大版本号
+
+
+# 复制对象时会从源对象继承的业务属性。快照 / 轮廓副本必须全部剥掉 ——
+# 否则它们会被 hair_sets / 烘焙扫描当成正常对象（收纳时挪走、重新烘焙时覆写）。
+# 注意：`hc_marks` 不在列表里，轮廓副本必须保留它，应用快照时要写回原轮廓。
+_INHERITED_KEYS = (
+    MK.CURVE_UID,               # hc_uid
+    MK.BAKED_FROM,              # hc_baked_from
+    MK.BAKED_FROM_NAME,         # hc_baked_from_name
+    HS.TYPE_TAG,                # hc_type
+    HS.GROUP_OF,                # hc_group_of
+    HS.OBJ_HIDDEN,              # hc_obj_hidden
+    HS.JUST_ADOPTED,            # hc_just_adopted
+    'hc_profile',
+    'hc_hair',
+    'hc_haircurve',
+)
+
+
+def _strip_inherited(ob):
+    """删除复制对象时从源对象继承来的业务属性（保留 hc_marks）。"""
+    if ob is None:
+        return
+    try:
+        keys = list(ob.keys())
+    except Exception:
+        keys = list(_INHERITED_KEYS)
+    for key in keys:
+        if key not in _INHERITED_KEYS:
+            continue
+        try:
+            del ob[key]
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- 判定
@@ -91,9 +126,24 @@ def snap_uid_of(ob):
 # ---------------------------------------------------------------- 集合
 
 def snap_root(create=True):
-    """快照父集合「HC 快照」（挂在根集合 HC 头发 下）。"""
+    """快照父集合「HC 快照」（挂在根集合 HC 头发 下）。
+
+    优先按自定义属性 `hc_snap_root` 查找 —— 集合真名可能被 Blender 截断
+    到 63 字节，不能拿名字当唯一键。
+    """
+    for c in bpy.data.collections:
+        try:
+            if c.get('hc_snap_root'):
+                return c
+        except Exception:
+            pass
+    # 兼容旧文件：集合存在但还没打标记时补上
     col = bpy.data.collections.get(SNAP_ROOT_NAME)
     if col is not None:
+        try:
+            col['hc_snap_root'] = True
+        except Exception:
+            pass
         return col
     if not create:
         return None
@@ -107,13 +157,30 @@ def snap_root(create=True):
 
 
 def snap_collection(uid, create=True):
-    """某个源对象的快照集合 HC_snap_<uid>。"""
+    """某个源对象的快照集合 HC_snap_<uid>。
+
+    优先按 `hc_snap_of` 属性查找。用户 uid 常带中文，`HC_snap_<uid>` 超过
+    63 字节时 Blender 会把集合名截断，`bpy.data.collections.get(全名)` 永远
+    查不到 —— 以前每次创建都会多出一个重复集合。
+    """
     if not uid:
         return None
+    for c in bpy.data.collections:
+        try:
+            if c.get(SNAP_OF) == uid:
+                return c
+        except Exception:
+            pass
     name = SNAP_COLL_PREFIX + _safe_name(uid)
     col = bpy.data.collections.get(name)
     if col is not None:
-        return col
+        # 兼容旧文件：名字对得上但还没写 SNAP_OF
+        try:
+            if not col.get(HS.GROUP_TAG) and not col.get('hc_root'):
+                col[SNAP_OF] = uid
+                return col
+        except Exception:
+            pass
     if not create:
         return None
     parent = snap_root(create=True)
@@ -156,8 +223,13 @@ def list_snapshots(ob):
     return out
 
 
-def next_version(uid):
-    """下一个版本号（单调递增，不复用）。"""
+def next_version(uid, ob=None):
+    """下一个版本号（单调递增，不复用）。
+
+    光看现存快照的最大版本还不够：用户删掉 v002 后，现存最大可能是 v001，
+    下一个就会复用 v002。所以在源对象和快照集合上记录 `hc_snap_last_ver`，
+    取三者最大值 + 1。
+    """
     if not uid:
         return 1
     mx = 0
@@ -167,17 +239,53 @@ def next_version(uid):
                 mx = max(mx, int(o.get(SNAP_VERSION, 0)))
             except Exception:
                 pass
+    col = snap_collection(uid, create=False)
+    if col is not None:
+        try:
+            mx = max(mx, int(col.get(SNAP_LAST_VER, 0) or 0))
+        except Exception:
+            pass
+    if ob is not None:
+        try:
+            mx = max(mx, int(ob.get(SNAP_LAST_VER, 0) or 0))
+        except Exception:
+            pass
     return mx + 1
 
 
 def snapshot_profile_ob(snap):
-    """快照对应的轮廓副本对象（仅发型曲线）；没有返回 None。"""
+    """快照对应的轮廓副本对象（仅发型曲线）；没有返回 None。
+
+    先按名字找；轮廓副本被用户改名后，再按
+    `(SNAP_IS_PROFILE_COPY, SNAP_OF == uid, SNAP_VERSION == ver)` 兜底，
+    这样改名不会误判损坏，删除也不会漏删。
+    """
     if snap is None:
         return None
     name = snap.get(SNAP_PROFILE)
-    if not name:
+    if name:
+        ob = bpy.data.objects.get(name)
+        if ob is not None:
+            return ob
+    uid = snap.get(SNAP_OF)
+    ver = snap.get(SNAP_VERSION)
+    if not uid or ver is None:
         return None
-    return bpy.data.objects.get(name)
+    try:
+        want_ver = int(ver)
+    except Exception:
+        return None
+    for o in bpy.data.objects:
+        try:
+            if not is_profile_copy(o):
+                continue
+            if o.get(SNAP_OF) != uid:
+                continue
+            if int(o.get(SNAP_VERSION, -1)) == want_ver:
+                return o
+        except Exception:
+            pass
+    return None
 
 
 def snap_is_broken(snap):
@@ -219,6 +327,7 @@ def _copy_profile_for(uid, version, prof, col):
     try:
         p = prof.copy()
         p.data = prof.data.copy()
+        _strip_inherited(p)
         col.objects.link(p)
         base = prof.name
         p.name = f'{base}{SNAP_PROFILE_SUFFIX}{version:03d}'
@@ -233,17 +342,27 @@ def _copy_profile_for(uid, version, prof, col):
 
 
 def _point_c2t_at(ob, prof):
-    """把对象上 C&T 修改器的 Profile Object 指向 prof。"""
-    if prof is None:
+    """把对象上【Curve to Tube】修改器的 Profile Object 指向 prof。
+
+    只在 MK.c2t_modifier() 找到的 C&T 修改器上改，绝不盲改同对象上其它
+    NODES 修改器的 'Socket_3'（那可能是用户的另一个节点组）。
+    兼容官方资产不同版本的 Socket_3 / Socket_27。
+    """
+    if prof is None or ob is None:
         return
-    for m in ob.modifiers:
-        if m.type != 'NODES' or m.node_group is None:
+    mod = MK.c2t_modifier(ob)
+    if mod is None or mod.type != 'NODES':
+        return
+    for ident in ('Socket_3', 'Socket_27'):
+        try:
+            mod.properties.inputs[ident]['value'] = prof
             continue
-        for ident in ('Socket_3',):
-            try:
-                m.properties.inputs[ident]['value'] = prof
-            except Exception:
-                pass
+        except Exception:
+            pass
+        try:
+            getattr(mod.properties.inputs, ident).value = prof
+        except Exception:
+            pass
 
 
 def create_snapshot(ob, note=''):
@@ -265,25 +384,27 @@ def create_snapshot(ob, note=''):
     if col is None:
         return None
 
-    ver = next_version(uid)
+    ver = next_version(uid, ob)
 
     # ---- 复制对象本体
     try:
+        # 编辑模式下 data 里还是旧几何，必须先把编辑结果写回对象数据
+        if getattr(ob, 'mode', 'OBJECT') == 'EDIT':
+            try:
+                ob.update_from_editmode()
+            except Exception:
+                pass
         snap = ob.copy()
         snap.data = ob.data.copy() if ob.data is not None else None
     except Exception:
         return None
     col.objects.link(snap)
 
+    # ---- 快照对象【不存任何源业务属性】（hc_uid / hc_baked_from / hc_type ...）
+    _strip_inherited(snap)
+
     base = ob.name
     snap.name = f'{SNAP_OBJ_PREFIX}{_safe_name(uid)}_v{ver:03d}'
-
-    # ---- 快照对象【不存 hc_uid】（避免和源对象冲突）
-    try:
-        if MK.CURVE_UID in snap.keys():
-            del snap[MK.CURVE_UID]
-    except Exception:
-        pass
 
     # ---- 元数据
     try:
@@ -296,9 +417,19 @@ def create_snapshot(ob, note=''):
     except Exception:
         pass
 
-    # ---- 发型曲线：复制轮廓 + 改 C&T 指向
+    # ---- 版本号水位：删掉中间版本后也不复用
+    try:
+        col[SNAP_LAST_VER] = ver
+    except Exception:
+        pass
+    try:
+        ob[SNAP_LAST_VER] = ver
+    except Exception:
+        pass
+
+    # ---- 发型曲线：复制轮廓 + 改 C&T / 倒角指向
     if ob.type == 'CURVE':
-        prof, _kind = MK.curve_profile(ob)
+        prof, kind = MK.curve_profile(ob)
         if prof is not None and prof != ob:
             # 记录原轮廓的 uid —— 应用快照时按它定位，不依赖源对象当前的修改器
             # （用户可能删掉/换掉修改器，那时靠 curve_profile() 找不到原轮廓）
@@ -312,13 +443,67 @@ def create_snapshot(ob, note=''):
                     snap[SNAP_PROFILE] = p_copy.name
                 except Exception:
                     pass
-                _point_c2t_at(snap, p_copy)
+                if kind == 'BEVEL':
+                    # 原生倒角：只改 data.bevel_object，不动修改器
+                    try:
+                        if snap.data is not None:
+                            snap.data.bevel_object = p_copy
+                    except Exception:
+                        pass
+                else:
+                    _point_c2t_at(snap, p_copy)
 
     _lock_snapshot(snap)
     return snap
 
 
 # ---------------------------------------------------------------- 显隐
+
+def _ensure_collection_visible(col):
+    """确保集合没有被 hide_viewport / 大纲 exclude 挡住。"""
+    if col is None:
+        return
+    try:
+        col.hide_viewport = False
+    except Exception:
+        pass
+    try:
+        col.hide_render = False
+    except Exception:
+        pass
+    try:
+        vl = bpy.context.view_layer
+    except Exception:
+        return
+
+    def find_lc(lc, target):
+        if lc.collection == target:
+            return lc
+        for ch in lc.children:
+            r = find_lc(ch, target)
+            if r is not None:
+                return r
+        return None
+
+    try:
+        lc = find_lc(vl.layer_collection, col)
+    except Exception:
+        return
+    if lc is None:
+        return
+    try:
+        lc.exclude = False
+    except Exception:
+        pass
+    try:
+        lc.hide_viewport = False
+    except Exception:
+        pass
+    try:
+        vl.update()
+    except Exception:
+        pass
+
 
 def show_snapshot(snap):
     """只显示这一个快照，隐藏同源对象的其它快照和源对象本身。
@@ -333,6 +518,9 @@ def show_snapshot(snap):
     uid = snap_uid_of(snap)
     if not uid:
         return False
+    # 先保证快照集合本身没被隐藏 / 排除，否则对象打开了也看不见
+    _ensure_collection_visible(snap_root(create=False))
+    _ensure_collection_visible(snap_collection(uid, create=False))
     # 隐藏同 uid 的所有快照
     for o in bpy.data.objects:
         if o.get(SNAP_OF) != uid:
@@ -359,7 +547,13 @@ def show_snapshot(snap):
 
 
 def show_original(ob):
-    """隐藏该对象的所有快照，恢复显示源对象。"""
+    """隐藏该对象的所有快照，恢复显示源对象。
+
+    v0.68.0：受 hair_sets 管理的对象必须走 `sync_object_visibility()`，
+    严格遵循 `desired_visible()` —— 不能强行点亮隐藏分组里的对象，也不能
+    用 hide_set(False) 抹掉用户按 H 留下的临时隐藏。只有未纳管的普通
+    对象才直接写 hide_viewport。
+    """
     if ob is None:
         return False
     uid = MK.curve_uid(ob)
@@ -373,11 +567,26 @@ def show_original(ob):
             o.hide_set(True)
         except Exception:
             pass
+
+    managed = False
     try:
-        ob.hide_viewport = False
-        ob.hide_set(False)
+        managed = (HS.object_type(ob) is not None
+                   or HS.group_of_object(ob) is not None)
     except Exception:
-        pass
+        managed = False
+    if managed:
+        try:
+            HS.sync_object_visibility(ob)
+        except Exception:
+            try:
+                ob.hide_viewport = False
+            except Exception:
+                pass
+    else:
+        try:
+            ob.hide_viewport = False
+        except Exception:
+            pass
     return True
 
 
@@ -415,13 +624,139 @@ def _find_source(uid):
 
 # ---------------------------------------------------------------- 应用
 
+def _remove_data_block(data):
+    """数据块的 users 归零后按类型删除，避免孤儿泄漏。"""
+    if data is None:
+        return
+    try:
+        if int(data.users) != 0:
+            return
+    except Exception:
+        return
+    try:
+        if isinstance(data, bpy.types.Mesh):
+            bpy.data.meshes.remove(data)
+        elif isinstance(data, bpy.types.Curve):
+            bpy.data.curves.remove(data)
+    except Exception:
+        pass
+
+
+def _ensure_object_mode(target=None):
+    """把当前模式安全切回 OBJECT（例如 target / 原轮廓正在编辑模式）。"""
+    try:
+        if bpy.context.mode == 'OBJECT':
+            return True
+    except Exception:
+        return True
+    try:
+        bpy.ops.object.mode_set(mode='OBJECT')
+        return True
+    except Exception:
+        pass
+    try:
+        if target is not None:
+            bpy.context.view_layer.objects.active = target
+        bpy.ops.object.mode_set(mode='OBJECT')
+        return True
+    except Exception:
+        return False
+
+
+def _copy_transform(src, dst):
+    """恢复对象变换（位置 / 旋转 / 缩放）。"""
+    for attr in ('location', 'rotation_mode', 'rotation_euler',
+                 'rotation_quaternion', 'rotation_axis_angle', 'scale'):
+        try:
+            sv = getattr(src, attr)
+        except Exception:
+            continue
+        try:
+            setattr(dst, attr, sv)
+            continue
+        except Exception:
+            pass
+        try:
+            dv = getattr(dst, attr)
+            n = min(len(sv), len(dv))
+            for i in range(n):
+                dv[i] = sv[i]
+        except Exception:
+            pass
+
+
+def _restore_material_slots(src, dst):
+    """恢复 OBJECT 级材质槽（DATA 级材质跟着 data.copy() 走）。"""
+    try:
+        s_slots = list(src.material_slots)
+        d_slots = list(dst.material_slots)
+    except Exception:
+        return
+    for i, s_slot in enumerate(s_slots):
+        if i >= len(d_slots):
+            break
+        try:
+            if getattr(s_slot, 'link', 'DATA') != 'OBJECT':
+                continue
+        except Exception:
+            continue
+        d_slot = d_slots[i]
+        try:
+            d_slot.link = 'OBJECT'
+        except Exception:
+            pass
+        try:
+            d_slot.material = s_slot.material
+        except Exception:
+            pass
+
+
+def _restore_vertex_groups(src, dst):
+    """对齐目标对象的顶点组名字与顺序（权重按索引存储）。
+
+    Blender 5.2 在 `dst.data = new_data` 时会按新数据里的 deform 权重自动
+    重建同名顶点组。这里不再 clear（clear 会清掉刚换上的权重），只做名字对齐：
+      · 名字完全一致 → 什么都不做
+      · 多出来的组从末尾删掉
+      · 名字不同 → 按索引改名；缺少的补建
+    """
+    try:
+        desired = [vg.name for vg in src.vertex_groups]
+    except Exception:
+        return
+    try:
+        cur = [vg.name for vg in dst.vertex_groups]
+    except Exception:
+        cur = []
+    if cur == desired:
+        return
+    # 先从末尾删掉多出来的组（不移动其它索引）
+    while True:
+        try:
+            if len(dst.vertex_groups) <= len(desired):
+                break
+            dst.vertex_groups.remove(dst.vertex_groups[-1])
+        except Exception:
+            break
+    for i, name in enumerate(desired):
+        try:
+            if i < len(dst.vertex_groups):
+                if dst.vertex_groups[i].name != name:
+                    dst.vertex_groups[i].name = name
+            else:
+                dst.vertex_groups.new(name=name)
+        except Exception:
+            pass
+
+
 def apply_snapshot(snap, target):
     """把快照内容写回原对象。返回 (成功, 提示信息)。
 
-    - 数据：target.data = snap.data.copy()（顶点组跟着 data 走，实测不会丢）
+    - 数据：target.data = snap.data.copy()（顶点组按快照顺序重建）
     - 修改器：清空后按快照重建
     - 轮廓（发型曲线）：用快照的轮廓副本数据【覆盖原轮廓对象】，
-      C&T 指针不动 —— 如果该轮廓被多条曲线共用，会连带影响它们（预期行为）
+      C&T / 倒角指针改回原轮廓 —— 如果该轮廓被多条曲线共用，会连带影响
+      它们（预期行为）
     """
     if snap is None or target is None:
         return False, '参数为空'
@@ -429,9 +764,33 @@ def apply_snapshot(snap, target):
         return False, '不能把快照应用到快照对象上'
     if snap.data is None:
         return False, '快照没有数据'
+    if snap.type != target.type:
+        return False, f'类型不匹配：快照是 {snap.type}，原对象是 {target.type}'
+
+    # ---- 轮廓副本丢失：立刻返回，绝不继续把原曲线 C&T 写坏成 None
+    want_profile = snap.get(SNAP_PROFILE)
+    p_copy = snapshot_profile_ob(snap)
+    if want_profile and p_copy is None:
+        return False, '快照的轮廓副本已丢失，无法应用'
+
+    # 编辑模式下替换数据会出错，先安全切回 OBJECT
+    _ensure_object_mode(target)
+
+    # ---- 先把所有新数据准备好，再执行替换（任一步失败都不破坏原对象）
+    try:
+        new_data = snap.data.copy()
+    except Exception as e:
+        return False, f'复制快照数据失败：{e}'
+    new_prof_data = None
+    prof_marks = None
+    if p_copy is not None:
+        try:
+            new_prof_data = p_copy.data.copy()
+            prof_marks = MK.get_marks(p_copy)
+        except Exception as e:
+            return False, f'复制轮廓数据失败：{e}'
 
     # ---- 轮廓（先处理，避免曲线重建后引用失效）
-    p_copy = snapshot_profile_ob(snap)
     orig_prof = None
     if p_copy is not None:
         # v0.67.2：优先按【快照记录的原轮廓 uid】定位。
@@ -449,21 +808,48 @@ def apply_snapshot(snap, target):
             return False, '原对象的轮廓就是它自己，无法应用'
         try:
             # 用副本数据覆盖原轮廓的数据
-            old_data = orig_prof.data
-            orig_prof.data = p_copy.data.copy()
-            if old_data is not None and old_data.users == 0:
-                try:
-                    bpy.data.curves.remove(old_data)
-                except Exception:
-                    pass
+            old_prof_data = orig_prof.data
+            orig_prof.data = new_prof_data
+            _remove_data_block(old_prof_data)
+            # 轮廓点标记是对象级属性，不跟 data 走 —— 显式写回原轮廓
+            if prof_marks is not None:
+                MK.set_marks(orig_prof, prof_marks[0], prof_marks[1])
         except Exception as e:
             return False, f'覆盖轮廓失败：{e}'
 
     # ---- 数据
+    #
+    # 顶点组必须先清空、再换 data、最后重建：
+    #   `vertex_groups.clear()` 会连带清掉当前 data 上的 deform 权重。
+    #   若先换 data 再 clear，快照里的权重就全丢了。
+    old_groups = []
+    if snap.type == 'MESH':
+        try:
+            old_groups = [vg.name for vg in target.vertex_groups]
+        except Exception:
+            old_groups = []
     try:
-        target.data = snap.data.copy()
+        if snap.type == 'MESH':
+            try:
+                target.vertex_groups.clear()
+            except Exception:
+                pass
+        old_data = target.data
+        target.data = new_data
+        _remove_data_block(old_data)
     except Exception as e:
+        # 失败时尽量把原有顶点组名补回去（旧 data 上的权重还在）
+        if snap.type == 'MESH':
+            for name in old_groups:
+                try:
+                    target.vertex_groups.new(name=name)
+                except Exception:
+                    pass
         return False, f'写回数据失败：{e}'
+
+    # ---- 顶点组：网格要按快照顺序重建（权重按索引存储）
+    if snap.type == 'MESH':
+        _restore_vertex_groups(snap, target)
 
     # ---- 修改器：清空后按快照重建
     try:
@@ -478,22 +864,32 @@ def apply_snapshot(snap, target):
     except Exception as e:
         return False, f'重建修改器失败：{e}'
 
-    # ---- 修正几何节点修改器的对象引用（v0.67.1）
+    # ---- 修正几何节点 / 倒角的轮廓引用（v0.67.1）
     #
     # 坑：快照的 C&T 指向【轮廓副本】，直接照搬设置会让原对象的 C&T 也指向
     # 副本 —— 那原对象就依赖快照集合了，删快照就断。
     # 这里把「指向快照轮廓副本」的引用改回「指向原对象的轮廓」。
     _repoint_profile_refs(target, p_copy, orig_prof)
 
+    # ---- 对象变换 + OBJECT 级材质槽
+    _copy_transform(snap, target)
+    _restore_material_slots(snap, target)
+
     return True, '已应用'
 
 
 def _repoint_profile_refs(target, snap_prof, orig_prof):
-    """把 target 上指向 snap_prof 的几何节点对象输入，改回 orig_prof。"""
+    """把 target 上指向 snap_prof 的几何节点对象输入 / 倒角，改回 orig_prof。"""
     if target is None or snap_prof is None or orig_prof is None:
         return
     if orig_prof == snap_prof:
         return
+    # 原生倒角（Bevel 曲线）
+    try:
+        if target.data is not None and target.data.bevel_object == snap_prof:
+            target.data.bevel_object = orig_prof
+    except Exception:
+        pass
     for m in target.modifiers:
         if m.type != 'NODES' or m.node_group is None:
             continue
@@ -514,47 +910,108 @@ def _repoint_profile_refs(target, snap_prof, orig_prof):
                     pass
 
 
-_MOD_ATTRS = (
-    'levels', 'render_levels', 'subdivision_type', 'use_limit_surface',
-    'quality', 'uv_smooth', 'boundary_smooth', 'use_creases',
-    'show_only_control_edges', 'use_clip', 'use_mirror_merge',
-    'merge_threshold', 'mirror_object', 'use_mirror_vertex_groups',
-    'use_mirror_u', 'use_mirror_v', 'offset', 'thickness',
-    'use_even_offset', 'use_quality_normals', 'use_rim',
-    'show_viewport', 'show_render', 'use_axis', 'use_bisect_axis',
+_MOD_COMMON_ATTRS = (
+    'show_viewport', 'show_render', 'show_in_editmode', 'show_on_cage',
 )
 
 
 def _copy_modifier_settings(src, dst):
-    """把修改器设置从 src 复制到 dst（几何节点要单独处理）。"""
+    """把修改器设置从 src 复制到 dst。
+
+    NODES：复制节点组 + 全部 INPUT socket（含 use_attribute / attribute_name）。
+    其它：遍历 bl_rna.properties 通用复制 —— 覆盖 MIRROR / SUBSURF / ARRAY /
+          BEVEL / SOLIDIFY / CURVE / WELD / DISPLACE / SMOOTH / SIMPLE_DEFORM /
+          SHRINKWRAP 等所有修改器参数，不再依赖手写白名单。
+    两类都复制 show_viewport / show_render / show_in_editmode / show_on_cage。
+    """
+    # 通用开关（NODES 也要）
+    for attr in _MOD_COMMON_ATTRS:
+        try:
+            if hasattr(src, attr) and hasattr(dst, attr):
+                setattr(dst, attr, getattr(src, attr))
+        except Exception:
+            pass
+
     if src.type == 'NODES':
         try:
+            if src.node_group is None:
+                return
             dst.node_group = src.node_group
-            for item in src.node_group.interface.items_tree:
-                if getattr(item, 'in_out', '') != 'INPUT':
-                    continue
-                ident = item.identifier
-                try:
-                    val = src.properties.inputs[ident]['value']
-                    dst.properties.inputs[ident]['value'] = val
-                except Exception:
-                    pass
-            return
         except Exception:
             return
-    for attr in _MOD_ATTRS:
-        if not hasattr(src, attr) or not hasattr(dst, attr):
+        try:
+            items = list(src.node_group.interface.items_tree)
+        except Exception:
+            items = []
+        for item in items:
+            if getattr(item, 'item_type', None) != 'SOCKET':
+                continue
+            if getattr(item, 'in_out', '') != 'INPUT':
+                continue
+            ident = getattr(item, 'identifier', None)
+            if not ident:
+                continue
+            try:
+                s_io = src.properties.inputs[ident]
+                d_io = dst.properties.inputs[ident]
+            except Exception:
+                continue
+            try:
+                d_io['value'] = s_io['value']
+            except Exception:
+                try:
+                    d_io.value = s_io.value
+                except Exception:
+                    pass
+            # 属性输入（Attribute / Named Attribute 等）
+            for attr in ('use_attribute', 'attribute_name'):
+                try:
+                    if attr in s_io.keys():
+                        d_io[attr] = s_io[attr]
+                        continue
+                except Exception:
+                    pass
+                try:
+                    if hasattr(s_io, attr):
+                        setattr(d_io, attr, getattr(s_io, attr))
+                except Exception:
+                    pass
+        return
+
+    # 非几何节点：通用属性复制
+    try:
+        props = list(src.bl_rna.properties)
+    except Exception:
+        return
+    for prop in props:
+        ident = getattr(prop, 'identifier', '')
+        if not ident or ident in {'rna_type', 'name', 'type'}:
             continue
         try:
-            sv = getattr(src, attr)
-            if isinstance(sv, (int, float, bool, str)):
-                setattr(dst, attr, sv)
-            elif hasattr(sv, '__len__') and not isinstance(sv, str):
-                dv = getattr(dst, attr)
-                for i in range(min(len(sv), len(dv))):
-                    dv[i] = sv[i]
+            if prop.is_readonly:
+                continue
+        except Exception:
+            pass
+        if not hasattr(dst, ident):
+            continue
+        try:
+            sv = getattr(src, ident)
+        except Exception:
+            continue
+        try:
+            if isinstance(sv, str) or sv is None:
+                setattr(dst, ident, sv)
+            elif isinstance(sv, (int, float, bool)):
+                setattr(dst, ident, sv)
+            elif hasattr(sv, '__len__'):
+                dv = getattr(dst, ident)
+                if hasattr(dv, '__len__') and len(dv) == len(sv):
+                    for i in range(len(sv)):
+                        dv[i] = sv[i]
+                else:
+                    setattr(dst, ident, sv)
             else:
-                setattr(dst, attr, sv)
+                setattr(dst, ident, sv)
         except Exception:
             pass
 
@@ -686,6 +1143,19 @@ class CH_OT_snap_show_original(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class CH_OT_snap_hide_all(bpy.types.Operator):
+    """隐藏所有快照（退出快照预览，只看原对象）"""
+    bl_idname = 'curve_hair.snap_hide_all'
+    bl_label = '隐藏全部快照'
+    bl_description = '隐藏所有快照对象，回到只看原对象的状态'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        n = hide_all_snapshots()
+        self.report({'INFO'}, f'已隐藏 {n} 个快照')
+        return {'FINISHED'}
+
+
 class CH_OT_snap_apply(bpy.types.Operator):
     """把选中的快照内容应用回原对象"""
     bl_idname = 'curve_hair.snap_apply'
@@ -722,6 +1192,12 @@ class CH_OT_snap_apply(bpy.types.Operator):
         if not ok:
             self.report({'ERROR'}, msg)
             return {'CANCELLED'}
+        # 应用完不要把用户留在「被锁定的快照预览」里：隐藏该源对象的快照、
+        # 恢复显示原对象（受管理的对象会遵循 desired_visible）。
+        try:
+            show_original(target)
+        except Exception:
+            hide_all_snapshots()
         self.report({'INFO'}, f'已应用快照到「{target.name}」')
         return {'FINISHED'}
 
@@ -743,7 +1219,7 @@ class CH_OT_snap_delete(bpy.types.Operator):
         if not delete_snapshot(snap):
             self.report({'WARNING'}, '删除失败')
             return {'CANCELLED'}
-        cleanup_empty_collection(uid)
+        # delete_snapshot() 内部已经清理空集合，这里不再重复调用
         self.report({'INFO'}, f'已删除快照 v{ver}')
         return {'FINISHED'}
 
@@ -778,6 +1254,14 @@ class CH_OT_snap_set_note(bpy.types.Operator):
 
 # ---------------------------------------------------------------- 面板
 
+def _op(layout, idname, **kw):
+    """layout.operator() 在算子未注册时返回 None；统一判空避免面板崩。"""
+    try:
+        return layout.operator(idname, **kw)
+    except Exception:
+        return None
+
+
 class CH_PT_object_snaps(bpy.types.Panel):
     """对象快照：基于单个对象的版本快照"""
     bl_idname = 'CH_PT_object_snaps'
@@ -789,17 +1273,26 @@ class CH_PT_object_snaps(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        ob = context.active_object
+        ob = getattr(context, 'active_object', None)
 
         # ---- 当前对象
         if ob is None:
             box = layout.box()
             box.label(text='先选中一个网格或曲线对象', icon='INFO')
+            _op(layout, 'curve_hair.snap_hide_all',
+                text='隐藏全部快照', icon='HIDE_ON')
             return
         if is_snapshot(ob):
             box = layout.box()
             box.label(text=f'当前是快照对象：{ob.name}', icon='INFO')
             box.label(text='  请选中原对象再操作')
+            _op(layout, 'curve_hair.snap_hide_all',
+                text='隐藏全部快照', icon='HIDE_ON')
+            return
+        # 只支持网格 / 曲线，摄像机和空物体不渲染创建 / 应用 / 显示原对象
+        if ob.type not in {'CURVE', 'MESH'}:
+            box = layout.box()
+            box.label(text='对象快照只支持网格和曲线对象', icon='INFO')
             return
 
         kind = HS.object_type(ob)
@@ -829,30 +1322,45 @@ class CH_PT_object_snaps(bpy.types.Panel):
                     row.alert = True
                 # 单选：显示按钮（当前可见的用不同图标）
                 visible = not s.hide_viewport
-                op = row.operator('curve_hair.snap_show', text=f'v{ver:03d}',
-                                  icon='RADIOBUT_ON' if visible else 'RADIOBUT_OFF',
-                                  depress=visible)
-                op.name = s.name
+                op = _op(row, 'curve_hair.snap_show',
+                         text=f'v{ver:03d}',
+                         icon='RADIOBUT_ON' if visible else 'RADIOBUT_OFF',
+                         depress=visible)
+                if op is not None:
+                    op.name = s.name
                 row.label(text=short_t)
                 if broken:
                     row.label(text='轮廓丢失', icon='ERROR')
                 elif note:
                     row.label(text=note)
+                # 应用快照（轮廓副本丢失时禁用）
+                op = _op(row, 'curve_hair.snap_apply',
+                         text='应用', icon='CHECKMARK')
+                if op is not None:
+                    op.name = s.name
+                    if broken:
+                        try:
+                            op.enabled = False
+                        except Exception:
+                            pass
                 # 备注
-                op = row.operator('curve_hair.snap_set_note', text='',
-                                  icon='TEXT')
-                op.name = s.name
+                op = _op(row, 'curve_hair.snap_set_note', text='',
+                         icon='TEXT')
+                if op is not None:
+                    op.name = s.name
                 # 删除
-                op = row.operator('curve_hair.snap_delete', text='',
-                                  icon='X')
-                op.name = s.name
+                op = _op(row, 'curve_hair.snap_delete', text='', icon='X')
+                if op is not None:
+                    op.name = s.name
 
         # ---- 操作按钮
         layout.separator()
         row = layout.row(align=True)
-        row.operator('curve_hair.snap_create', text='创建快照', icon='ADD')
-        row.operator('curve_hair.snap_show_original', text='显示原对象',
-                     icon='LOOP_BACK')
+        _op(row, 'curve_hair.snap_create', text='创建快照', icon='ADD')
+        _op(row, 'curve_hair.snap_show_original', text='显示原对象',
+            icon='LOOP_BACK')
+        _op(layout, 'curve_hair.snap_hide_all',
+            text='隐藏全部快照（退出预览）', icon='HIDE_ON')
 
         # 提示
         if snaps:
@@ -865,6 +1373,7 @@ classes = (
     CH_PT_object_snaps,
     CH_OT_snap_show,
     CH_OT_snap_show_original,
+    CH_OT_snap_hide_all,
     CH_OT_snap_apply,
     CH_OT_snap_delete,
     CH_OT_snap_set_note,

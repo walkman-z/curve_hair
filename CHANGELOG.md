@@ -1,3 +1,51 @@
+## [0.68.0] - 2026-12-12
+
+全项目 15 个模块系统性 Code Review 后集中修复 6 个批次（含全部 5 个 P0 与 20+ 项 P1/P2 缺陷），新增 6 个专项无头回归套件共 376 条断言。
+
+### 修复
+
+- **系统性 handler 持久化与热重载残留兜底**（`hair_sets.py` / `marks.py` / `tube2.py` / `reload.py`）
+  - 根因：`on_depsgraph_update`、`on_load_post`、`_on_load_post`、`_depsgraph_update` 均未加 `@bpy.app.handlers.persistent`，用户执行 `File > Open/New` 后 Blender 会自动移除所有非 persistent handler，导致自动纳管、H 键捕获、UID 迁移、HC 轮廓防排除永久失效。
+  - 修复：4 个核心 handler 全部补充 `@bpy.app.handlers.persistent`，`unregister()` 改用 `while ... remove()` 清空；`reload.py` 新增 `_sweep_stale_handlers()` 在热重载时按包前缀兜底清理异常残留 handler，并删除死常量 `_UNSAFE_CLASSES`。
+
+- **烘焙崩溃、UID 冲突与顶点组丢失**（`marks.py`）
+  - **P0 批量烘焙默认视图下崩溃**：默认「只看网格」模式将曲线 `hide_viewport=True`，`CH_OT_bake_all_curves` 直接调 `select_set(True)` 抛 `RuntimeError`。改为先校验视图层归属并在 `try/finally` 中临时打开 `hide_viewport`（失败还原）。
+  - **P1 `Shift+D` 撞 UID 与按名覆写**：复制曲线会保留 `hc_uid`，原 `ensure_uid()` 不检重且 `_bake_marked` 先按名后按 UID 查找，导致覆写原曲线网格或用户同名普通网格。现 `ensure_uid()` 检测非快照对象重复并给副本重新分配 UID；`_bake_marked` 改为 UID 优先，按名兜底严格校验归属且跳过快照。
+  - **P1 失败未恢复隐藏与静默关闭用户修改器**：`CANCELLED` 分支现已恢复 `src.hide_viewport = True`；删除前置修改器报错前把用户修改器 `show_viewport` 设为 `False` 的副作用。
+  - **P1 顶点组置换与 Mirror Merge/退化面丢失**：`build_point_vertex_groups` 应用 `solve_by_index` 置换；`apply_vertex_groups` 优先按组名从求值网格迁移 deform 权重，Mirror Merge 或 Caps 清理后不再整批丢弃顶点组。
+  - **P2 清理**：空网格早退释放 `me`；`c2t_modifier()` 退路排除 `Smooth by Angle`；关闭菜单绘制期同步写盘日志（`_DEBUG_MENU_LOG = False`）。
+
+- **轮廓帧编辑器与轮廓操作**（`profile_frame.py` / `profiles.py` / `panel.py`）
+  - **P0 幽灵模态与缺 `cancel()`**：外部调用 `_end()` 无法终止已注册的 modal handler 且切文件/删对象时 `_draw_frames()` 持续抛 `ReferenceError`。新增 `_closed` / `_op_stale()` 入口校验、实现 `cancel()`、`_draw_frames()` 防护失效 `StructRNA`、`unregister()` 先结束存活会话。
+  - **P0 多 spline 同时删点（`X` 键）崩溃**：`splines.clear()` 使外层缓存的 `sps` 失效且未降序遍历，`_remap_marks_delete` 误判 `active_k == 0`。改为 `sorted(per_k.items(), reverse=True)` 逐轮重取 `_splines()` 且仅当 `k == 0` 重映射标记。
+  - **P1/P2 交互与绘制**：G/S 数值输入补 `v == 'PRESS'` 与小键盘 `.`/`-`；拖点/G/S/标边均设 `dirty = True` 压撤销；`_dot()`/填充/框选绘制前显式 `bind()` 着色器；修复空轮廓、悬停次级 spline 误标主 spline、`_marquee_cur`、双击删点选区移位、`area` 判空与开放轮廓插点。
+  - **P1/P2 轮廓与面板**：`instance_profile()` 清除新轮廓 `hc_uid`；无帧编辑器时实例化保持曲线为 active 避免 `exclude` 崩溃或面板变空，有编辑器时清空历史与交互态；`ensure_in_view_layer` 递归解除祖先 `exclude`；`set_curve_profile` 对齐 `Socket_3`/`Socket_27`；排除快照对象；`panel.py` 所有 `layout.operator()` 补判空。
+
+- **对象快照与跨模块隔离**（`object_snapshots.py` / `hair_sets.py` / `mesh_tools.py`）
+  - **P0 业务属性污染**：快照对象与轮廓副本复制后现统一剥离 `hc_uid` / `hc_baked_from` / `hc_type` / `hc_group_of` / `hc_obj_hidden` / `hc_profile` 等源属性（轮廓副本保留 `hc_marks`），并补齐 `hair_sets.py`、`mesh_tools.py`、`marks.py`、`profiles.py` 的 `is_snapshot` 隔离，避免烘焙覆盖或收纳挪走快照。
+  - **P1 面板补回「应用快照」按钮与「隐藏全部快照」**：为快照行补齐 `curve_hair.snap_apply`（损坏时禁用）、过滤非 `CURVE`/`MESH` 对象、所有算子 `_op()` 判空。
+  - **P1 `apply_snapshot` 完整恢复与安全拦截**：轮廓副本丢失直接拦停不写坏 C&T；`create_snapshot` 编辑态先 `update_from_editmode()`；应用时安全切 `OBJECT`、按「清旧组→换 data→对齐组名」保留顶点组权重、写回 `hc_marks`/变换/OBJECT 材质槽、清理孤儿 `target.data`；修改器复制改为通用 `bl_rna.properties` + `NODES` 完整开关与属性输入；修复 Bevel 曲线快照与精准 C&T 定位。
+  - **P1 UID 查集合、版本递增与显隐对齐**：`snap_collection()` 按 `hc_snap_of` 查找解决中文长名 >63 字节截断建重复集合；版本号记录 `hc_snap_last_ver` 严格单调递增；`show_original()` 走 `hair_sets.sync_object_visibility()`，`apply_view_mode()` 自动隐藏预览快照。
+
+- **集合、大纲、网格工具与初始化**（`hair_outliner.py` / `hair_sets.py` / `mesh_tools.py` / `hair_init.py`）
+  - **P0 `exclude` 集合选对象崩溃**：`CH_OT_select_object` 先验 `view_layer.objects` 并拷贝选区遍历。
+  - **P1 `hc_view_mode` 类型错误**：`EnumProperty` `get`/`set` 改为 `int` 索引与字符串 key 双向映射，并幂等挂载 Scene 属性。
+  - **P1 过滤框与重命名**：大纲过滤框支持匹配对象名与分组名；`CH_OT_group_rename` 判重、先改名后改标并保持稳定 `hc_group_id` 不变；分组颜色统一走 `HS.group_color()`；自动平滑角度判 `is not None`。
+  - **P1 网格着色与性能**：`mesh_tools.set_shade()` 编辑态临时切 `OBJECT` 并恢复，隐藏对象临时解除或直挂已有 `Smooth by Angle` 节点组，消除选区污染；纳入根集合未分组对象；全清多个匹配修改器；`shade_state()` 改短路遍历消除绘制卡顿。
+  - **P1 `hair_sets` 与 `hair_init`**：修复点闭眼反向写 `hide_set(True)` 闭环与 `JUST_ADOPTED` 统一；`root_collection`/`profiles_collection` 严格校验标记绝不复用用户同名集合；清理失效指针防 ABA 复用并加 depsgraph 重入守卫；`create_initial_hair()` 先切 `OBJECT` 防跨类型多 EDIT、仅认 `GEOMETRY` 节点组并加异常回滚。
+
+- **参考图与两段轮廓管型**（`reference.py` / `tube2.py`）
+  - `reference.py`：路径先经 `bpy.path.abspath()` 支持 `//...` 相对路径；大小写兜底验 `os.path.isfile`；损坏/0×0 图拦截且 `front` 失败报错不留脏数据；横屏图按最长边换算身高缩放；`REF` 集合打 `hc_ref_root` 标记隔离并确保链入当前场景；补 `'UNDO'`、修面板矛盾提示、目录结果按 `(path, mtime)` 缓存、去 `_PROPS_READY` 实现真正幂等。
+  - `tube2.py`：`_flush()` 改名源曲线保留子网格、外部轮廓双写 UID 关联；`_signature()` 完整采样全部控制点与 `P_SMOOTH`；烘焙复制 `matrix_world` 并安全取消选中；`edit_builtin` 失败清理临时对象与 `on_end`；默认半径缩放、空曲线清几何、缩点支持与 `unregister()` 注销 timer。
+
+- **打包清理**（`tools/build.py`）
+  - 排除 `*.blend1` 备份文件，不再将其打入发布 zip。
+
+### 测试
+- 新增 6 个专项回归测试套件，合计 376 条断言全部通过：
+  `test_persistent_handlers.py` (22)、`test_marks_fixes.py` (45)、`test_frame_and_profiles_fixes.py` (61)、`test_object_snapshots_fixes.py` (78)、`test_sets_outliner_mesh_init_fixes.py` (94)、`test_ref_and_tube2_fixes.py` (76)。
+- 全量回归（38 个套件）：除 3 个依赖本地外部 `.blend` fixture 套件外，35/35 全部通过；`smoke_test.py` 通过；全项目图标枚举与 AST 静态规则检查 0 异常。
+
 ## [0.67.3] - 2026-12-09
 
 ### 修复

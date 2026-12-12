@@ -139,7 +139,7 @@ Blender 5.2 LTS 的动漫头发混合建模插件，扩展 id `curve_hair`。
 
 | 模块 | 行数 | 职责 |
 |---|---|---|
-| `snapshots.py` | 1483 | 轻量版本控制：Text 数据块存快照、git 风格编号 + commit message、变动检测、单对象签出 |
+| `object_snapshots.py` | ~1390 | 基于真实对象的版本快照：复制对象及轮廓副本进 `HC 快照/HC_snap_<uid>`、单选预览对比、完整还原（几何/顶点组/标记/修改器/变换） |
 
 ### 基础设施
 
@@ -189,7 +189,7 @@ Blender 5.2 LTS 的动漫头发混合建模插件，扩展 id `curve_hair`。
 ```python
 # src/curve_hair/reload.py
 MODULE_ORDER = (
-    'items', 'profiles', ..., 'hair_init', 'reference', 'snapshots',
+    'items', 'profiles', ..., 'hair_init', 'reference', 'object_snapshots',
 )
 ```
 
@@ -209,7 +209,7 @@ if not hasattr(bpy.types.Scene, 'hc_xxx'):
 热重载会重复执行 `register()`，重复 `setattr` 会覆盖 RNA 定义并丢掉已有值。
 `PropertyGroup` 被 `CollectionProperty` 引用的情况更严重 ——
 `unregister_class` 会让 Blender 直接崩（EXCEPTION_ACCESS_VIOLATION），
-必须像 `HC_ItemMirror` 一样跳过（见 `reload._UNSAFE_CLASSES`）。
+必须像 `HC_ItemMirror` 一样在热重载 `unregister(wheel_reload=True)` 中跳过。
 
 **3. `register()` 阶段 `bpy.data` 不可用**
 
@@ -231,10 +231,8 @@ def _data_ready():
         return False
 ```
 
-- 数据相关初始化放进 `load_post` handler，或做成「访问时惰性补」
-- `setattr(Scene, key, prop)` 只挂 RNA 定义，**不给当前文件写值**，
-  `scene.get(key)` 首次是 `None`。需要在 `draw()` 里兜底：
-  `if sc.get(k) is None: sc[k] = default`
+- 数据相关初始化放进 `load_post` handler（**必须加 `@bpy.app.handlers.persistent`**，否则 `File > Open/New` 会清除 handler），或做成「访问时惰性补」
+- `Panel.draw()` **严格只读，禁止写 ID 数据块**（如 `sc[k] = default` 会抛 `AttributeError: Writing to ID classes in this context is not allowed`）。需要默认值兜底时，用 `bpy.props` 的 RNA `get`/`set` 在 getter 中返回默认值。
 
 #### 热重载不能覆盖的情况
 

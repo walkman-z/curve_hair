@@ -103,6 +103,51 @@ KEYS = (
 STATE = {'op': None}
 
 
+def _redraw(context):
+    """安全重绘：context / area 为空时静默跳过（后台、异常路径都会遇到）。"""
+    if context is None:
+        return
+    try:
+        area = getattr(context, 'area', None)
+        if area is not None:
+            area.tag_redraw()
+    except Exception:
+        pass
+
+
+def _drop_draw_handler():
+    """摘除残留的帧绘制 handler（可重复调用）。"""
+    h = STATE.pop('handle', None)
+    if h is None:
+        return
+    try:
+        bpy.types.SpaceView3D.draw_handler_remove(h, 'WINDOW')
+    except (ValueError, ReferenceError, RuntimeError, AttributeError):
+        pass
+
+
+def _op_stale(op):
+    """这个 modal 实例是不是已经作废了（见 CH_OT_profile_frame_edit._stale）。
+
+    用模块函数而不是 self._stale()：测试/异常路径里的实例可能只是个
+    轻量命名空间，没有方法可调。
+    """
+    if getattr(op, '_closed', False):
+        return True
+    return bool(getattr(op, '_session', False) and STATE.get('op') is not op)
+
+
+def _op_prof_alive(op):
+    """op.prof 是否仍指向一个活着的对象。"""
+    try:
+        prof = getattr(op, 'prof', None)
+        return prof is not None and prof.name in bpy.data.objects
+    except (ReferenceError, AttributeError):
+        return False
+    except Exception:
+        return False
+
+
 # ---------------------------------------------------------------- 坐标与布局
 
 def _ui_scale():
@@ -176,13 +221,17 @@ def nearest(pts, fx, fy, ui):
     return best
 
 
-def insert_at(pts, fx, fy):
-    """最近边插点：(插到 pts[i] 之后, 新点帧像素)"""
+def insert_at(pts, fx, fy, cyclic=True):
+    """最近边插点：(插到 pts[i] 之后, 新点帧像素)
+
+    cyclic=False（开放曲线）时**不**检测 pts[n-1] -> pts[0] 这条虚拟闭合边，
+    否则在开口处点右键会插到"看不见的边"上，点序错乱。
+    """
     n = len(pts)
     if n < 2:
         return n - 1, (fx, fy)
     best, bd, q = n - 1, float('inf'), (fx, fy)
-    rng = range(n) if len(pts) > 2 else range(n - 1)
+    rng = range(n) if (cyclic and n > 2) else range(n - 1)
     for i in rng:
         ax, ay = pts[i]
         bx, by = pts[(i + 1) % n]
@@ -376,11 +425,14 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         return False
 
     def _marks_ok_for_remap(self):
-        """标记按【第 0 条 spline 的点索引】存，所以只有编辑第 0 条 spline
-        且当前轮廓对象是真正的轮廓（不是 tube2 的临时编辑对象）时才重映射。"""
+        """标记按【第 0 条 spline 的点索引】存，所以只有当前轮廓对象是真正的
+        轮廓（不是 tube2 的临时编辑对象）时才有意义。
+
+        注意：这里**不能**看 self.active_k —— 用户可能在编辑第 1 条 spline 时
+        删除第 0 条 spline 的点（多 spline 框选），那也必须重映射。
+        调用方负责只对 k == 0 的点调用。
+        """
         if self.prof is None:
-            return False
-        if getattr(self, 'active_k', 0) != 0:
             return False
         # tube2 的内置轮廓编辑器用临时对象，标记存储在别处
         try:
@@ -519,8 +571,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         v0.24.11：撤销按【整次编辑会话】计——Enter/Esc 结束时压一步，
         所以确认后一次 Ctrl+Z 就能回到编辑前。会话内部的 Ctrl+Z 走
         self.hist（自己的快照栈），两者互不干扰。"""
-        if context is not None and getattr(context, 'area', None) is not None:
-            context.area.tag_redraw()
+        _redraw(context)
         self.dirty = True
 
     def _push_undo(self, context):
@@ -558,11 +609,22 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         cu = prof.data
         for i in range(len(cu.splines)):
             ensure_poly(cu.splines[i])
-        prev = STATE.get('op')
-        if prev is not None:
-            prev._end(None)
         self.prof = prof
-        self.target_curve = self.target_curve or ''
+        # 空轮廓（0 条 spline）没有可编辑的东西：直接取消，
+        # 否则会起一个看不见任何点的 modal 把视口输入全部吃掉。
+        if not self._splines():
+            self._closed = True
+            self.report({'WARNING'}, "轮廓里没有样条，请先添加控制点")
+            return {'CANCELLED'}
+        prev = STATE.get('op')
+        if prev is not None and prev is not self:
+            try:
+                prev._end(None)
+            except Exception:
+                pass
+        self._closed = False
+        self._session = True
+        self.target_curve = getattr(self, 'target_curve', '') or ''
         self.ui = _ui_scale()
         self.clicks = _DoubleClick(self.ui)
         self.sel = []
@@ -576,7 +638,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         self.dirty = False
         self.snap0 = self._snapshot()      # 会话起点（异常取消时还原 / 整次撤销的基准）
         self.active_k = 0
-        self._last_w = getattr(context.region, 'width', 0) or 0
+        self._last_w = getattr(getattr(context, 'region', None), 'width', 0) or 0
         self.fit = fit_of(self._splines())
         # G/S 变换状态：{'mode': 'MOVE'|'SCALE', 'axis': None|'X'|'Y',
         #               'start': (mx,my), 'orig': {(k,i): (x,y)},
@@ -590,15 +652,41 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             _draw_frames, (), 'WINDOW', 'POST_PIXEL')
         context.window_manager.modal_handler_add(self)
         _status(context, HEADER, KEYS)
-        context.area.tag_redraw()
+        _redraw(context)
         return {'RUNNING_MODAL'}
 
+    # ---- 会话有效性（幽灵 modal 防护）
+
+    def _stale(self):
+        """这个 modal 实例是不是已经作废了？
+
+        外部（例如新会话的 _start、面板的关闭按钮、unregister）可能直接调用
+        _end() 结束一个实例，但 Blender 仍会把事件派发给它。旧实例必须立刻
+        返回 FINISHED，否则它会在视口里继续拦截鼠标（幽灵模态）。
+        """
+        return _op_stale(self)
+
+    def _prof_alive(self):
+        """self.prof 是否仍指向一个活着的对象（对象被删后访问 .name 抛
+        ReferenceError，旧代码会从这里一直刷屏报错）。"""
+        return _op_prof_alive(self)
+
     def modal(self, context, event):
+        if _op_stale(self):
+            return {'FINISHED'}
         try:
             return self._modal(context, event)
         except Exception:
             self._end(context, commit=False)
             raise
+
+    def cancel(self, context):
+        """Blender 取消路径（例如切窗口/区域被销毁）：还原到会话起点。"""
+        try:
+            self._end(context, commit=False)
+        except Exception:
+            pass
+        return {'CANCELLED'}
 
     # ---- G/S 变换（移动 / 缩放，支持轴向约束与数值输入）
 
@@ -636,8 +724,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                          f"{' ' + axis if axis else ''}：移动鼠标，"
                          f"或输入数值后回车；右键/Esc 取消",
                 KEYS)
-        if getattr(context, 'area', None) is not None:
-            context.area.tag_redraw()
+        _redraw(context)
         return True
 
     def _xform_apply(self, context, event):
@@ -712,8 +799,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                     nx = px + (ox - px) * fx
                     ny = py + (oy - py) * fy
                     sps[k].points[i].co = (nx, ny, 0.0, 1.0)
-        if getattr(context, 'area', None) is not None:
-            context.area.tag_redraw()
+        _redraw(context)
 
     def _xform_end(self, context, confirm=True):
         xf = self.xform
@@ -726,13 +812,14 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 if k < len(sps) and i < len(sps[k].points):
                     sps[k].points[i].co = (ox, oy, 0.0, 1.0)
         else:
+            # 确认变换：坐标可能真的改了 → 记脏，退出时压一步 undo
+            self.dirty = True
             if self._any_outside(context):
                 self._refit()
                 self.changed = False
         self.xform = None
         _status(context, HEADER, KEYS)
-        if getattr(context, 'area', None) is not None:
-            context.area.tag_redraw()
+        _redraw(context)
 
     def _marquee_commit(self, context, event):
         """框选结束：把矩形内（视口像素）的控制点加入选中集。"""
@@ -740,6 +827,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         append = self._marquee_append
         self.marquee = None
         self._marquee_append = False
+        self._marquee_cur = None
         if box_pts is None:
             return
         x0, y0 = box_pts
@@ -759,8 +847,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         else:
             self.sel = picked
         self.report({'INFO'}, f"框选 {len(picked)} 个点（共选中 {len(self.sel)}）")
-        if context.area is not None:
-            context.area.tag_redraw()
+        _redraw(context)
 
     def _hit(self, context, event, loose=False):
         """光标命中的 spline 索引 + 帧框。
@@ -815,6 +902,17 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         return best_k, box
 
     def _modal(self, context, event):
+        # ---- 幽灵 modal / 失效对象防护（必须最先做）
+        if _op_stale(self):
+            return {'FINISHED'}
+        if not _op_prof_alive(self):
+            # 轮廓对象已被删除（撤销 / 用户删对象）：摘 handler 后安静退出，
+            # 否则每次事件都在 _splines() 上抛 ReferenceError 刷屏。
+            try:
+                self._end(context, commit=False)
+            except Exception:
+                _drop_draw_handler()
+            return {'FINISHED'}
         t, v = event.type, event.value
         if t in NAV_EVENTS:
             # G/S 变换进行中：小键盘数字要用于数值输入，不能放行给视图导航
@@ -855,20 +953,25 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 return {'RUNNING_MODAL'}
             # 数值输入
             num_key = None
-            if t in {'ZERO', 'ONE', 'TWO', 'THREE', 'FOUR',
-                     'FIVE', 'SIX', 'SEVEN', 'EIGHT', 'NINE'}:
-                num_key = t[-1] if t != 'ZERO' else '0'
-                # 小键盘数字取末位：ZERO→0, ONE→1 ... NINE→9
-                num_key = {'ZERO': '0', 'ONE': '1', 'TWO': '2', 'THREE': '3',
-                           'FOUR': '4', 'FIVE': '5', 'SIX': '6', 'SEVEN': '7',
-                           'EIGHT': '8', 'NINE': '9'}[t]
-            elif t in {'NUMPAD_0', 'NUMPAD_1', 'NUMPAD_2', 'NUMPAD_3', 'NUMPAD_4',
-                       'NUMPAD_5', 'NUMPAD_6', 'NUMPAD_7', 'NUMPAD_8', 'NUMPAD_9'}:
-                num_key = t[-1]
-            elif t == 'PERIOD':
-                num_key = '.'
-            elif t == 'MINUS':
-                num_key = '-'
+            if v == 'PRESS':
+                if t in {'ZERO', 'ONE', 'TWO', 'THREE', 'FOUR',
+                         'FIVE', 'SIX', 'SEVEN', 'EIGHT', 'NINE'}:
+                    num_key = {'ZERO': '0', 'ONE': '1', 'TWO': '2', 'THREE': '3',
+                               'FOUR': '4', 'FIVE': '5', 'SIX': '6', 'SEVEN': '7',
+                               'EIGHT': '8', 'NINE': '9'}[t]
+                elif t in {'NUMPAD_0', 'NUMPAD_1', 'NUMPAD_2', 'NUMPAD_3', 'NUMPAD_4',
+                           'NUMPAD_5', 'NUMPAD_6', 'NUMPAD_7', 'NUMPAD_8', 'NUMPAD_9'}:
+                    num_key = t[-1]
+                elif t in {'PERIOD', 'NUMPAD_PERIOD'}:
+                    num_key = '.'
+                elif t == 'MINUS':
+                    num_key = '-'
+                elif t == 'NUMPAD_MINUS':
+                    # 小键盘负号：切换正负（Blender 语义），不是再追加一个 '-'
+                    cur = xf.get('numeric') or ''
+                    xf['numeric'] = cur[1:] if cur.startswith('-') else '-' + cur
+                    self._xform_apply(context, event)
+                    return {'RUNNING_MODAL'}
             if num_key is not None:
                 xf['numeric'] = (xf.get('numeric') or '') + num_key
                 self._xform_apply(context, event)
@@ -883,16 +986,16 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
         if self.marquee is not None:
             if t in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
                 self._marquee_cur = (event.mouse_region_x, event.mouse_region_y)
-                if context.area is not None:
-                    context.area.tag_redraw()
+                _redraw(context)
                 return {'RUNNING_MODAL'}
             if t == 'LEFTMOUSE' and v == 'RELEASE':
                 self._marquee_commit(context, event)
                 return {'RUNNING_MODAL'}
             if t in {'RIGHTMOUSE', 'ESC'} and v == 'PRESS':
                 self.marquee = None
-                if context.area is not None:
-                    context.area.tag_redraw()
+                self._marquee_cur = None
+                self._marquee_append = False
+                _redraw(context)
                 return {'RUNNING_MODAL'}
 
         if t == 'MOUSEMOVE':
@@ -925,7 +1028,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                     self.hover = (k, i) if i >= 0 else None
                 else:
                     self.hover = None
-            context.area.tag_redraw()
+            _redraw(context)
             return {'RUNNING_MODAL'}
 
         if t == 'LEFTMOUSE' and v in {'PRESS', 'DOUBLE_CLICK'}:
@@ -934,10 +1037,11 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             if h is None:
                 # 空白处按下 → 开始框选（Shift = 追加）
                 self.marquee = (event.mouse_region_x, event.mouse_region_y)
+                self._marquee_cur = (event.mouse_region_x, event.mouse_region_y)
                 self._marquee_append = bool(event.shift)
                 if not event.shift and self.sel:
                     self.sel = []
-                context.area.tag_redraw()
+                _redraw(context)
                 return {'RUNNING_MODAL'}
             k = h
             self.active_k = k
@@ -951,6 +1055,8 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                                 f"主轮廓至少保留 {MIN_POINTS} 个点")
                     return {'RUNNING_MODAL'}
                 if remain < 1:
+                    # 删空一条次级 spline 也要能 Ctrl+Z 撤回
+                    self.hist.append(self._snapshot())
                     self._remove_spline(k)
                     self.changed = True
                     self._refit()
@@ -959,8 +1065,12 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 self.hist.append(self._snapshot())
                 world = [(p.co.x, p.co.y) for j, p in enumerate(sps[k].points) if j != i]
                 write_spline(sps[k], world, cyclic=sps[k].use_cyclic_u)
-                self._remap_marks_delete([i])
-                self.sel = [q for q in self.sel if q != (k, i)]
+                # 标记只按第 0 条 spline 的点索引存 → 只有删主轮廓的点才重映射
+                if k == 0:
+                    self._remap_marks_delete([i])
+                # 选中集同步：去掉被删点，同 spline 后方的点索引前移 1
+                self.sel = [(kk, (j - 1) if (kk == k and j > i) else j)
+                            for kk, j in self.sel if (kk, j) != (k, i)]
                 self.changed = True
                 self._refit()
                 self._commit(context)
@@ -982,19 +1092,23 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             else:
                 if not event.shift:
                     self.sel = []
-            context.area.tag_redraw()
+            _redraw(context)
             return {'RUNNING_MODAL'}
 
         if t == 'LEFTMOUSE' and v == 'RELEASE':
             self.clicks.release(event)
             if self.drag is not None:
+                moved = self.moving
                 self.drag = None
                 self.moving = False
+                if moved:
+                    # 拖拽真的改过坐标 → 记脏，退出时压一步 undo
+                    self.dirty = True
                 # 有顶点跑出帧外 → 松手时重新取景，把全部点收进视野
                 if self.changed and self._any_outside(context):
                     self._refit()
                     self.changed = False
-            context.area.tag_redraw()
+            _redraw(context)
             return {'RUNNING_MODAL'}
 
         if t == 'RIGHTMOUSE' and v == 'PRESS' and self.drag is None:
@@ -1006,7 +1120,8 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             self.active_k = k
             sps = self._splines()
             pts = spline_pts(sps[k], box, self.fit)
-            at, q = insert_at(pts, event.mouse_region_x, event.mouse_region_y)
+            at, q = insert_at(pts, event.mouse_region_x, event.mouse_region_y,
+                              cyclic=sps[k].use_cyclic_u)
             wx, wy = frame_to_world(box, *q, self.fit)
             if event.shift:
                 wx = round(wx / SNAP_STEP) * SNAP_STEP
@@ -1015,8 +1130,9 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             world = [(p.co.x, p.co.y) for p in sps[k].points]
             world.insert(at + 1, (wx, wy))
             write_spline(sps[k], world, cyclic=sps[k].use_cyclic_u)
-            # 标记是按点索引存的，插点后其后索引都要 +1（否则标记错位）
-            self._remap_marks_insert(at)
+            # 标记是按第 0 条 spline 的点索引存的，插点后其后索引都要 +1
+            if k == 0:
+                self._remap_marks_insert(at)
             self.changed = True
             self._refit()
             self._commit(context)
@@ -1035,7 +1151,14 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             per_k = {}
             for k, i in targets:
                 per_k.setdefault(k, set()).add(i)
-            for k, ids in per_k.items():
+            # 降序遍历：删 spline（全清重建）会让更高 k 的索引失效，
+            # 从大往小删才能保证后面用的 k 仍然有效。
+            for k, ids in sorted(per_k.items(), reverse=True):
+                # 每轮重取：_remove_spline() / write_spline() 会 cu.splines.clear()，
+                # 之前拿到的 sps 引用全部失效（旧代码在这里抛 ReferenceError）。
+                sps = self._splines()
+                if k >= len(sps):
+                    continue
                 remain = len(sps[k].points) - len(ids)
                 # 主轮廓（第 0 条）是实际参与扫掠的那条，必须 >=3 点；
                 # 其余 spline（例如 Shift+D 复制出来的 1-2 点）允许删到 0，
@@ -1051,7 +1174,9 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
                 world = [(p.co.x, p.co.y) for j, p in enumerate(sps[k].points)
                          if j not in ids]
                 write_spline(sps[k], world, cyclic=sps[k].use_cyclic_u)
-                self._remap_marks_delete(sorted(ids))
+                # 标记只覆盖第 0 条 spline：删别的 spline 的点绝不能动标记
+                if k == 0:
+                    self._remap_marks_delete(sorted(ids))
             self.sel = []
             self.changed = True
             self._refit()
@@ -1075,7 +1200,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             else:
                 self.sel = []
             self.report({'INFO'}, f"已全选 {len(self.sel)} 个控制点")
-            context.area.tag_redraw()
+            _redraw(context)
             return {'RUNNING_MODAL'}
 
         if t == 'D' and v == 'PRESS' and self.drag is None and event.shift:
@@ -1098,25 +1223,31 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             # Shift+S = 缝合边标记；R = 锐边标记
             from . import marks as MK
             idx = [i for kk, i in self.sel if kk == 0]
-            if not idx and self.hover is not None and self.hover[1] >= 0:
+            # 悬停点只在【主 spline】上才允许直接标边；
+            # 悬停次级 spline 时按 R 不能把标记错加到第 0 条 spline 上。
+            if not idx and self.hover is not None and self.hover[0] == 0 \
+                    and self.hover[1] >= 0:
                 idx = [self.hover[1]]
             if not idx:
                 self.report({'INFO'}, "先点选轮廓点再按 Shift+S（缝合边）/ R（锐边）")
                 return {'RUNNING_MODAL'}
             MK.toggle_mark(self.prof, idx, 'seam' if t == 'S' else 'sharp')
-            context.area.tag_redraw()
+            self.dirty = True
+            _redraw(context)
             return {'RUNNING_MODAL'}
 
         if t == 'R' and v == 'PRESS' and self.drag is None and not event.shift:
             from . import marks as MK
             idx = [i for kk, i in self.sel if kk == 0]
-            if not idx and self.hover is not None and self.hover[1] >= 0:
+            if not idx and self.hover is not None and self.hover[0] == 0 \
+                    and self.hover[1] >= 0:
                 idx = [self.hover[1]]
             if not idx:
                 self.report({'INFO'}, "先点选轮廓点再按 Shift+S（缝合边）/ R（锐边）")
                 return {'RUNNING_MODAL'}
             MK.toggle_mark(self.prof, idx, 'sharp')
-            context.area.tag_redraw()
+            self.dirty = True
+            _redraw(context)
             return {'RUNNING_MODAL'}
 
         if t == 'I' and v == 'PRESS' and self.drag is None:
@@ -1130,7 +1261,7 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
             n = len(self._splines())
             if n:
                 self.active_k = (self.active_k + 1) % n
-            context.area.tag_redraw()
+            _redraw(context)
             return {'RUNNING_MODAL'}
 
         if t == 'Z' and v == 'PRESS' and event.ctrl and self.drag is None:
@@ -1149,32 +1280,36 @@ class CH_OT_profile_frame_edit(bpy.types.Operator):
     def _end(self, context, commit=True):
         """结束会话：commit=True 且有改动 → 压【一步】undo（整次编辑一次撤销）；
         commit=False（异常）→ 还原到会话起点。
-        结束时调用 STATE['on_end'] 钩子（内置轮廓用它"写回 + 删临时对象"）。"""
+        结束时调用 STATE['on_end'] 钩子（内置轮廓用它"写回 + 删临时对象"）。
+
+        v0.69.x：外部（新会话 _start / 关闭按钮 / unregister / cancel）可能
+        直接结束一个仍在 Blender 事件路由里的实例。这里打 _closed 标记让那个
+        旧实例立刻失效，并且只有「自己仍是当前会话」时才动全局 STATE / handler，
+        避免旧实例误清掉新实例的状态（幽灵模态 + 状态串味）。
+        """
+        self._closed = True
+        current = STATE.get('op') is self
         # 顺序很重要：先跑 on_end 钩子（内置轮廓会"写回 + 删临时对象"，
         # 这会改动真实数据结构），再压 undo —— 否则撤销会回到"hook 还没执行"
         # 的状态，丢掉 hook 的改动（v0.38.0 修正）。
-        hook = STATE.pop('on_end', None)
-        if hook is not None:
-            try:
-                hook(context, commit)
-            except Exception:
-                pass
-        if commit and getattr(self, 'dirty', False):
+        if current:
+            hook = STATE.pop('on_end', None)
+            if hook is not None:
+                try:
+                    hook(context, commit)
+                except Exception:
+                    pass
+        if commit and getattr(self, 'dirty', False) and current:
             self._push_undo(context)
         elif not commit:
             try:
                 self._restore_raw(getattr(self, 'snap0', None))
             except Exception:
                 pass
-        STATE['op'] = None
-        h = STATE.pop('handle', None)
-        if h is not None:
-            try:
-                bpy.types.SpaceView3D.draw_handler_remove(h, 'WINDOW')
-            except ValueError:
-                pass
-        if context is not None and getattr(context, 'area', None) is not None:
-            context.area.tag_redraw()
+        if current:
+            STATE['op'] = None
+            _drop_draw_handler()
+        _redraw(context)
         _status(context, None, None)
 
 
@@ -1198,6 +1333,9 @@ def _status(context, text, keys):
 # ---------------------------------------------------------------- 绘制
 
 def _dot(sh, bfs, x, y, r, col, n=12):
+    # _polyline() 会把 POLYLINE_UNIFORM_COLOR 绑上去；每次用 UNIFORM_COLOR 画点
+    # 之前必须重新 bind，否则 uniform_float 写在别的 program 上（颜色/形状错乱）。
+    sh.bind()
     sh.uniform_float('color', col)
     pos = [(x, y)] + [(x + r * math.cos(2 * math.pi * j / n),
                        y + r * math.sin(2 * math.pi * j / n)) for j in range(n + 1)]
@@ -1227,15 +1365,29 @@ def _polyline(region, pts, rgba, width, mode='LINE_STRIP', smooth=True):
 
 def _draw_frames():
     """帧绘制：HairMesh profile_editor 同款（抗锯齿折线 + 紫色系 + 中心标记）"""
-    import gpu
-    from gpu_extras.batch import batch_for_shader
     op = STATE.get('op')
+    if op is None:
+        return
+    # 轮廓对象可能已被删除 / 撤销掉：此时访问 op.prof.name 会抛
+    # ReferenceError（旧代码在 draw handler 里直接崩，一帧刷一次报错）。
+    # 这里安全校验，失效就摘掉 handler 安静退出。
+    try:
+        prof = getattr(op, 'prof', None)
+        alive = prof is not None and prof.name in bpy.data.objects
+    except (ReferenceError, AttributeError):
+        alive = False
+    except Exception:
+        alive = False
+    if not alive:
+        _drop_draw_handler()
+        return
     ctx = bpy.context
     region = getattr(ctx, 'region', None)
-    if op is None or region is None:
+    if region is None:
         return
-    if op.prof is None or op.prof.name not in bpy.data.objects:
-        return
+
+    import gpu
+    from gpu_extras.batch import batch_for_shader
     sps = op._splines()
     if not sps:
         return
@@ -1252,6 +1404,7 @@ def _draw_frames():
     # ---- 底：背景 / 边框 / 网格 / 中心点（只画一次）
     try:
         gpu.state.blend_set('ALPHA')
+        sh.bind()
         sh.uniform_float('color', BG)
         batch_for_shader(sh, 'TRI_FAN', {'pos': rect}).draw(sh)
         _polyline(region, [*rect, rect[0]], BORDER, GRID_PX * lw, smooth=False)
@@ -1288,6 +1441,7 @@ def _draw_frames():
                 try:
                     from mathutils.geometry import tessellate_polygon
                     tris = tessellate_polygon([[(p[0], p[1], 0.0) for p in pts]])
+                    sh.bind()
                     sh.uniform_float('color', fill_col)
                     batch_for_shader(sh, 'TRIS',
                                      {'pos': [pts[i] for tr in tris for i in tr]}).draw(sh)
@@ -1352,13 +1506,14 @@ def _draw_frames():
 
     # ---- 框选矩形（起点 op.marquee，当前点 op._marquee_cur，都是 region 坐标）
     try:
-        if op.marquee is not None:
+        if op.marquee is not None and getattr(op, '_marquee_cur', None) is not None:
             import gpu as _gpu
             from gpu_extras.batch import batch_for_shader as _bfs
             sh2 = _gpu.shader.from_builtin('UNIFORM_COLOR')
+            sh2.bind()
             _gpu.state.blend_set('ALPHA')
             x0, y0 = op.marquee
-            x1, y1 = getattr(op, '_marquee_cur', (x0, y0))
+            x1, y1 = op._marquee_cur
             lx, rx = min(x0, x1), max(x0, x1)
             ly, ry = min(y0, y1), max(y0, y1)
             rect = [(lx, ly), (rx, ly), (rx, ry), (lx, ry)]
@@ -1384,14 +1539,22 @@ def register():
 
 
 def unregister():
+    # 先结束仍然活着的会话（还原数据 / 移除 draw handler / 清状态栏），
+    # 再注销类 —— 否则 handler 里的 Python 函数会在类注销后继续被调用。
     op = STATE.get('op')
     if op is not None:
-        STATE['op'] = None
-    h = STATE.pop('handle', None)
-    if h is not None:
-        try:
-            bpy.types.SpaceView3D.draw_handler_remove(h, 'WINDOW')
-        except ValueError:
-            pass
+        end = getattr(op, '_end', None)
+        if end is not None:
+            try:
+                end(None, commit=False)
+            except Exception:
+                pass
+    STATE['op'] = None
+    STATE.pop('on_end', None)
+    _drop_draw_handler()
+    try:
+        bpy.context.workspace.status_text_set(None)
+    except Exception:
+        pass
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

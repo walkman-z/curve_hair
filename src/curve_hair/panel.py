@@ -14,6 +14,12 @@ import bpy
 from .profiles import selected_curve_profile, curves_using_profile
 
 
+def _op(layout, idname, **kwargs):
+    """layout.operator() 在算子未注册时会返回 None（Blender 5.2 实测），
+    直接往上赋属性会让整个面板绘制抛 AttributeError。调用方必须判空。"""
+    return layout.operator(idname, **kwargs)
+
+
 class CH_PT_profile_tools(bpy.types.Panel):
     """编辑 / 实例化当前曲线用的轮廓（shape）"""
     bl_idname = 'CH_PT_profile_tools'
@@ -31,10 +37,10 @@ class CH_PT_profile_tools(bpy.types.Panel):
         # ---- 编辑 shape
         row = layout.row(align=True)
         if src_prof is not None:
-            op = row.operator("curve_hair.edit_curve_profile",
-                              text=f"编辑「{src_prof.name}」",
-                              icon='MOD_CURVE')
-            op.profile = src_prof.name
+            op = _op(row, "curve_hair.edit_curve_profile",
+                     text=f"编辑「{src_prof.name}」", icon='MOD_CURVE')
+            if op is not None:
+                op.profile = src_prof.name
         else:
             row.enabled = False
             row.label(text="选中使用轮廓的曲线后可编辑", icon='INFO')
@@ -44,12 +50,13 @@ class CH_PT_profile_tools(bpy.types.Panel):
         if src_prof is not None:
             n = len(curves_using_profile(src_prof))
             if n > 1:
-                op = row2.operator("curve_hair.profile_instance_for_curve",
-                                   text=f"实例化 Shape（被 {n} 条共享 → 独享）",
-                                   icon='DUPLICATE')
-                op.profile = src_prof.name
-                if src_obj is not None:
-                    op.curve = src_obj.name
+                op = _op(row2, "curve_hair.profile_instance_for_curve",
+                         text=f"实例化 Shape（被 {n} 条共享 → 独享）",
+                         icon='DUPLICATE')
+                if op is not None:
+                    op.profile = src_prof.name
+                    if src_obj is not None:
+                        op.curve = src_obj.name
             else:
                 row2.enabled = False
                 row2.label(text=f"「{src_prof.name}」只被 1 条曲线使用",
@@ -60,8 +67,8 @@ class CH_PT_profile_tools(bpy.types.Panel):
 
         # ---- 热重载
         layout.separator()
-        layout.operator("curve_hair.hot_reload", text="热重载插件",
-                        icon='FILE_REFRESH')
+        _op(layout, "curve_hair.hot_reload", text="热重载插件",
+            icon='FILE_REFRESH')
 
 
 classes = (CH_PT_profile_tools,)

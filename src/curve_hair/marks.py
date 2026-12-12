@@ -24,6 +24,64 @@ CURVE_UID = 'hc_uid'            # 曲线对象上：持久 UID（改名不变，
 MARK_MOD_TAG = 'hc_mark_mod'    # 我们复制到网格对象上的后续修改器
 C2T_NAME = 'Curve to Tube'
 
+# 快照对象标记（与 hair_sets / object_snapshots 保持一致）。
+# marks 被 hair_sets 反向引用，这里不 import，避免循环依赖。
+SNAP_OF_TAG = 'hc_snap_of'
+SNAP_PROFILE_COPY = 'hc_snap_profile_copy'
+
+
+def _is_snapshot_object(ob):
+    """快照对象（含轮廓副本）不参与 UID 冲突判定 / 烘焙网格查找。"""
+    if ob is None:
+        return False
+    try:
+        return bool(ob.get(SNAP_OF_TAG)) or bool(ob.get(SNAP_PROFILE_COPY))
+    except Exception:
+        return False
+
+
+def _has_dup_suffix(name):
+    """Blender 自动去重名：`hair.001` / `hair.002`。"""
+    s = str(name or '')
+    i = s.rfind('.')
+    return i > 0 and s[i + 1:].isdigit()
+
+
+def _uid_base(uid):
+    """UID 形如 `<分配时的对象名>#<序号>`，取出对象名部分。"""
+    s = str(uid or '')
+    return s.rsplit('#', 1)[0] if '#' in s else s
+
+
+def _mesh_points_at(uid, name):
+    """是否已有烘焙网格指向 (uid, name) —— 用来判断谁才是 UID 的原主人。"""
+    if not uid or not name:
+        return False
+    try:
+        for m in bpy.data.objects:
+            if m.type != 'MESH' or _is_snapshot_object(m):
+                continue
+            if m.get(BAKED_FROM) == uid and m.get(BAKED_FROM_NAME) == name:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _fresh_uid(ob):
+    """给对象分配一个新的、全文件唯一的 UID（不覆盖任何其他对象）。"""
+    i = 1
+    base = ob.name
+    while any(o is not ob and o.get(CURVE_UID) == f'{base}#{i}'
+              for o in bpy.data.objects):
+        i += 1
+    uid = f'{base}#{i}'
+    try:
+        ob[CURVE_UID] = uid
+    except Exception:
+        return ''
+    return uid
+
 
 def ensure_uid(ob):
     """取得/分配对象的持久 UID。
@@ -33,23 +91,48 @@ def ensure_uid(ob):
       1) 收纳曲线时找不到它的烘焙网格（网格留在外面）
       2) 再次烘焙不覆盖旧网格，而是新建一个（产生重复对象）
     UID 存在对象自定义属性里，改名不影响、存盘后保留。
+
+    v0.68.0：Shift+D 复制对象会连自定义属性一起复制，导致两条曲线共用
+    同一个 hc_uid。这里检测「其他非快照对象持有相同 UID」并给副本重新
+    分配新 UID，保证原曲线和它的烘焙网格不被复制品劫持。
     """
     if ob is None:
         return ''
     uid = ob.get(CURVE_UID)
-    if uid:
+    if not uid:
+        return _fresh_uid(ob)
+
+    # 快照/轮廓副本本来就不该有 hc_uid（object_snapshots 会删掉）；
+    # 万一旧文件里有，也不参与冲突判定。
+    if _is_snapshot_object(ob):
         return uid
-    # 用「名字 + 递增序号」保证同一文件里唯一，且可读
-    i = 1
-    base = ob.name
-    while any(o.get(CURVE_UID) == f'{base}#{i}'
-              for o in bpy.data.objects if o is not ob):
-        i += 1
-    uid = f'{base}#{i}'
-    try:
-        ob[CURVE_UID] = uid
-    except Exception:
-        return ''
+
+    others = [o for o in bpy.data.objects
+              if o is not ob and o.get(CURVE_UID) == uid
+              and not _is_snapshot_object(o)]
+    if not others:
+        return uid
+
+    # 谁保留原 UID？
+    #   1) 某个对象有烘焙网格明确记录着它的名字 → 它才是原主人
+    #   2) UID 里编码的「分配时对象名」-> 名字匹配者优先
+    #   3) 否则看名字：不带 .001 后缀的是原对象，带后缀的是复制品
+    base = _uid_base(uid)
+    keeper = None
+    for o in others:
+        if _mesh_points_at(uid, o.name) or o.name == base:
+            keeper = o
+            break
+    if keeper is None:
+        ob_is_owner = (_mesh_points_at(uid, ob.name) or ob.name == base)
+        ob_numbered = _has_dup_suffix(ob.name)
+        others_numbered = [_has_dup_suffix(o.name) for o in others]
+        if ob_is_owner or (not ob_numbered and all(others_numbered)):
+            return uid
+        keeper = others[0]
+
+    if keeper is not None:
+        return _fresh_uid(ob)
     return uid
 
 
@@ -162,10 +245,15 @@ def migrate_baked_from_names():
 
 
 def baked_by(mesh_ob, curve_ob):
-    """这个网格是不是由该曲线烘出来的？（UID 优先，名字兜底）"""
+    """这个网格是不是由该曲线烘出来的？（UID 优先，名字兜底）
+
+    快照网格一律不算：它们只是版本副本，不能被当成可覆盖的目标。
+    """
     if mesh_ob is None or curve_ob is None:
         return False
     if mesh_ob.type != 'MESH' or curve_ob.type != 'CURVE':
+        return False
+    if _is_snapshot_object(mesh_ob):
         return False
     for uid, nm in baked_source_uids(mesh_ob):
         if uid:
@@ -606,6 +694,10 @@ def build_point_vertex_groups(me, spline_points):
       （第 i 条 spline 占 [base_i, base_i + n_i*R)，point = local % n_i），
     所以按索引直接分组即可，不需要 UV。
 
+    v0.68.0：C&T 的列序不一定与轮廓点序一致（3 点轮廓实测是倒序）。
+    solve_by_index() 返回的 perm 才是「网格列 j → 轮廓点号」，建组时必须
+    应用它，否则 spline1_1 实际装的是别的轮廓点的顶点（标记和顶点组错位）。
+
     这些组会在后续修改器求值时自动传播：实测镜像 2x、细分 4x 之后，
     每个轮廓点依然是一组完整独立的顶点。
 
@@ -631,6 +723,14 @@ def build_point_vertex_groups(me, spline_points):
             names[g] = f'spline{si + 1}_{j + 1}'
             g += 1
 
+    # 网格列 → 轮廓点号。索引法失败（例如环数太少）时退回恒等映射，
+    # 保持旧行为；成功时必须用 perm，不能再用 j。
+    idx_map = None
+    try:
+        idx_map = solve_by_index(me, spline_points)
+    except Exception:
+        idx_map = None
+
     # 顶点 → 组号
     v_to_g = {}
     base = 0
@@ -638,19 +738,49 @@ def build_point_vertex_groups(me, spline_points):
     for si, n_i in enumerate(lens):
         for r in range(R):
             for j in range(n_i):
-                v_to_g[base + r * n_i + j] = acc + j
+                pj = idx_map.get((si, j), j) if idx_map else j
+                v_to_g[base + r * n_i + j] = acc + pj
         base += n_i * R
         acc += n_i
     return {'names': names, 'v_to_g': v_to_g, 'total': total}
 
 
+def _deform_weights_by_name(final_mesh, names):
+    """从求值后的网格读 deform 权重，并把组索引换成组名。
+
+    返回 (per_vertex, has_any)：
+      per_vertex[i] = [(组名, 权重), ...]
+    Blender 在 Mirror（含 use_mirror_merge）以及删除退化面之后，权重已经
+    精确落在 me.vertices[*].groups 上，直接按组名搬运即可，不需要再用
+    v_to_g / half_count 去猜顶点对应关系。
+    """
+    per_vertex = []
+    has_any = False
+    for v in final_mesh.vertices:
+        pairs = []
+        try:
+            for ge in v.groups:
+                nm = names.get(ge.group)
+                if nm is None or ge.weight <= 0.0:
+                    continue
+                pairs.append((nm, ge.weight))
+        except Exception:
+            pass
+        if pairs:
+            has_any = True
+        per_vertex.append(pairs)
+    return per_vertex, has_any
+
+
 def apply_vertex_groups(obj, info, final_mesh=None, half_count=None):
     """把 build_point_vertex_groups 的结果真正建成 obj 上的顶点组。
 
-    v_to_g 的索引是基于【半网格】的。当 final_mesh 给了且顶点数不同时
-    （镜像会把顶点翻倍），用索引比例映射：实测镜像场景下最终网格的
-    前 N 个顶点与半网格完全一致，其余是镜像复制出来的同序顶点，
-    所以 final[i] 的组 = v_to_g[i % half_count]。
+    v0.68.0：
+      · 求值后的 final_mesh 里已经带有精确的 deform 权重（Mirror merge、
+        Caps 孤立点清理之后也在）。优先按【组名】把这些权重搬到 obj 上，
+        不再要求 len(vertices) 是 half_count 的整数倍。
+      · 只有 final_mesh 完全没有 deform 数据时，才退回按顶点索引比例
+        映射（镜像 2x 等整数倍场景）。
 
     细分场景不走这里（调用方已根据 SUBDIV_MODIFIERS 跳过建组）。
     """
@@ -658,22 +788,31 @@ def apply_vertex_groups(obj, info, final_mesh=None, half_count=None):
         return 0
     names = info['names']
     v_to_g = dict(info['v_to_g'])
-    if final_mesh is not None and half_count and half_count > 0:
-        nv = len(final_mesh.vertices)
-        if nv != half_count:
-            if nv % half_count == 0:
-                # 顶点是整数倍（镜像 2x）→ 按 i % half_count 复制
-                expanded = {}
-                for i in range(nv):
-                    g = v_to_g.get(i % half_count)
-                    if g is not None:
-                        expanded[i] = g
-                v_to_g = expanded
-            else:
-                # 非整数倍（细分等）：放弃，避免标错
-                return 0
+
+    weights_by_vertex = None
+    if final_mesh is not None:
+        weights_by_vertex, has_deform = _deform_weights_by_name(
+            final_mesh, names)
+        if not has_deform:
+            weights_by_vertex = None
+            if half_count and half_count > 0:
+                nv = len(final_mesh.vertices)
+                if nv != half_count:
+                    if nv % half_count == 0:
+                        # 顶点是整数倍（镜像 2x）→ 按 i % half_count 复制
+                        expanded = {}
+                        for i in range(nv):
+                            g = v_to_g.get(i % half_count)
+                            if g is not None:
+                                expanded[i] = g
+                        v_to_g = expanded
+                    else:
+                        # 没有 deform、又对不上整数倍：无法可靠映射，放弃
+                        return 0
+
     name_set = set(names.values())
-    # 先删旧组（同名冲突会变成 .001）
+    # 先删旧组（同名冲突会变成 .001）。
+    # 有精确 deform 权重时按组名重建，所以只删自己这批组，保留用户其它组。
     for g in list(obj.vertex_groups):
         if g.name in name_set:
             try:
@@ -683,6 +822,25 @@ def apply_vertex_groups(obj, info, final_mesh=None, half_count=None):
     groups = {}
     for g_no, name in names.items():
         groups[g_no] = obj.vertex_groups.new(name=name)
+
+    if weights_by_vertex is not None:
+        # 按 (组名, 权重) 批量加入，权重可能是 merge 后的 0.5 等非 1.0 值
+        by_name = {name: groups[g_no] for g_no, name in names.items()}
+        buckets = {}
+        for vi, pairs in enumerate(weights_by_vertex):
+            for name, weight in pairs:
+                vg = by_name.get(name)
+                if vg is None:
+                    continue
+                key = (name, round(float(weight), 6))
+                buckets.setdefault(key, []).append(vi)
+        for (name, weight), idxs in buckets.items():
+            try:
+                by_name[name].add(idxs, weight, 'REPLACE')
+            except Exception:
+                pass
+        return len(groups)
+
     # 按组批量加入，避免逐顶点 add 太慢
     buckets = {}
     for vi, g_no in v_to_g.items():
@@ -1049,9 +1207,13 @@ def c2t_modifier(obj):
     for m in obj.modifiers:
         if m.type == 'NODES' and m.node_group is not None and C2T_NAME in m.node_group.name:
             return m
-    # 退路：任何 NODES 修改器（用户可能复制过节点组，名字带后缀）
+    # 退路：任何 NODES 修改器（用户可能复制过节点组，名字带后缀）。
+    # 必须排除 5.2 的自动平滑修改器 Smooth by Angle —— 它也是 NODES，
+    # 但它不是 Curve to Tube；误判会让 _can_bake / curve_profile 得出错误结论。
     for m in obj.modifiers:
         if m.type == 'NODES' and m.node_group is not None:
+            if 'smooth by angle' in m.node_group.name.lower():
+                continue
             return m
     return None
 
@@ -1336,12 +1498,24 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
                 except Exception:
                     pass
             raise
+        # v0.68.0：CANCELLED 也是失败 —— 不止 Exception 分支需要还原。
+        # 否则在「只看网格」模式下批量烘焙失败后，源曲线会意外留在显示状态。
+        if res != {'FINISHED'} and was_disabled:
+            try:
+                src.hide_viewport = True
+            except Exception:
+                pass
         # 成功时【不还原】—— 烘焙的正常语义就是隐藏源曲线（见流程末尾），
         # 如果这里还原成 False，源曲线就会和它的网格一起显示。
         return res
 
     def _bake_marked(self, context, src, prof, seam, sharp, prof2d):
         """真正的烘焙流程（由 execute 调用，负责 hide_viewport 的开关）。"""
+        # v0.68.0：先确认 UID 唯一。Shift+D 复制会连 hc_uid 一起复制，
+        # 若等到最后 set_baked_source() 才分配，_find_prev() 已经按重复 UID
+        # 找到了原曲线的网格，会把原网格劫持/覆写掉。
+        ensure_uid(src)
+
         # ---- 1) 取出"只有管型"的干净网格：临时关掉排在管型之后的修改器
         #     （镜像/实体化等）。这样顶点布局规整，索引法定列 100% 可信。
         _mods, tail, safe_tail = modifier_split(src)
@@ -1365,6 +1539,11 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
                 pass
 
         if me is None or not me.vertices:
+            if me is not None:
+                try:
+                    bpy.data.meshes.remove(me)
+                except Exception:
+                    pass
             self.report({'WARNING'}, "求值结果没有网格（检查 Curve to Tube / 倒角是否启用）")
             return {'CANCELLED'}
 
@@ -1377,11 +1556,6 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         before = modifier_before_tube(src)
         if before:
             names = '、'.join(m.name for m in before)
-            for m in before:
-                try:
-                    m.show_viewport = False
-                except Exception:
-                    pass
             bpy.data.meshes.remove(me)
             self.report({'ERROR'},
                         f"修改器顺序有误：「{names}」排在 Curve to Tube 之前。"
@@ -1475,20 +1649,22 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
                 except Exception:
                     pass
             # 求值后顶点组信息仍在 final 的 deform 数据里；
-            # 组名需要在新对象上重建（索引顺序已对齐，实测 0..n-1 一一对应）
-            vg_names = list(vg_info.get('names', {}).values()) if vg_info else []
-        else:
-            # 没有后续修改器：直接在当前 me 上建组（组属于对象层，
-            # 下面建好 target 后立刻应用）
-            vg_names = list(vg_info.get('names', {}).values()) if vg_info else []
+            # 组名由 apply_vertex_groups 按 vg_info['names'] 重建。
+        # （无后续修改器时同样直接在当前 me 上建组）
 
         name = f"{src.name}_mesh"
         me.name = name
 
         # ---- 4) 建/复用网格对象（不带任何修改器）
-        old = bpy.data.objects.get(name)
+        # v0.68.0：优先按 UID 找「上一次由这条曲线烘出的网格」。
+        # 只有找不到时才按名字兜底，而且必须确认该对象确实是这条曲线的
+        # 烘焙网格 —— 绝不能覆写用户自建的同名普通网格，也不能覆写属于
+        # 另一条曲线的网格（Shift+D 复制曲线后最容易踩到）。
+        old = self._find_prev(src)
         if old is None:
-            old = self._find_prev(src)
+            cand = bpy.data.objects.get(name)
+            if self._reusable_by_name(cand, src):
+                old = cand
         if old is not None and old.type == 'MESH':
             old_mesh = old.data
             old.data = me
@@ -1532,11 +1708,11 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
             me.update()
 
         # ---- 4c) 建顶点组（必须在 remove_degenerate_faces 之后）
-        # remove_degenerate_faces 会走 bmesh 重建网格，deform（顶点组）数据会丢失，
-        # 所以这一步要放在清理之后。
-        #   有后续修改器：final 里已带 deform 数据，按原顺序重建同名组即可
-        #                （组索引一一对应，实测镜像 2x / 细分 4x 都正确）
-        #   无修改器：直接按顶点索引建组
+        # bmesh 删退化面/孤立点时会保留 surviving 顶点的 deform 权重；
+        # apply_vertex_groups 按组名把这些权重搬回 target（Mirror merge 后
+        # 顶点数不是 half_count 整数倍也照样完整保留）。
+        # 有后续修改器：final 里已带 deform 数据；
+        # 无修改器：直接按顶点索引（含 solve_by_index 的置换）建组。
         if vg_info:
             try:
                 apply_vertex_groups(target, vg_info, final_mesh=me,
@@ -1609,11 +1785,24 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
 
         v0.63.0：改用 UID 匹配。以前按 `hc_baked_from == src.name` 找，
         曲线一改名就找不到，再烘焙会新建一个重复网格。
+        v0.68.0：跳过快照对象；快照只是版本副本，不能被当成覆盖目标。
         """
         for ob in bpy.data.objects:
-            if ob.type == 'MESH' and baked_by(ob, src):
+            if (ob.type == 'MESH' and not _is_snapshot_object(ob)
+                    and baked_by(ob, src)):
                 return ob
         return None
+
+    @staticmethod
+    def _reusable_by_name(ob, src):
+        """按名字兜底找旧网格时，确认它真的是这条曲线的烘焙网格。
+
+        用户自建的同名普通网格没有 hc_baked_from，绝不能覆盖；
+        属于另一条曲线的烘焙网格（Shift+D 复制后的典型情况）也不能覆盖。
+        """
+        if ob is None or ob.type != 'MESH' or _is_snapshot_object(ob):
+            return False
+        return baked_by(ob, src)
 
 
 class CH_OT_bake_all_curves(bpy.types.Operator):
@@ -1647,22 +1836,52 @@ class CH_OT_bake_all_curves(bpy.types.Operator):
         # 每轮把目标设为唯一选中 + 活动对象，烘完它会把网格设为新的活动对象，
         # 下一轮重新设置即可。
         for curve in targets:
+            # v0.68.0：默认「只看网格」模式会把曲线 hide_viewport=True。
+            # 隐藏对象不在 view_layer.objects 里时 select_set/active 会抛错，
+            # 而 Blender 对 hide_viewport=True 的对象求值会跳过整个修改器栈。
+            # 所以先确认在视图层，再临时打开 hide_viewport，整轮用 try 包住。
             try:
-                bpy.ops.object.select_all(action='DESELECT')
+                bpy.context.view_layer.update()
+                in_view_layer = (context.view_layer.objects.get(curve.name)
+                                 is not None)
             except Exception:
-                pass
-            curve.select_set(True)
-            context.view_layer.objects.active = curve
+                in_view_layer = True
+            if not in_view_layer:
+                failed.append(f'{curve.name}: 不在当前视图层')
+                continue
+            orig_hide = bool(curve.hide_viewport)
+            if orig_hide:
+                try:
+                    curve.hide_viewport = False
+                    bpy.context.view_layer.update()
+                except Exception:
+                    pass
+            baked_ok = False
             try:
+                try:
+                    bpy.ops.object.select_all(action='DESELECT')
+                except Exception:
+                    pass
+                curve.select_set(True)
+                context.view_layer.objects.active = curve
                 res = bpy.ops.curve_hair.c2t_bake_marked('EXEC_DEFAULT')
+                if res == {'FINISHED'}:
+                    ok += 1
+                    baked_ok = True
+                else:
+                    skipped += 1
+                    failed.append(curve.name)
             except Exception as e:
                 failed.append(f'{curve.name}: {e}')
-                continue
-            if res == {'FINISHED'}:
-                ok += 1
-            else:
-                skipped += 1
-                failed.append(curve.name)
+            finally:
+                # 成功时显隐交给 sync_object_visibility / apply_view_mode；
+                # 失败时把临时打开的 hide_viewport 还原，别改变用户视图状态。
+                if not baked_ok and orig_hide:
+                    try:
+                        curve.hide_viewport = True
+                        bpy.context.view_layer.update()
+                    except Exception:
+                        pass
 
         # 恢复视图模式要求的显隐（烘焙会把源码曲线隐藏、网格点亮）
         try:
@@ -1741,8 +1960,15 @@ def _can_bake(ob):
 #      完全不经过 VIEW3D_MT_object_convert.draw()。
 # 所以两边都必须挂，否则从右键菜单永远看不到（v0.27.3 修正）。
 
+# v0.68.0：菜单绘制的诊断日志默认关闭。
+# 每次绘制都同步写盘会拖慢 UI，而且普通用户不需要这个文件。
+_DEBUG_MENU_LOG = False
+
+
 def _draw_log(where, ob):
-    """诊断用：记录菜单确实被绘制过（写到系统临时目录，很小）。"""
+    """诊断用：记录菜单确实被绘制过（默认关闭，仅调试时手动打开）。"""
+    if not _DEBUG_MENU_LOG:
+        return
     try:
         import os
         import tempfile
@@ -1822,6 +2048,7 @@ def _unhook_menu():
             pass
 
 
+@bpy.app.handlers.persistent
 def _on_load_post(*_args):
     # 无条件补挂：别的插件若重置了菜单类，这里会重新挂上（幂等）
     _hook_menu()
@@ -1844,7 +2071,8 @@ def register():
 
 
 def unregister():
-    if _on_load_post in bpy.app.handlers.load_post:
+    # 用 while 而不是 if：热重载期间若 handler 被重复挂上，一次清干净。
+    while _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
     _unhook_menu()
     for c in reversed(classes):

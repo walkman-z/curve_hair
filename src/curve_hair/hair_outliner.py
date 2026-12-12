@@ -8,8 +8,6 @@
 分组【不嵌套】，所以行渲染是两层：分组行 → 组内对象行。
 """
 
-import json
-
 import bpy
 
 from . import hair_sets as HS
@@ -21,13 +19,45 @@ FILTER_KEY = 'hc_outliner_filter'
 EXPAND_PREFIX = 'hc_expand_'
 
 
+def _view_mode_index(key):
+    """视图模式 key → 枚举索引（EnumProperty.get 必须返回 int）。"""
+    for i, (k, _lab, _desc) in enumerate(HS.VIEW_MODES):
+        if k == key:
+            return i
+    return _view_mode_index(HS.DEFAULT_VIEW_MODE)
+
+
+def _view_mode_key(value):
+    """枚举索引 / 字符串 key → 视图模式 key。
+
+    Blender 的 EnumProperty.set 回调收到的是【int 索引】（不是字符串），
+    但为了容错，直接调用时传字符串也接受。
+    """
+    if isinstance(value, str):
+        if value in HS.VIEW_MODES_KEYS:
+            return value
+        try:
+            value = int(value)
+        except Exception:
+            return HS.DEFAULT_VIEW_MODE
+    try:
+        i = int(value)
+        if 0 <= i < len(HS.VIEW_MODES):
+            return HS.VIEW_MODES[i][0]
+    except Exception:
+        pass
+    return HS.DEFAULT_VIEW_MODE
+
+
 def _view_mode_get(self):
-    return self.get(VIEW_MODE_KEY, HS.DEFAULT_VIEW_MODE)
+    # RNA 读取时会把这里的 int 索引转成枚举 identifier（字符串）。
+    return _view_mode_index(self.get(VIEW_MODE_KEY, HS.DEFAULT_VIEW_MODE))
 
 
 def _view_mode_set(self, value):
-    self[VIEW_MODE_KEY] = value
-    HS.apply_view_mode(value)
+    key = _view_mode_key(value)
+    self[VIEW_MODE_KEY] = key
+    HS.apply_view_mode(key)
     _redraw_all()
 
 
@@ -103,16 +133,16 @@ class CH_OT_group_add(bpy.types.Operator):
 
 
 class CH_OT_groups_init(bpy.types.Operator):
-    """初始化默认分组（hair_front / hair_side / hair_back / hair_detail）"""
+    """初始化默认分组（hair_front / hair_side / hair_back / hair_detail / hair_inside）"""
     bl_idname = 'curve_hair.groups_init'
     bl_label = '初始化分组'
-    bl_description = ('一键创建常用的四个分组：前发 / 侧发 / 后发 / 细节。'
+    bl_description = ('一键创建常用的五个分组：前发 / 侧发 / 后发 / 细节 / 内层。'
                       '只创建还不存在的，已有的不动')
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        # 四个都齐了就不能再执行
+        # 默认分组都齐了就不能再执行
         return bool(HS.missing_default_groups())
 
     def execute(self, context):
@@ -180,16 +210,27 @@ class CH_OT_group_rename(bpy.types.Operator):
         col = HS.get_group(old)
         if col is None:
             return {'CANCELLED'}
-        # 组内对象的归属标记跟着改（存短名）
-        for ob in list(col.objects):
-            ob[HS.GROUP_OF] = new
-        col[HS.GROUP_TAG] = new
-        col[HS.GROUP_ID] = new
+        # 撞重名时直接拒绝 —— 否则会出现两个同名分组
+        if HS.get_group(new) is not None:
+            self.report({'WARNING'}, f'分组「{new}」已存在')
+            return {'CANCELLED'}
+
+        # 先把集合真名改掉；失败时什么都不动（不留下半改状态）
         try:
             col.name = HS.coll_name(new)      # 真名带前缀
         except Exception as e:
             self.report({'WARNING'}, f'改名失败：{e}')
             return {'CANCELLED'}
+
+        # 真名改成功后再更新标记
+        col[HS.GROUP_TAG] = new
+        # hc_group_id 是【稳定 id】，改名绝不覆盖它
+        if HS.GROUP_ID not in col.keys():
+            col[HS.GROUP_ID] = new
+        # 组内对象的归属标记跟着改（存短名）
+        for ob in list(col.objects):
+            ob[HS.GROUP_OF] = new
+
         # 展开状态跟着搬
         sc = context.scene
         old_key = EXPAND_PREFIX + old
@@ -243,9 +284,9 @@ class CH_OT_group_color(bpy.types.Operator):
         default=(0.5, 0.6, 1.0))
 
     def invoke(self, context, event):
-        col = HS.get_group(self.group)
-        if col is not None and col.get('hc_color'):
-            self.color = tuple(col['hc_color'])
+        # 统一走 HS.group_color() —— 异常长度的 hc_color 不会让面板崩
+        if HS.get_group(self.group) is not None:
+            self.color = HS.group_color(self.group)
         return context.window_manager.invoke_props_dialog(self, width=240)
 
     def execute(self, context):
@@ -377,11 +418,13 @@ class CH_OT_view_mode(bpy.types.Operator):
 
 # ---------------------------------------------------------------- 绘制
 
-def _draw_group_row(layout, context, col, flt):
-    """一个分组行：箭头 | 眼睛 | 色板 | 名字 | 移动到此组 | 删除"""
+def _draw_group_row(layout, context, col):
+    """一个分组行：箭头 | 眼睛 | 色板 | 名字 | 移动到此组 | 删除
+
+    过滤判定放在调用方（draw_outliner）：分组名或组内对象名任一匹配都要
+    显示这一行，所以这里不能提前 return。
+    """
     name = col.get(HS.GROUP_TAG) or HS.short_name(col)   # 短名（不含前缀）
-    if not _matches_filter(name, flt):
-        return False
 
     row = layout.row(align=True)
     # 展开箭头
@@ -400,7 +443,7 @@ def _draw_group_row(layout, context, col, flt):
         op.group = name
 
     # 色板（改颜色会自动开启「分组着色」并切到实体/物体着色）
-    color = tuple(col.get('hc_color', (0.5, 0.6, 1.0)))
+    color = HS.group_color(name)
     op = _op(row, 'curve_hair.group_color', text='', icon='COLOR')
     if op is not None:
         op.group = name
@@ -423,19 +466,8 @@ def _draw_group_row(layout, context, col, flt):
     return True
 
 
-def _changed_set():
-    """「有变动」的对象名集合。
-
-    v0.67.0：旧的 Text 快照方案已移除（改为基于对象快照），
-    这里不再做变动检测，返回空集。行渲染的 ● 标记逻辑保留但不会触发。
-    """
-    return set()
-
-
-def _draw_object_row(layout, context, ob, group_name, changed=frozenset()):
+def _draw_object_row(layout, context, ob, group_name):
     """组内对象行：类型图标 + 名字 + 眼睛。
-
-    相对最新快照有变动的对象，名字后面标一个 ● 提示。
 
     v0.56.0：用户按 H 的结果会被 capture_user_hide 并入 hc_obj_hidden，
     所以眼睛图标直接反映 desired_visible() 即可 —— H 和对象行眼睛
@@ -447,16 +479,13 @@ def _draw_object_row(layout, context, ob, group_name, changed=frozenset()):
     icon = {'curve': 'CURVE_DATA', 'mesh': 'MESH_DATA',
             'profile': 'MOD_CURVE'}.get(kind, 'OBJECT_DATA')
 
-    want = HS.desired_visible(ob, group_name)   # 插件开关判定（含 H 捕获）
-    is_changed = ob.name in changed
-    if is_changed:
-        icon = 'GREASEPENCIL'               # 有改动：用不同图标
+    # 刚采纳的对象强制可见：眼睛必须显示「睁开」，否则一点就消失
+    want = HS.eye_visible(ob, group_name)   # 插件开关判定（含 H 捕获）
 
     sub = row.row(align=True)
     sub.alignment = 'LEFT'
     sub.active = want
-    label = ob.name + ('  ●' if is_changed else '')
-    op = _op(sub, 'curve_hair.select_object', text=label, icon=icon,
+    op = _op(sub, 'curve_hair.select_object', text=ob.name, icon=icon,
              emboss=False)
     if op is not None:
         op.name = ob.name
@@ -479,15 +508,33 @@ class CH_OT_select_object(bpy.types.Operator):
         ob = bpy.data.objects.get(self.name)
         if ob is None:
             return {'CANCELLED'}
+        # 集合被 exclude 时，对象不属于 view_layer.objects —— 设 active 会抛
+        # RuntimeError（视图层不包含对象）。先判归属，别让面板崩。
+        try:
+            in_view_layer = ob.name in context.view_layer.objects
+        except Exception:
+            in_view_layer = False
+        if not in_view_layer:
+            self.report({'WARNING'},
+                        f'「{ob.name}」所在的集合被排除了，无法选中')
+            return {'CANCELLED'}
         if not context.mode == 'OBJECT':
             try:
                 bpy.ops.object.mode_set(mode='OBJECT')
             except Exception:
                 pass
-        for o in context.selected_objects:
-            o.select_set(False)
-        ob.select_set(True)
-        context.view_layer.objects.active = ob
+        # list()：避免边遍历边改选区
+        for o in list(context.selected_objects):
+            try:
+                o.select_set(False)
+            except Exception:
+                pass
+        try:
+            ob.select_set(True)
+            context.view_layer.objects.active = ob
+        except Exception as e:
+            self.report({'WARNING'}, f'无法选中「{ob.name}」：{e}')
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 
@@ -507,7 +554,7 @@ class CH_OT_object_toggle_visible(bpy.types.Operator):
         ob = bpy.data.objects.get(self.name)
         if ob is None:
             return {'CANCELLED'}
-        HS.set_object_hidden(ob, HS.desired_visible(ob))
+        HS.set_object_hidden(ob, HS.eye_visible(ob))
         return {'FINISHED'}
 
 
@@ -594,7 +641,8 @@ def draw_mesh_tools(layout, context):
         if op is None:
             continue
         op.mode = m
-        op.angle = MT.auto_smooth_angle(targets[0]) or 30.0
+        ang = MT.auto_smooth_angle(targets[0])
+        op.angle = 30.0 if ang is None else ang
 
 
 def draw_outliner(layout, context):
@@ -645,23 +693,35 @@ def draw_outliner(layout, context):
 
     # ---- 分组列表
     groups = HS.group_collections()
-    changed = _changed_set()
     shown = 0
     col = layout.column(align=True)
     for g in groups:
-        if not _draw_group_row(col, context, g, flt):
-            continue
-        shown += 1
         # 折叠状态统一用【短名】作键（_draw_group_row 里也是短名）。
         # 之前这里用的是 g.name（集合真名 HC_前发），和写入端(前发)对不上，
         # 导致 is_expanded 永远返回默认 True —— 折叠按钮点了没反应。
         short = g.get(HS.GROUP_TAG) or HS.short_name(g)
+        objs = sorted(g.objects, key=lambda o: (HS.object_type(o) or '', o.name))
+        if flt:
+            name_hit = _matches_filter(short, flt)
+            obj_hits = [ob for ob in objs if _matches_filter(ob.name, flt)]
+            # 组名和组内对象名都不匹配 → 整组跳过
+            if not name_hit and not obj_hits:
+                continue
+            # 组名命中 → 显示整组；否则只显示命中的对象
+            show_objs = objs if name_hit else obj_hits
+            _draw_group_row(col, context, g)
+            shown += 1
+            # 过滤时忽略折叠，否则命中的对象被折叠藏起来，看起来像搜不到
+            for ob in show_objs:
+                _draw_object_row(col, context, ob, short)
+            continue
+
+        _draw_group_row(col, context, g)
+        shown += 1
         if not is_expanded(short):
             continue
-        objs = sorted(g.objects, key=lambda o: (HS.object_type(o) or '', o.name))
         for ob in objs:
-            if _matches_filter(ob.name, flt):
-                _draw_object_row(col, context, ob, short, changed)
+            _draw_object_row(col, context, ob, short)
 
     if not groups:
         layout.label(text='还没有分组，点「新建分组」开始', icon='INFO')
@@ -751,12 +811,15 @@ classes = (
 
 def register():
     sc = bpy.types.Scene
-    setattr(sc, VIEW_MODE_KEY, bpy.props.EnumProperty(
-        name='视图模式', items=HS.VIEW_MODES,
-        default=HS.DEFAULT_VIEW_MODE,
-        get=_view_mode_get, set=_view_mode_set))
-    setattr(sc, FILTER_KEY, bpy.props.StringProperty(
-        name='过滤', default='', get=_filter_get, set=_filter_set))
+    # 幂等挂载：热重载会重复执行 register()，重复 setattr 会覆盖 RNA 定义
+    if not hasattr(sc, VIEW_MODE_KEY):
+        setattr(sc, VIEW_MODE_KEY, bpy.props.EnumProperty(
+            name='视图模式', items=HS.VIEW_MODES,
+            default=HS.DEFAULT_VIEW_MODE,
+            get=_view_mode_get, set=_view_mode_set))
+    if not hasattr(sc, FILTER_KEY):
+        setattr(sc, FILTER_KEY, bpy.props.StringProperty(
+            name='过滤', default='', get=_filter_get, set=_filter_set))
     for c in classes:
         bpy.utils.register_class(c)
 

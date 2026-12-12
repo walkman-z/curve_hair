@@ -34,6 +34,8 @@ P_RADIUS = 'hc2_use_radius'
 P_TWIST = 'hc2_twist'          # 梢部轮廓绕轴旋转（度）——对齐两个轮廓的起点
 P_ROOT = 'hc2_root'            # 根部轮廓对象名（留空 = 用内置）
 P_TIP = 'hc2_tip'              # 梢部轮廓对象名（留空 = 用内置）
+P_ROOT_UID = 'hc2_root_uid'    # 根部轮廓持久 UID（改名后仍能找到）
+P_TIP_UID = 'hc2_tip_uid'      # 梢部轮廓持久 UID（改名后仍能找到）
 P_PTS_ROOT = 'hc2_pts_root'    # 内置根部轮廓点列（JSON，留空 = DEFAULT_PROFILE）
 P_PTS_TIP = 'hc2_pts_tip'      # 内置梢部轮廓点列（JSON，同上）
 P_MESH = 'hc2_mesh'            # 子网格对象名
@@ -92,6 +94,56 @@ def params(obj):
 
 def is_tube2(obj):
     return obj is not None and obj.type == 'CURVE' and bool(obj.get(P_TAG))
+
+
+# ------------------------------------------------------------ 外部轮廓关联
+
+def profile_uid(ob):
+    """外部轮廓对象的持久 UID（marks.ensure_uid；失败返回 ''）。"""
+    if ob is None:
+        return ''
+    try:
+        from . import marks as MK
+        return MK.ensure_uid(ob) or ''
+    except Exception:
+        return ''
+
+
+def _object_by_uid(uid):
+    if not uid:
+        return None
+    for ob in bpy.data.objects:
+        try:
+            if ob.get('hc_uid') == uid:
+                return ob
+        except Exception:
+            pass
+    return None
+
+
+def external_profile(curve, name_key, uid_key):
+    """取外部轮廓对象。
+
+    优先按 UID 找（改名不丢关联），没记录 UID 或找不到时再按名字兜底。
+    返回 CURVE 对象或 None（None = 用内置轮廓）。
+    """
+    if curve is None:
+        return None
+    uid = curve.get(uid_key, '') or ''
+    ob = _object_by_uid(uid)
+    if ob is not None and ob.type == 'CURVE':
+        return ob
+    name = curve.get(name_key, '') or ''
+    ob = bpy.data.objects.get(name) if name else None
+    if ob is not None and ob.type == 'CURVE':
+        return ob
+    return None
+
+
+def _resolved_profiles(curve):
+    """(根部轮廓, 梢部轮廓) —— 最近一次解析结果。"""
+    return (external_profile(curve, P_ROOT, P_ROOT_UID),
+            external_profile(curve, P_TIP, P_TIP_UID))
 
 
 # =============================================================== 纯几何（无 bpy）
@@ -333,6 +385,7 @@ def _ordered_curve_chains(obj, dg=None):
     dg2 = bpy.context.evaluated_depsgraph_get()
     if not obj.modifiers:
         # 直接求值本对象：Edit Mode 也能拿到最新几何
+        ev = None
         me = None
         try:
             ev = obj.evaluated_get(dg2)
@@ -343,15 +396,18 @@ def _ordered_curve_chains(obj, dg=None):
         except Exception:
             return []
         finally:
+            # 必须对【同一个已求值对象】to_mesh_clear；重新 evaluated_get
+            # 在对象被删/改名时会拿到另一个实例，旧临时网格泄漏。
             try:
-                if me is not None:
-                    obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh_clear()
+                if ev is not None and me is not None:
+                    ev.to_mesh_clear()
             except Exception:
                 pass
     # 有修改器：借临时对象（共享 data）只求曲线本身
     tmp = bpy.data.objects.new('__hc2_path_probe', obj.data)
     tmp.hide_render = True
     bpy.context.scene.collection.objects.link(tmp)
+    ev = None
     me = None
     try:
         ev = tmp.evaluated_get(bpy.context.evaluated_depsgraph_get())
@@ -363,8 +419,8 @@ def _ordered_curve_chains(obj, dg=None):
         return []
     finally:
         try:
-            if me is not None:
-                tmp.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh_clear()
+            if ev is not None and me is not None:
+                ev.to_mesh_clear()
         except Exception:
             pass
         try:
@@ -425,15 +481,17 @@ def _tilts_along(obj, count, chain_index=0):
 
 
 def _signature(curve, dg, pr):
-    """重建判定签名：每条链的点、轮廓点、参数。"""
+    """重建判定签名：每条链的所有点、轮廓所有点、参数。
+
+    v0.68.0：以前只采样曲线首尾 2 点、轮廓前 3 点 —— 拖动中间控制点、
+    编辑 4 点以后的外部轮廓都不触发刷新。现在完整参与签名。
+    """
     chains = _ordered_curve_chains(curve, dg)
-    root = bpy.data.objects.get(pr[P_ROOT]) if pr[P_ROOT] else None
-    tip = bpy.data.objects.get(pr[P_TIP]) if pr[P_TIP] else None
+    root, tip = _resolved_profiles(curve)
     rpts = _profile_points(root, dg) if root is not None else builtin_profile(curve, 'root')
     tpts = _profile_points(tip, dg) if tip is not None else builtin_profile(curve, 'tip')
     chain_sig = tuple(
-        (len(ch), tuple(round(c, 5) for p in ch[:2] for c in p),
-         tuple(round(c, 5) for p in ch[-2:] for c in p))
+        (len(ch), tuple(round(c, 5) for p in ch for c in p))
         for ch in chains)
     # 逐链的 radius / tilt（改这两个也要重建）
     rt_sig = []
@@ -445,12 +503,14 @@ def _signature(curve, dg, pr):
     bp = (tuple(round(c, 5) for p in builtin_profile(curve, 'root') for c in p),
           tuple(round(c, 5) for p in builtin_profile(curve, 'tip') for c in p))
     sig = (chain_sig, tuple(rt_sig), bp,
-           len(rpts), tuple(round(c, 5) for p in rpts[:3] for c in p),
-           len(tpts), tuple(round(c, 5) for p in tpts[:3] for c in p),
+           len(rpts), tuple(round(c, 5) for p in rpts for c in p),
+           len(tpts), tuple(round(c, 5) for p in tpts for c in p),
            tuple(pr[k] for k in (P_SCALE, P_RINGS, P_RESAMPLE, P_RS_MODE,
                                  P_RS_COUNT, P_RS_LENGTH, P_RS_SCALE, P_RADIUS, P_TWIST)),
            # 曲线自身的 use_path（影响子对象排布）
-           bool(curve.data.use_path))
+           bool(curve.data.use_path),
+           # 平滑开关也参与（只改着色、不重建就不会生效）
+           bool(curve.get(P_SMOOTH, True)))
     return chains, sig
 
 
@@ -467,8 +527,7 @@ def rebuild(curve, dg=None, force=False):
     if not force and _cache.get(curve.name) == sig:
         return _child_of(curve, pr)
     _cache[curve.name] = sig
-    root = bpy.data.objects.get(pr[P_ROOT]) if pr[P_ROOT] else None
-    tip = bpy.data.objects.get(pr[P_TIP]) if pr[P_TIP] else None
+    root, tip = _resolved_profiles(curve)
     rpts = _profile_points(root, dg) if root is not None else builtin_profile(curve, 'root')
     tpts = _profile_points(tip, dg) if tip is not None else builtin_profile(curve, 'tip')
     if len(rpts) < 3:
@@ -490,9 +549,16 @@ def rebuild(curve, dg=None, force=False):
             pts = resample_polyline(pts, k)
         radii = _radii_along(curve, len(pts), ci) if pr[P_RADIUS] else None
         tilts = _tilts_along(curve, len(pts), ci)
+        # 曲线点半径全 1.0 时 _radii_along 返回 None（表示「无逐点半径」），
+        # 但 Resample Scale 仍要生效 —— 用等值列表补齐。
+        rs_scale = float(pr[P_RS_SCALE])
+        if radii is not None:
+            radii = [r * rs_scale for r in radii]
+        elif abs(rs_scale - 1.0) > 1e-9:
+            radii = [rs_scale] * len(pts)
         v, f = sweep(pts, rpts, tpts, rings,
                      scale=float(pr[P_SCALE]),
-                     radii=[r * pr[P_RS_SCALE] for r in radii] if radii else None,
+                     radii=radii,
                      twists=tilts,
                      twist_deg=float(pr[P_TWIST]))
         if not v:
@@ -501,7 +567,16 @@ def rebuild(curve, dg=None, force=False):
         verts.extend(v)
         faces.extend([[i + base for i in fc] for fc in f])
     if not verts:
-        return _child_of(curve, pr)
+        # 曲线被删空 / 退化：清掉子网格里的旧几何，不残留上一次的模型
+        child = _child_of(curve, pr)
+        if child is not None and child.type == 'MESH':
+            me = child.data
+            try:
+                me.clear_geometry()
+                me.update()
+            except Exception:
+                pass
+        return child
     # 顶点写【局部坐标】：子网格已挂成曲线的子对象，父级变换（位移/旋转/
     # 缩放）由 Blender 自动应用，顶点只需曲线局部空间的坐标。
     pass
@@ -523,6 +598,18 @@ def _child_of(curve, pr=None, create=False):
     child = bpy.data.objects.get(name) if name else None
     if child is not None and child.type == 'MESH':
         return child
+    # 按名字找不到（源曲线/子网格被改名）：先从子对象里复用带标记的网格，
+    # 否则每次重建都会再建一个 <曲线名>.tube，越堆越多。
+    for c in list(getattr(curve, 'children', ()) or ()):
+        try:
+            if c.type == 'MESH' and c.get(P_MESH_TAG):
+                _bind_to_curve(c, curve)
+                c[P_MESH_TAG] = curve.name
+                curve[P_MESH] = c.name
+                pr[P_MESH] = c.name
+                return c
+        except Exception:
+            pass
     # 名字残留但对象已删（用户手删/上次清理）：清掉标记，下面重建
     if name and child is None:
         try:
@@ -622,6 +709,7 @@ _pending = set()
 TIMER_DELAY = 0.06          # 去抖：拖点时合并成一次重建
 
 
+@bpy.app.handlers.persistent
 def _depsgraph_update(scene, depsgraph):
     """曲线/轮廓/参数变了就登记待重建，由定时器去抖后执行。
 
@@ -646,16 +734,29 @@ def _depsgraph_update(scene, depsgraph):
 
 def _flush():
     """定时器：把登记的曲线重建一遍（签名没变的会直接跳过）。"""
-    # 先清理孤儿：源曲线已被删除、但子网格还在
+    # 先清理孤儿：源曲线已被删除、但子网格还在。
+    # 注意：曲线【改名】后标记里还是旧名字，但 parent 仍指向有效的 tube2
+    # 曲线 —— 这种情况是改名而不是删除，必须自动同步标记，绝不能删网格。
     try:
         for ob in list(bpy.data.objects):
             owner = ob.get(P_MESH_TAG)
-            if owner and bpy.data.objects.get(owner) is None:
-                _unbind(ob)
-                me = ob.data
-                bpy.data.objects.remove(ob, do_unlink=True)
-                if me is not None and me.users == 0:
-                    bpy.data.meshes.remove(me)
+            if not owner:
+                continue
+            if bpy.data.objects.get(owner) is not None:
+                continue
+            par = ob.parent
+            if par is not None and is_tube2(par):
+                try:
+                    ob[P_MESH_TAG] = par.name
+                    par[P_MESH] = ob.name
+                except Exception:
+                    pass
+                continue
+            _unbind(ob)
+            me = ob.data
+            bpy.data.objects.remove(ob, do_unlink=True)
+            if me is not None and me.users == 0:
+                bpy.data.meshes.remove(me)
     except Exception:
         pass
     names = list(_pending)
@@ -741,9 +842,20 @@ def editor_object(curve, which='root'):
         ob[T2_EDITOR_WHICH] = which
     else:
         # 已有：同步点列（对象属性可能被外部改过）
+        if not ob.data.splines:
+            sp = ob.data.splines.new('POLY')
+            sp.points.add(max(0, len(pts) - 1))
+            sp.use_cyclic_u = True
         sp = ob.data.splines[0]
-        if len(sp.points) != len(pts):
-            sp.points.add(len(pts) - len(sp.points)) if len(pts) > len(sp.points) else None
+        n = len(sp.points)
+        if len(pts) > n:
+            sp.points.add(len(pts) - n)
+        elif len(pts) < n:
+            # 缩点：POLY 样条不能逐点删除，只能重建（否则残留多余点）
+            ob.data.splines.clear()
+            sp = ob.data.splines.new('POLY')
+            sp.points.add(max(0, len(pts) - 1))
+            sp.use_cyclic_u = True
         for i, (x, y) in enumerate(pts[:len(sp.points)]):
             sp.points[i].co = (x, y, 0.0, 1.0)
     return ob
@@ -768,6 +880,48 @@ T2_EDITOR = 'hc2_editor_for'
 T2_EDITOR_WHICH = 'hc2_editor_which'
 
 
+def _invoke_profile_editor(profile_name):
+    """拉起帧编辑器（单独成函数，便于测试/热重载替换）。"""
+    return bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT',
+                                                 profile=profile_name)
+
+
+def start_builtin_edit(curve, which='root'):
+    """打开帧编辑器编辑内置轮廓；失败时清理临时对象/集合。
+
+    返回 {'FINISHED'} 或 {'CANCELLED'}。只有帧编辑器真的进入 modal
+    （返回 {'RUNNING_MODAL'}）才设置 on_end，否则临时编辑对象和
+    `HC2_临时轮廓编辑` 集合会残留，污染后续会话。
+    """
+    from . import profile_frame as PF
+    ob = editor_object(curve, which)
+    curve_name = curve.name
+
+    def on_end(_ctx, commit):
+        """帧编辑器关闭时：确认则写回并重建，然后删掉临时对象（不留在场景里）。"""
+        try:
+            c2 = bpy.data.objects.get(curve_name)
+            if c2 is not None:
+                if commit:
+                    apply_from_editor(c2, which)
+                else:
+                    # 取消：丢弃改动
+                    _cache.pop(c2.name, None)
+        finally:
+            drop_editor_objects()
+
+    try:
+        res = _invoke_profile_editor(ob.name)
+    except Exception:
+        drop_editor_objects()
+        return {'CANCELLED'}
+    if res != {'RUNNING_MODAL'}:
+        drop_editor_objects()
+        return {'CANCELLED'}
+    PF.STATE['on_end'] = on_end
+    return {'FINISHED'}
+
+
 class CH_OT_hair2_edit_builtin(bpy.types.Operator):
     """编辑这条曲线的内置轮廓（根部或梢部）：打开帧编辑器，改完自动写回"""
     bl_idname = "curve_hair.hair2_edit_builtin"
@@ -782,32 +936,23 @@ class CH_OT_hair2_edit_builtin(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return is_tube2(context.active_object)
+        # 帧编辑器只能在 3D 视口里 modal 运行；其它区域（属性编辑器/控制台）
+        # 调起会立刻失败并留下临时对象。
+        area = getattr(context, 'area', None)
+        return (area is not None and area.type == 'VIEW_3D'
+                and is_tube2(context.active_object))
 
     def execute(self, context):
-        from . import profile_frame as PF
         curve = context.active_object
+        if curve is None:
+            self.report({'WARNING'}, "没有活动曲线")
+            return {'CANCELLED'}
         which = 'root' if self.which == 'ROOT' else 'tip'
-        ob = editor_object(curve, which)
-        curve_name = curve.name
-
-        def on_end(_ctx, commit):
-            """帧编辑器关闭时：确认则写回并重建，然后删掉临时对象（不留在场景里）。"""
-            try:
-                c2 = bpy.data.objects.get(curve_name)
-                if c2 is not None:
-                    if commit:
-                        apply_from_editor(c2, which)
-                    else:
-                        # 取消：丢弃改动
-                        _cache.pop(c2.name, None)
-            finally:
-                drop_editor_objects()
-
-        # 让帧编辑器编辑这个临时对象，结束后自动清理
-        bpy.ops.curve_hair.profile_frame_edit('INVOKE_DEFAULT', profile=ob.name)
-        PF.STATE['on_end'] = on_end
-        return {'FINISHED'}
+        res = start_builtin_edit(curve, which)
+        if res == {'FINISHED'}:
+            return {'FINISHED'}
+        self.report({'WARNING'}, "帧编辑器未启动（请在 3D 视口中操作），已清理临时轮廓对象")
+        return {'CANCELLED'}
 
 
 class CH_OT_hair2_apply_builtin(bpy.types.Operator):
@@ -862,6 +1007,9 @@ class CH_OT_hair2_add(bpy.types.Operator):
         curve[P_TAG] = True
         curve[P_ROOT] = root.name if root is not None else ''
         curve[P_TIP] = tip.name if tip is not None else ''
+        # 同时记 UID：外部轮廓改名后仍能找到（名字只作兜底）
+        curve[P_ROOT_UID] = profile_uid(root)
+        curve[P_TIP_UID] = profile_uid(tip)
         for k, v in DEFAULTS.items():
             if k not in curve:
                 curve[k] = v
@@ -870,7 +1018,6 @@ class CH_OT_hair2_add(bpy.types.Operator):
             self.report({'WARNING'}, "子网格生成失败")
             return {'CANCELLED'}
         child.select_set(False)
-        bpy.ops.ed.undo_push(message="两段轮廓管型")
         self.report({'INFO'}, f"已添加：{curve.name} → {child.name}")
         return {'FINISHED'}
 
@@ -895,15 +1042,22 @@ class CH_OT_hair2_bake(bpy.types.Operator):
         me = child.data.copy()
         ob = bpy.data.objects.new(curve.name, me)
         ob['hc_hair'] = True                      # 作为普通 M 类发型（mesh）
+        # 子网格顶点是曲线的局部坐标，直接沿用曲线的世界矩阵，
+        # 烘焙结果才不会瞬移回原点。
+        ob.matrix_world = curve.matrix_world.copy()
         cols = curve.users_collection
         (cols[0] if cols else context.scene.collection).objects.link(ob)
         detach(curve)
         bpy.data.objects.remove(curve, do_unlink=True)
-        for o in bpy.data.objects:
-            o.select_set(False)
+        # 只取消当前视图层里能选中的对象：对 exclude=True 集合里的对象
+        # 调 select_set() 会直接抛错。
+        for o in list(context.selected_objects):
+            try:
+                o.select_set(False)
+            except Exception:
+                pass
         ob.select_set(True)
         context.view_layer.objects.active = ob
-        bpy.ops.ed.undo_push(message="烘焙两段轮廓管型")
         self.report({'INFO'}, f"已烘焙为网格：{ob.name}")
         return {'FINISHED'}
 
@@ -937,7 +1091,17 @@ def register():
 
 
 def unregister():
-    if _depsgraph_update in bpy.app.handlers.depsgraph_update_post:
+    # 用 while 而不是 if：热重载期间若 handler 被重复挂上，一次清干净。
+    while _depsgraph_update in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_depsgraph_update)
+    # 注销定时器：否则热重载后旧模块的 _flush 还会在后台跑一次，
+    # 用旧代码重建网格（且持有已失效的 _cache）。
+    try:
+        if bpy.app.timers.is_registered(_flush):
+            bpy.app.timers.unregister(_flush)
+    except Exception:
+        pass
+    _pending.clear()
+    _cache.clear()
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

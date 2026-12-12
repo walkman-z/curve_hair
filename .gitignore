@@ -3,3 +3,9 @@ __pycache__/
 *.pyc
 HairMesh-CN/
 _marks_dump.txt
+/_test_*.txt
+/_bake_*.txt
+/_gui_test_*.txt
+/_gui_shots/
+/_test_ref_*/
+

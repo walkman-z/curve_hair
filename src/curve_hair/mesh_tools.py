@@ -26,12 +26,30 @@ SUBDIV_TYPE = 'SUBSURF'
 
 # ---------------------------------------------------------------- 目标收集
 
+def _root_plugin_objects():
+    """根集合里【还没分组】的插件对象（初始化样条等）。"""
+    root = HS.root_collection(create=False)
+    if root is None:
+        return
+    for ob in root.objects:
+        if HS.is_snapshot(ob):
+            continue
+        if HS.object_type(ob) == HS.T_PROFILE:
+            continue
+        if not (ob.get(HS.TYPE_TAG) or ob.get('hc_baked_from')
+                or ob.get('hc_baked_from_name')):
+            continue        # 不是插件对象，别碰
+        yield ob
+
+
 def managed_meshes():
-    """插件管理的全部网格对象（分组集合内、非轮廓）。"""
+    """插件管理的全部网格对象（分组集合内 + 根集合未分组的、非轮廓）。"""
     out = []
     seen = set()
     for g in HS.group_collections():
         for ob in g.objects:
+            if HS.is_snapshot(ob):
+                continue
             if ob.type != 'MESH':
                 continue
             if HS.object_type(ob) == HS.T_PROFILE:
@@ -40,12 +58,18 @@ def managed_meshes():
                 continue
             seen.add(ob.name)
             out.append(ob)
+    # v0.69.0：根集合里未分组的插件对象也要纳管（和视图模式一致）
+    for ob in _root_plugin_objects():
+        if ob.type != 'MESH' or ob.name in seen:
+            continue
+        seen.add(ob.name)
+        out.append(ob)
     out.sort(key=lambda o: o.name)
     return out
 
 
 def managed_curves():
-    """插件管理的全部发型曲线（分组集合内、非轮廓）。
+    """插件管理的全部发型曲线（分组集合内 + 根集合未分组的、非轮廓）。
 
     v0.61.0：曲线也能加细分修改器（实测有效 —— 普通曲线 13→71 顶点、
     带倒角 288→4512、C&T 之后 39→602）。视图模式切到「只看曲线」时，
@@ -55,6 +79,8 @@ def managed_curves():
     seen = set()
     for g in HS.group_collections():
         for ob in g.objects:
+            if HS.is_snapshot(ob):
+                continue
             if ob.type != 'CURVE':
                 continue
             if HS.object_type(ob) == HS.T_PROFILE:
@@ -63,6 +89,11 @@ def managed_curves():
                 continue
             seen.add(ob.name)
             out.append(ob)
+    for ob in _root_plugin_objects():
+        if ob.type != 'CURVE' or ob.name in seen:
+            continue
+        seen.add(ob.name)
+        out.append(ob)
     out.sort(key=lambda o: o.name)
     return out
 
@@ -129,10 +160,16 @@ def add_subdiv(ob, levels=1, render_levels=None):
     m = find_subdiv(ob)
     created = False
     if m is None:
-        m = ob.modifiers.new('Subdivision', SUBDIV_TYPE)
+        try:
+            m = ob.modifiers.new('Subdivision', SUBDIV_TYPE)
+        except Exception:
+            return False, None
         created = True
-    m.levels = int(levels)
-    m.render_levels = int(render_levels)
+    try:
+        m.levels = int(levels)
+        m.render_levels = int(render_levels)
+    except Exception:
+        pass
     return created, m
 
 
@@ -176,17 +213,26 @@ def set_subdiv_uniform(levels, render_levels=None, mode=None):
         render_levels = max(levels, 1)
     removed = created = updated = 0
     for ob in subdiv_targets(mode):
-        m = find_subdiv(ob)
         if levels <= 0:
-            if m is not None:
+            # 有 2+ 个同类修改器时也要一次清干净
+            removed_any = False
+            for m in list(ob.modifiers):
+                if m.type != SUBDIV_TYPE:
+                    continue
                 try:
                     ob.modifiers.remove(m)
-                    removed += 1
+                    removed_any = True
                 except Exception:
                     pass
+            if removed_any:
+                removed += 1
             continue
+        m = find_subdiv(ob)
         if m is None:
-            m = ob.modifiers.new('Subdivision', SUBDIV_TYPE)
+            try:
+                m = ob.modifiers.new('Subdivision', SUBDIV_TYPE)
+            except Exception:
+                continue
             created += 1
         else:
             updated += 1
@@ -254,27 +300,92 @@ def smooth_by_angle_setup(ob, angle=None, ignore_sharpness=False):
     return created, m
 
 
+def _find_smooth_by_angle_group():
+    """场景里已有的 Smooth by Angle 几何节点组（没有返回 None）。"""
+    for ng in bpy.data.node_groups:
+        if ng.type == 'GEOMETRY' and SMOOTH_BY_ANGLE in ng.name:
+            return ng
+    return None
+
+
 def _add_smooth_by_angle_op(ob):
-    """用官方算子创建 Smooth by Angle（后台也要能跑）。"""
-    prev_active = bpy.context.view_layer.objects.active
-    prev_sel = [o for o in bpy.context.selected_objects]
+    """创建 Smooth by Angle。
+
+    优先直接挂场景里已有的几何节点组 —— 不需要动选区和可见性，隐藏对象
+    也能处理。只有首次从资产导入时才调用官方算子（它会把面设为平滑）。
+    """
+    ng = _find_smooth_by_angle_group()
+    if ng is not None:
+        try:
+            mod = ob.modifiers.new(SMOOTH_BY_ANGLE, 'NODES')
+            mod.node_group = ng
+            _set_faces_smooth(ob.data, True)
+            return True
+        except Exception:
+            pass        # 退回到算子路径
+
+    ctx = bpy.context
     try:
-        for o in bpy.context.selected_objects:
-            o.select_set(False)
+        prev_active = ctx.view_layer.objects.active
+    except Exception:
+        prev_active = None
+    prev_sel = [o for o in ctx.selected_objects]
+
+    # 隐藏对象（组被隐藏 / 用户 H）无法被算子选中，临时打开
+    prev_hide_vp = bool(getattr(ob, 'hide_viewport', False))
+    try:
+        prev_hide_get = bool(ob.hide_get())
+    except Exception:
+        prev_hide_get = None
+    try:
+        try:
+            ob.hide_viewport = False
+        except Exception:
+            pass
+        if prev_hide_get:
+            try:
+                ob.hide_set(False)
+            except Exception:
+                pass
+        for o in list(ctx.selected_objects):
+            try:
+                o.select_set(False)
+            except Exception:
+                pass
         ob.select_set(True)
-        bpy.context.view_layer.objects.active = ob
+        ctx.view_layer.objects.active = ob
         bpy.ops.object.shade_auto_smooth('EXEC_DEFAULT')
-        return True
+        return find_smooth_by_angle(ob) is not None
     except Exception:
         return False
     finally:
+        # 先清空选区，再逐个恢复 —— 单个对象失败不影响其它对象
         try:
-            for o in prev_sel:
-                if o.name in bpy.data.objects:
-                    o.select_set(True)
-            bpy.context.view_layer.objects.active = prev_active
+            for o in list(bpy.context.selected_objects):
+                o.select_set(False)
         except Exception:
             pass
+        for o in prev_sel:
+            try:
+                if o.name in bpy.data.objects:
+                    o.select_set(True)
+            except Exception:
+                pass
+        try:
+            if prev_active is not None and prev_active.name in bpy.data.objects:
+                bpy.context.view_layer.objects.active = prev_active
+        except Exception:
+            pass
+        # 恢复对象自身的隐藏状态
+        try:
+            ob.hide_viewport = prev_hide_vp
+        except Exception:
+            pass
+        if prev_hide_get is not None:
+            try:
+                ob.hide_set(prev_hide_get)
+            except Exception:
+                pass
 
 
 def set_shade(mode, angle=None):
@@ -285,40 +396,73 @@ def set_shade(mode, angle=None):
       'FLAT'   → 面全平直，移除 Smooth by Angle
       'AUTO'   → 平滑 + 按角度自动平滑（保留锐边）
 
+    v0.69.0：入口临时切回 OBJECT 模式（结束后恢复原模式）。EDIT 模式下
+    直接改 mesh 数据会被退出编辑时的 BMesh 覆盖，AUTO 的算子 poll 也会失败。
+
     返回 {'changed': n, 'skipped': n}
     """
     changed = skipped = 0
-    for ob in managed_meshes():
+    ctx = bpy.context
+    prev_mode = ctx.mode
+    try:
+        prev_active = ctx.view_layer.objects.active
+    except Exception:
+        prev_active = None
+    switched = False
+    if prev_mode != 'OBJECT':
         try:
-            if mode == 'AUTO':
-                c, m = smooth_by_angle_setup(ob, angle=angle,
-                                            ignore_sharpness=False)
-                if m is None:
-                    skipped += 1
-                else:
-                    changed += 1
-            elif mode == 'SMOOTH':
-                _remove_sba(ob)
-                _set_faces_smooth(ob.data, True)
-                changed += 1
-            elif mode == 'FLAT':
-                _remove_sba(ob)
-                _set_faces_smooth(ob.data, False)
-                changed += 1
-            else:
-                skipped += 1
+            bpy.ops.object.mode_set(mode='OBJECT')
+            switched = True
         except Exception:
-            skipped += 1
+            pass
+    try:
+        for ob in managed_meshes():
+            try:
+                if mode == 'AUTO':
+                    c, m = smooth_by_angle_setup(ob, angle=angle,
+                                                ignore_sharpness=False)
+                    if m is None:
+                        skipped += 1
+                    else:
+                        changed += 1
+                elif mode == 'SMOOTH':
+                    _remove_sba(ob)
+                    _set_faces_smooth(ob.data, True)
+                    changed += 1
+                elif mode == 'FLAT':
+                    _remove_sba(ob)
+                    _set_faces_smooth(ob.data, False)
+                    changed += 1
+                else:
+                    skipped += 1
+            except Exception:
+                skipped += 1
+    finally:
+        if switched:
+            try:
+                if prev_active is not None and prev_active.name in bpy.data.objects:
+                    bpy.context.view_layer.objects.active = prev_active
+            except Exception:
+                pass
+            # bpy.context.mode 是 'EDIT_MESH' / 'EDIT_CURVE'，而
+            # object.mode_set 只接受 'EDIT'（直接传 EDIT_MESH 会失败）
+            restore = 'EDIT' if prev_mode.startswith('EDIT') else prev_mode
+            try:
+                bpy.ops.object.mode_set(mode=restore)
+            except Exception:
+                pass
     return {'changed': changed, 'skipped': skipped}
 
 
 def _remove_sba(ob):
-    m = find_smooth_by_angle(ob)
-    if m is not None:
-        try:
-            ob.modifiers.remove(m)
-        except Exception:
-            pass
+    """移除对象上【所有】Smooth by Angle 修改器（可能有 2+ 个）。"""
+    for m in list(ob.modifiers):
+        if (m.type == 'NODES' and m.node_group is not None
+                and SMOOTH_BY_ANGLE in m.node_group.name):
+            try:
+                ob.modifiers.remove(m)
+            except Exception:
+                pass
 
 
 def _set_faces_smooth(me, smooth):
@@ -329,7 +473,11 @@ def _set_faces_smooth(me, smooth):
 
 
 def shade_state(ob):
-    """当前着色状态：'AUTO' / 'SMOOTH' / 'FLAT' / 'MIXED' / 'UNKNOWN'"""
+    """当前着色状态：'AUTO' / 'SMOOTH' / 'FLAT' / 'MIXED' / 'UNKNOWN'
+
+    面板每次重绘都会调用：用短路遍历，发现第一个不一致立刻返回，
+    不构造全量 Python 列表。
+    """
     if ob is None or ob.type != 'MESH':
         return 'UNKNOWN'
     if find_smooth_by_angle(ob) is not None:
@@ -337,12 +485,12 @@ def shade_state(ob):
     me = ob.data
     if me is None or not me.polygons:
         return 'UNKNOWN'
-    flags = [p.use_smooth for p in me.polygons]
-    if all(flags):
-        return 'SMOOTH'
-    if not any(flags):
-        return 'FLAT'
-    return 'MIXED'
+    polys = me.polygons
+    first = bool(polys[0].use_smooth)
+    for i in range(1, len(polys)):
+        if bool(polys[i].use_smooth) != first:
+            return 'MIXED'
+    return 'SMOOTH' if first else 'FLAT'
 
 
 def common_shade_state():

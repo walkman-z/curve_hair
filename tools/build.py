@@ -20,6 +20,8 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     for dp, dn, fn in os.walk(src):
         dn[:] = [d for d in dn if d != "__pycache__"]
         for f in fn:
+            if f.endswith(".blend1"):
+                continue
             p = os.path.join(dp, f)
             z.write(p, os.path.relpath(p, src))
 print("BUILT:", out)

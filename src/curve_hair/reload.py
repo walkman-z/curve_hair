@@ -9,6 +9,8 @@
   它的接口在热重载之间没有变化（只有一个空 PropertyGroup），跳过是安全的。
 - 菜单追加项（marks.py 往原生「转换为」菜单里加的项）要在重载前摘掉，
   否则会重复叠加。
+- 某个模块 unregister() 抛错时会留下旧 handler，reload 重新注册后变成
+  双触发；_sweep_stale_handlers() 按模块前缀兜底清掉本包的残留。
 
 用法：
   Blender Python 控制台执行
@@ -29,9 +31,6 @@ MODULE_ORDER = (
     'hair_sets', 'hair_outliner', 'mesh_tools', 'hair_init',
     'reference', 'object_snapshots',
 )
-
-# 不参与热重载的类（被 Scene 的 CollectionProperty 引用，注销会崩）
-_UNSAFE_CLASSES = ('HC_ItemMirror',)
 
 
 def _pkg_modules():
@@ -88,6 +87,37 @@ def _unregister_all():
         except Exception as e:
             log.append(f'  unregister {short} FAILED: {e!r}')
     return log
+
+
+_HANDLER_LISTS = ('depsgraph_update_post', 'load_post')
+
+
+def _is_pkg_handler(fn):
+    """判断 handler 是否属于本包（含子模块）。"""
+    mod = getattr(fn, '__module__', '') or ''
+    return mod == PKG or mod.startswith(PKG + '.')
+
+
+def _sweep_stale_handlers():
+    """兜底摘掉本包残留的 handler。
+
+    热重载时若某个模块的 unregister() 抛错（或旧会话里的 handler 是
+    另一份函数对象），importlib.reload() 后重新 register() 会把新 handler
+    挂上去，而旧的那份仍留在 bpy.app.handlers 里 —— 每次 depsgraph 更新
+    都会触发两次。这里按模块前缀统一扫掉，只动本包的，不碰第三方。
+    返回被移除的 '列表名:函数名' 描述，便于日志排查。
+    """
+    removed = []
+    for attr in _HANDLER_LISTS:
+        coll = getattr(bpy.app.handlers, attr, None)
+        if coll is None:
+            continue
+        stale = [fn for fn in coll if _is_pkg_handler(fn)]
+        for fn in stale:
+            while fn in coll:
+                coll.remove(fn)
+            removed.append(f'{attr}:{getattr(fn, "__name__", "?")}')
+    return removed
 
 
 def _reload_modules():
@@ -148,6 +178,12 @@ def hot_reload(verbose=False):
     """执行一次热重载，返回 (是否全部成功, 日志行列表)。"""
     log = ['--- unregister ---']
     log += _unregister_all()
+
+    # unregister() 抛错时会留下旧 handler；reload 后重新注册就变成双触发。
+    # 这里按模块前缀兜底清一遍（只清本包的）。
+    swept = _sweep_stale_handlers()
+    if swept:
+        log.append('  sweep stale handlers: ' + ', '.join(swept))
 
     # 丢掉可能残留的菜单追加项（marks 的 unregister 应已处理，这里兜底）
     try:
