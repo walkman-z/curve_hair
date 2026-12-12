@@ -736,6 +736,68 @@ def main():
           not re.search(r'\bkeymaps\b|\bkeymap_items\b|\bkmi\b', src),
           'found keymap symbols')
 
+    # ============================================================ 8.5) 真实 GUI 隐藏后 active_object=None 回归
+    P('\n=== 8.5) 点击 v2 隐藏原对象后 context.active_object=None 仍停留列表页')
+    # 模拟用户图一→图二场景：点击 v2 后，src.hide_viewport=True，
+    # 真实 GUI 的 VIEW_3D 上下文里 context.active_object 变为 None。
+    m_gui = mk_mesh('ux.gui_keep')
+    bpy.context.view_layer.objects.active = m_gui
+    m_gui.select_set(True)
+    bpy.ops.curve_hair.snap_create(name=m_gui.name, note='1')
+    bpy.ops.curve_hair.snap_create(name=m_gui.name, note='2')
+    g_snaps = OS.list_snapshots(m_gui)
+    bpy.ops.curve_hair.snap_show(name=g_snaps[-1].name, toggle=False)
+
+    # 情况 A：context.active_object=None，view_layer.objects.active=m_gui
+    class _GuiHiddenCtx:
+        def __init__(self, vl_act):
+            self.active_object = None
+            self.scene = bpy.context.scene
+            self.view_layer = type('_VL', (), {
+                'objects': type('_Objs', (), {'active': vl_act})()
+            })()
+
+    rec_a = _FakeLayout()
+    OS.CH_PT_object_snaps.draw(_FakeSelf(rec_a), _GuiHiddenCtx(m_gui))
+    lbls_a = labels_of(rec_a.rec)
+    ops_a = [o.idname for o in ops_of(rec_a.rec)]
+    show_ops_a = [o for o in ops_of(rec_a.rec) if o.idname == 'curve_hair.snap_show']
+    check('GUI 情况A：绝不退回「先选中一个网格或曲线对象」',
+          not any('先选中' in t for t in lbls_a), str(lbls_a))
+    check('GUI 情况A：仍画出「当前（最新）」和快照列表且 v2 高亮',
+          'curve_hair.snap_show_original' in ops_a
+          and len(show_ops_a) == 2
+          and any(o.name == g_snaps[-1].name and o.depress for o in show_ops_a),
+          str(ops_a))
+    check('GUI 情况A：拍快照按钮 poll 仍可用',
+          OS.CH_OT_snap_create.poll(_GuiHiddenCtx(m_gui)) is True)
+
+    # 情况 B：极端情况连 view_layer.objects.active 也变 None（仅 _LAST_PREVIEW_UID 存活）
+    rec_b = _FakeLayout()
+    OS.CH_PT_object_snaps.draw(_FakeSelf(rec_b), _GuiHiddenCtx(None))
+    lbls_b = labels_of(rec_b.rec)
+    ops_b = [o.idname for o in ops_of(rec_b.rec)]
+    show_ops_b = [o for o in ops_of(rec_b.rec) if o.idname == 'curve_hair.snap_show']
+    check('GUI 情况B：连 vl.active=None 时也停留在快照列表页且 v2 高亮',
+          not any('先选中' in t for t in lbls_b)
+          and 'curve_hair.snap_show_original' in ops_b
+          and len(show_ops_b) == 2
+          and any(o.name == g_snaps[-1].name and o.depress for o in show_ops_b),
+          str(ops_b))
+    check('GUI 情况B：拍快照按钮 poll 仍可用',
+          OS.CH_OT_snap_create.poll(_GuiHiddenCtx(None)) is True)
+    # 若基准 active 本身就是 None，auto_restore 不应误把刚点出的 v2 立刻隐藏
+    uid_g = MK.curve_uid(m_gui)
+    OS._WATCHED_BASE_ACTIVE[uid_g] = None
+    OS.auto_restore_unfocused_previews(_GuiHiddenCtx(None))
+    check('GUI 情况B：基准为 None 时不误隐藏刚点出的 v2',
+          g_snaps[-1].hide_viewport is False)
+    # 但只要明确点选了别的物体 m_other，仍立刻自动归位且不抢选中
+    m_other = mk_mesh('ux.gui_other')
+    OS.auto_restore_unfocused_previews(_FakeCtx(m_other))
+    check('GUI 情况B：点选别的物体后立即自动归位',
+          g_snaps[-1].hide_viewport is True and m_gui.hide_viewport is False)
+
     # ============================================================ 9) handlers
     P('\n=== 9) persistent handler 生命周期')
     def contains(coll, fn):
@@ -791,3 +853,5 @@ finally:
     P(f'RESULT {ok[0]} passed, {fail[0]} failed')
     with open(OUT, 'w', encoding='utf-8') as f:
         f.write('\n'.join(L))
+    if fail[0]:
+        sys.exit(1)

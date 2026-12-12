@@ -1,3 +1,17 @@
+## [0.68.3] - 2026-12-12
+
+### 修复
+- **点击快照 `vX` 后 N 面板变成「先选中一个网格或曲线对象」、无法继续连续切换**（用户实测反馈）
+  - 根因：点击 `v2` 时 `show_snapshot()` 会把原对象设为 `hide_viewport = True`；在真实 Blender 5.2 GUI 的 3D 视口上下文中，隐藏对象会导致 `context.active_object` 返回 `None`，而 `CH_PT_object_snaps.draw()` 与 `CH_OT_snap_create` 之前只读 `context.active_object`，于是面板直接落入 `ob is None` 分支，无法继续点 `v1` 或「当前（最新）」。此前无头测试传入了非空假上下文未能复现该差异。
+  - 修复：
+    - 新增 `_raw_active_object(context)`（优先 `context.active_object`，为空回退 `context.view_layer.objects.active`）与 `_resolve_panel_target(context)`（当两者均为空且当前存在正在预览的快照时，锁定回退到当前正在预览的源对象 `_LAST_PREVIEW_UID`）；
+    - `CH_PT_object_snaps.draw()` 与 `CH_OT_snap_create` 统一改用 `_resolve_panel_target(context)` 且面板显式传递 `op.name = ob.name`；
+    - `auto_restore_unfocused_previews()` 记录进入快照后的基准活动指针 `_WATCHED_BASE_ACTIVE`，避免把隐藏导致的 `active=None` 误判为失焦而立刻隐藏刚点出的快照，同时在点选别的物体时仍即时自动归位；
+    - 新增 `_restore_focus()`，切回「当前（最新）」、应用快照、删除当前预览快照或看旧快照拍新快照恢复原对象后，顺手恢复活动与选中状态。
+
+### 测试
+- `tools/test_object_snapshots_ux.py` 增至 110 条断言，新增「真实 GUI 隐藏后 `context.active_object=None` 与 `view_layer.objects.active=None`」双场景回归测试；相关全部测试与装机版 `smoke_test.py` / `test_hot_reload.py` 全绿。
+
 ## [0.68.2] - 2026-12-12
 
 ### 交互精炼：对象快照统一单选列表、焦点离开自动归位与编辑态无缝往返（`object_snapshots.py`）

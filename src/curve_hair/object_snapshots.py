@@ -64,13 +64,86 @@ SNAP_SEL = 'hc_snap_sel'                # 源对象上：当前选定的快照�
 # 面板底部「全部快照对象」总览的折叠状态（scene 自定义属性）
 OVERVIEW_OPEN = 'hc_snap_overview_open'
 
-# ---- 焦点离开自动归位（v0.71.0）
+# ---- 焦点离开自动归位（v0.68.2 / v0.68.3）
 # _WATCHED_PREVIEWS：正在受监控的源对象 uid（进入快照查看时加入）
+# _WATCHED_BASE_ACTIVE：进入快照并把源对象 hide_viewport=True 之后的基准活动指针
+#   （用来区分「Blender 对隐藏对象把 active 返回 None」与「用户之后真的切走焦点」）
+# _LAST_PREVIEW_UID：最近一次通过面板切入快照查看的源对象 uid（面板保持锁定的兜底）
 # _RETURN_TO_EDIT：切快照前处于 EDIT 模式的源对象 uid（切回原对象时恢复）
 # _IN_AUTO_RESTORE：重入守卫，防止 show_original 触发的 depsgraph 回调再次进来
 _WATCHED_PREVIEWS = set()
+_WATCHED_BASE_ACTIVE = {}
+_LAST_PREVIEW_UID = ''
 _RETURN_TO_EDIT = set()
 _IN_AUTO_RESTORE = False
+
+
+def _obj_ptr(ob):
+    """返回对象内存指针（None 或已失效返回 None）。"""
+    if ob is None:
+        return None
+    try:
+        return ob.as_pointer()
+    except Exception:
+        return None
+
+
+def _raw_active_object(context):
+    """取活动对象：优先 context.active_object，为 None 时回退 view_layer.objects.active。
+
+    Blender 5.2 GUI 的 3D 视口上下文在活动对象 hide_viewport=True 后，
+    `context.active_object` 可能返回 None，但 `context.view_layer.objects.active`
+    往往仍指向原对象。
+    """
+    if context is None:
+        return None
+    ob = getattr(context, 'active_object', None)
+    if ob is not None:
+        return ob
+    try:
+        vl = getattr(context, 'view_layer', None)
+        if vl is not None:
+            return vl.objects.active
+    except Exception:
+        pass
+    return None
+
+
+def _restore_focus(context, ob):
+    """恢复原对象显示后，若对象可见且在当前视图层，顺手恢复活动与选中。"""
+    if ob is None or context is None:
+        return
+    try:
+        if ob.hide_viewport:
+            return
+        if ob.name not in context.view_layer.objects:
+            return
+        context.view_layer.objects.active = ob
+        if not getattr(context, 'selected_objects', None):
+            ob.select_set(True)
+    except Exception:
+        pass
+
+
+def _resolve_panel_target(context):
+    """面板与「拍快照」共用的目标对象解析（纯只读）。
+
+    1) 优先取当前活动对象（context.active_object / view_layer.objects.active）；
+    2) 若仍为 None（例如 GUI 隐藏原对象查看快照时 3D 视口把 active 置空），
+       且当前确实有正在查看的快照，则回退到正在预览的源对象，
+       保证点击 v2 后界面稳稳停留在当前对象的快照列表里，可连续切换 v1/v2/当前。
+    """
+    ob = _raw_active_object(context)
+    if ob is not None:
+        return ob
+    if _LAST_PREVIEW_UID:
+        src = _find_source(_LAST_PREVIEW_UID)
+        if src is not None and current_preview_of(src) is not None:
+            return src
+    previews = active_previews()
+    if len(previews) == 1 and previews[0][1] is not None:
+        return previews[0][1]
+    return None
 
 
 # 复制对象时会从源对象继承的业务属性。快照 / 轮廓副本必须全部剥掉 ——
@@ -557,9 +630,14 @@ def show_snapshot(snap):
     except Exception:
         pass
     # 用户是在源对象上点的「看快照」→ 开始监控焦点，离开时自动归位
+    global _LAST_PREVIEW_UID
     try:
-        if src is not None and bpy.context.active_object is src:
-            _WATCHED_PREVIEWS.add(uid)
+        cur = _raw_active_object(bpy.context)
+        if src is not None and (cur is src or cur is None):
+            _LAST_PREVIEW_UID = uid
+            if cur is src:
+                _WATCHED_PREVIEWS.add(uid)
+                _WATCHED_BASE_ACTIVE[uid] = _obj_ptr(cur)
     except Exception:
         pass
     return True
@@ -587,7 +665,11 @@ def show_original(ob):
         except Exception:
             pass
     # 退出查看：不再监控该对象的焦点
+    global _LAST_PREVIEW_UID
     _WATCHED_PREVIEWS.discard(uid)
+    _WATCHED_BASE_ACTIVE.pop(uid, None)
+    if _LAST_PREVIEW_UID == uid:
+        _LAST_PREVIEW_UID = ''
 
     managed = False
     try:
@@ -643,8 +725,13 @@ def hide_all_snapshots(restore_originals=False):
             pass
 
     # 退出预览后不再监控这些对象的焦点
+    global _LAST_PREVIEW_UID
     for uid in preview_uids:
         _WATCHED_PREVIEWS.discard(uid)
+        _WATCHED_BASE_ACTIVE.pop(uid, None)
+        _RETURN_TO_EDIT.discard(uid)
+        if _LAST_PREVIEW_UID == uid:
+            _LAST_PREVIEW_UID = ''
 
     if restore_originals:
         for src in restore:
@@ -921,7 +1008,7 @@ def auto_restore_unfocused_previews(context=None):
 
     返回是否有对象被恢复。可在测试里独立调用。
     """
-    global _IN_AUTO_RESTORE
+    global _IN_AUTO_RESTORE, _LAST_PREVIEW_UID
     if _IN_AUTO_RESTORE or not _WATCHED_PREVIEWS:
         return False
     if context is None:
@@ -929,7 +1016,7 @@ def auto_restore_unfocused_previews(context=None):
             context = bpy.context
         except Exception:
             context = None
-    cur = getattr(context, 'active_object', None) if context is not None else None
+    cur = _raw_active_object(context)
 
     _IN_AUTO_RESTORE = True
     changed = False
@@ -939,7 +1026,10 @@ def auto_restore_unfocused_previews(context=None):
             if src is None or current_preview_of(src) is None:
                 # 对象已删除 / 已不在预览 → 清掉监控记录
                 _WATCHED_PREVIEWS.discard(uid)
+                _WATCHED_BASE_ACTIVE.pop(uid, None)
                 _RETURN_TO_EDIT.discard(uid)
+                if _LAST_PREVIEW_UID == uid:
+                    _LAST_PREVIEW_UID = ''
                 continue
             if cur is src:
                 continue        # 焦点仍在原对象上
@@ -949,9 +1039,18 @@ def auto_restore_unfocused_previews(context=None):
                     continue    # 用户选中了该对象自己的快照，不隐藏
             except Exception:
                 pass
-            # 其它情况：恢复源对象，但绝不碰 active / 选区 / 模式
+            if cur is None:
+                # 若进入快照后基准 active 本身就是 None（隐藏对象被 GUI 上下文过滤），
+                # 绝不能误当成"用户离开焦点"把刚点出来的快照隐藏回去。
+                if _WATCHED_BASE_ACTIVE.get(uid) is None:
+                    continue
+            # 明确切到了别的物体，或原本非空的活动对象变空：
+            # 恢复源对象，但绝不碰 active / 选区 / 模式
             _WATCHED_PREVIEWS.discard(uid)
+            _WATCHED_BASE_ACTIVE.pop(uid, None)
             _RETURN_TO_EDIT.discard(uid)
+            if _LAST_PREVIEW_UID == uid:
+                _LAST_PREVIEW_UID = ''
             try:
                 if show_original(src):
                     changed = True
@@ -976,7 +1075,10 @@ def on_depsgraph_update(scene, depsgraph):
 @bpy.app.handlers.persistent
 def on_load_post(*_args):
     """切换文件 / 新建文件后清空监控状态（对象指针已失效）。"""
+    global _LAST_PREVIEW_UID
     _WATCHED_PREVIEWS.clear()
+    _WATCHED_BASE_ACTIVE.clear()
+    _LAST_PREVIEW_UID = ''
     _RETURN_TO_EDIT.clear()
 
 
@@ -1557,16 +1659,22 @@ class CH_OT_snap_create(bpy.types.Operator):
                       '快照完全锁定，只能通过本面板切换显示；需要写备注时用「备注」按钮')
     bl_options = {'REGISTER', 'UNDO'}
 
+    name: bpy.props.StringProperty(default='')
     note: bpy.props.StringProperty(name='备注', default='')
 
     @classmethod
     def poll(cls, context):
-        ob = context.active_object
+        ob = _resolve_panel_target(context)
         return (ob is not None and ob.type in {'CURVE', 'MESH'}
                 and not is_snapshot(ob))
 
     def execute(self, context):
-        ob = context.active_object
+        ob = bpy.data.objects.get(self.name) if self.name else None
+        if ob is None:
+            ob = _resolve_panel_target(context)
+        if ob is None:
+            self.report({'WARNING'}, '没有选中的对象')
+            return {'CANCELLED'}
         snap = create_snapshot(ob, self.note)
         if snap is None:
             self.report({'WARNING'}, '创建快照失败')
@@ -1580,6 +1688,7 @@ class CH_OT_snap_create(bpy.types.Operator):
         try:
             if current_preview_of(ob) is not None:
                 show_original(ob)
+                _restore_focus(context, ob)
         except Exception:
             pass
         ver = snap.get(SNAP_VERSION, '?')
@@ -1654,12 +1763,23 @@ class CH_OT_snap_show(bpy.types.Operator):
         if not show_snapshot(snap):
             return {'CANCELLED'}
         if src is not None:
+            global _LAST_PREVIEW_UID
             try:
                 src[SNAP_SEL] = snap.name
             except Exception:
                 pass
-            # 进入查看：开始监控焦点，用户点选别的物体时自动归位
+            # 尽量把 view_layer.objects.active 保持在源对象上，
+            # 防止隐藏源对象后活动引用丢失。
+            try:
+                if context is not None and src.name in context.view_layer.objects:
+                    context.view_layer.objects.active = src
+            except Exception:
+                pass
+            # 进入查看：记录当前预览源对象与进入后的基准活动指针，
+            # 既保证面板稳稳留在列表页，又能在点选别的物体时自动归位。
+            _LAST_PREVIEW_UID = uid
             _WATCHED_PREVIEWS.add(uid)
+            _WATCHED_BASE_ACTIVE[uid] = _obj_ptr(_raw_active_object(context))
         return {'FINISHED'}
 
 
@@ -1678,18 +1798,22 @@ class CH_OT_snap_show_original(bpy.types.Operator):
         if name:
             ob = bpy.data.objects.get(name)
         if ob is None:
-            ob = getattr(context, 'active_object', None)
+            ob = _resolve_panel_target(context)
         if ob is None:
             return {'CANCELLED'}
         if is_snapshot(ob):
             ob = _find_source(snap_uid_of(ob)) or ob
         show_original(ob)
+        # 切回「当前（最新）」后，若原对象可见则顺手恢复活动与选中，
+        # 让用户直接就能按 G / Tab 继续编辑，无需再点一次物体。
+        _restore_focus(context, ob)
         try:
             uid = MK.curve_uid(ob)
         except Exception:
             uid = ''
         if uid:
             _WATCHED_PREVIEWS.discard(uid)
+            _WATCHED_BASE_ACTIVE.pop(uid, None)
             # 进入快照前在编辑模式 → 无缝切回 EDIT，让用户继续调点
             if uid in _RETURN_TO_EDIT:
                 _RETURN_TO_EDIT.discard(uid)
@@ -1769,6 +1893,7 @@ class CH_OT_snap_apply(bpy.types.Operator):
         # 恢复显示原对象（受管理的对象会遵循 desired_visible）。
         try:
             show_original(target)
+            _restore_focus(context, target)
         except Exception:
             hide_all_snapshots()
         self.report({'INFO'}, f'已应用快照到「{target.name}」')
@@ -1803,6 +1928,7 @@ class CH_OT_snap_delete(bpy.types.Operator):
         if was_previewing and src is not None:
             try:
                 show_original(src)
+                _restore_focus(context, src)
             except Exception:
                 pass
         self.report({'INFO'}, f'已删除快照 v{ver}')
@@ -2147,7 +2273,7 @@ class CH_PT_object_snaps(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
 
-        ob = getattr(context, 'active_object', None)
+        ob = _resolve_panel_target(context)
 
         # ---- 当前对象
         if ob is None:
@@ -2194,12 +2320,16 @@ class CH_PT_object_snaps(bpy.types.Panel):
         if preview_snap is None:
             # 看「当前（最新）」：只提供拍快照
             row = layout.row(align=True)
-            _op(row, 'curve_hair.snap_create', text='拍快照', icon='ADD')
+            op = _op(row, 'curve_hair.snap_create', text='拍快照', icon='ADD')
+            if op is not None:
+                op.name = ob.name
         else:
             # 看某个快照：应用 / 备注 / 删除 + 仍可拍新快照
             _draw_selected_actions(layout, preview_snap)
             row = layout.row(align=True)
-            _op(row, 'curve_hair.snap_create', text='拍快照', icon='ADD')
+            op = _op(row, 'curve_hair.snap_create', text='拍快照', icon='ADD')
+            if op is not None:
+                op.name = ob.name
 
         # ---- 底部全局总览
         _draw_overview(context, layout)
@@ -2251,9 +2381,12 @@ def register():
 
 
 def unregister():
+    global _LAST_PREVIEW_UID
     _remove_handler(bpy.app.handlers.depsgraph_update_post, on_depsgraph_update)
     _remove_handler(bpy.app.handlers.load_post, on_load_post)
     _WATCHED_PREVIEWS.clear()
+    _WATCHED_BASE_ACTIVE.clear()
+    _LAST_PREVIEW_UID = ''
     _RETURN_TO_EDIT.clear()
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
