@@ -1,3 +1,24 @@
+## [0.68.2] - 2026-12-12
+
+### 交互精炼：对象快照统一单选列表、焦点离开自动归位与编辑态无缝往返（`object_snapshots.py`）
+
+- **「当前（最新）」置顶的统一单选列表（所见即所选）**
+  - 移除顶部预览横幅与冗余的「退出预览 / 预览 vX」按钮；当对象有快照时，列表第 1 行固定为「当前（最新）」（原对象本身，视图模式隐藏时自动标示「当前（最新 · 视图隐藏）」），下方按版本号倒序排列 `vN ... v1`。
+  - 列表项改为纯粹的单选切换：可连续点击 `v1` → `v2` → `当前（最新）` 秒切；看「当前」时底部仅保留「拍快照」，看某个 `vX` 时底部自然显示该版本详情与「应用 / 备注 / 删除」。
+  - 0 个快照时不画多余的「当前（最新）」，仅保留空状态提示、竖排关联曲线/网格跳转提示与「拍快照」。
+
+- **焦点离开自动归位（且绝不抢占新选中的物体）**
+  - 新增 `@bpy.app.handlers.persistent` 的 `on_depsgraph_update` / `on_load_post` 与 `auto_restore_unfocused_previews()`（带重入守卫与空集合零开销早退）。
+  - 正在查看某对象的快照时，若点选了别的物体或焦点变为 `None`，自动将该对象切回原对象，同时绝不修改 `active_object`、选区与模式；若是在 Outliner 中点击该对象自己的快照，则不误隐藏。
+
+- **建模手感细节补齐**
+  - **纯切换不污染 `Ctrl+Z`**：`CH_OT_snap_show` 与 `CH_OT_snap_show_original` 改为 `bl_options = {'REGISTER'}`（去掉 `'UNDO'`），反复对比后按一次 `Ctrl+Z` 依然直接撤回上一步建模操作。
+  - **编辑模式无缝往返**：在 `EDIT` 模式点 `vX` 对比时，先 `update_from_editmode()` 并安全切到 `OBJECT` 模式；点回「当前（最新）」时自动切回 `EDIT` 模式继续调点。
+  - **防空视口**：删除当前正在看的快照时自动恢复原对象；看着旧快照点「拍快照」拍完后自动切回「当前（最新）」。
+
+### 测试
+- 更新 `tools/test_object_snapshots_ux.py`（103 条断言）与 `tools/test_object_snapshots_fixes.py`（83 条断言）；`test_object_snapshots.py` (67) / `test_persistent_handlers.py` (22) / `test_hair_sets.py` (143) / `smoke_test.py` / `test_hot_reload.py` 全部通过；Blender 5.2 图标枚举 `BAD_ICONS: []`。
+
 ## [0.68.1] - 2026-12-12
 
 ### 交互重构：对象快照人机交互与窄侧边栏布局（`object_snapshots.py`）

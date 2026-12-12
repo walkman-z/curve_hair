@@ -330,30 +330,41 @@ def main():
           p_copy.name not in [o.name for o in HS.profiles_collection(False).objects])
 
     # ============================================================ 2) 面板
-    P('\n=== 2) 面板：应用按钮 / 过滤 / 判空')
-    # ---- 正常网格（有快照）应该画出应用按钮
+    P('\n=== 2) 面板：统一单选列表 / 操作栏联动 / 判空')
+    # ---- 正常网格（有快照）：看「当前（最新）」时只画列表 + 拍快照
     snap_m2 = OS.create_snapshot(m, '面板')
     rec = _FakeLayout()
     OS.CH_PT_object_snaps.draw(_FakeSelf(rec), _FakeCtx(m))
     ids = ops_of(rec.rec)
-    check('面板画出应用快照按钮', 'curve_hair.snap_apply' in ids, str(ids))
-    # 新交互：没有预览态时不画冗余的「退出预览」按钮
-    check('无预览时不画退出预览按钮',
+    check('列表第 1 行是「当前（最新）」',
+          'curve_hair.snap_show_original' in ids, str(ids))
+    check('看「当前」时不画应用/备注/删除',
+          not ({'curve_hair.snap_apply', 'curve_hair.snap_set_note',
+                'curve_hair.snap_delete'} & set(ids)), str(ids))
+    check('看「当前」仍可拍快照', 'curve_hair.snap_create' in ids, str(ids))
+    # 新交互：没有预览态横幅，也不画冗余的「退出预览」按钮
+    check('不画横幅 / 退出预览按钮',
           'curve_hair.snap_hide_all' not in ids, str(ids))
-    # 预览时顶部横幅必须画出退出预览按钮
+
+    # 查看某个快照 → 应用 / 备注 / 删除出现（仍不画退出预览）
     OS.show_snapshot(snap_m2)
     rec = _FakeLayout()
     OS.CH_PT_object_snaps.draw(_FakeSelf(rec), _FakeCtx(m))
     ids_preview = ops_of(rec.rec)
-    check('预览态画出退出预览按钮',
-          'curve_hair.snap_hide_all' in ids_preview, str(ids_preview))
-    OS.show_original(m)
-    rec = _FakeLayout()
-    OS.CH_PT_object_snaps.draw(_FakeSelf(rec), _FakeCtx(m))
+    check('查看快照时画出应用按钮',
+          'curve_hair.snap_apply' in ids_preview, str(ids_preview))
+    check('查看快照时仍不画退出预览按钮',
+          'curve_hair.snap_hide_all' not in ids_preview, str(ids_preview))
     apply_ops = [x[2] for x in rec.rec if x[0] == 'op'
                  and x[1] == 'curve_hair.snap_apply']
     check('正常快照的应用按钮可用', apply_ops and apply_ops[0].enabled is True,
           str([o.enabled for o in apply_ops]))
+    OS.show_original(m)
+    rec = _FakeLayout()
+    OS.CH_PT_object_snaps.draw(_FakeSelf(rec), _FakeCtx(m))
+    check('切回「当前」后应用按钮消失',
+          'curve_hair.snap_apply' not in ops_of(rec.rec),
+          str(ops_of(rec.rec)))
 
     # ---- 损坏快照：应用按钮禁用
     OS.delete_snapshot(snap_hair)        # 先清掉旧的，避免干扰
@@ -361,6 +372,7 @@ def main():
     p_bad = OS.snapshot_profile_ob(snap_hair_bad)
     bpy.data.objects.remove(p_bad, do_unlink=True)
     check('轮廓副本删除后判定损坏', OS.snap_is_broken(snap_hair_bad) is True)
+    OS.show_snapshot(snap_hair_bad)
     rec = _FakeLayout()
     OS.CH_PT_object_snaps.draw(_FakeSelf(rec), _FakeCtx(hair1))
     b_ops = [x[2] for x in rec.rec if x[0] == 'op'
@@ -370,6 +382,7 @@ def main():
           b_ops and getattr(b_ops[0], 'container_enabled', True) is False,
           str([(o.enabled, getattr(o, 'container_enabled', None))
                for o in b_ops]))
+    OS.show_original(hair1)
 
     # ---- 摄像机 / 空物体：不画创建 / 应用 / 显示原对象
     cam_data = bpy.data.cameras.new('fx.cam')

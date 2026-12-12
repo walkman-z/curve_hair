@@ -64,6 +64,14 @@ SNAP_SEL = 'hc_snap_sel'                # 源对象上：当前选定的快照�
 # 面板底部「全部快照对象」总览的折叠状态（scene 自定义属性）
 OVERVIEW_OPEN = 'hc_snap_overview_open'
 
+# ---- 焦点离开自动归位（v0.71.0）
+# _WATCHED_PREVIEWS：正在受监控的源对象 uid（进入快照查看时加入）
+# _RETURN_TO_EDIT：切快照前处于 EDIT 模式的源对象 uid（切回原对象时恢复）
+# _IN_AUTO_RESTORE：重入守卫，防止 show_original 触发的 depsgraph 回调再次进来
+_WATCHED_PREVIEWS = set()
+_RETURN_TO_EDIT = set()
+_IN_AUTO_RESTORE = False
+
 
 # 复制对象时会从源对象继承的业务属性。快照 / 轮廓副本必须全部剥掉 ——
 # 否则它们会被 hair_sets / 烘焙扫描当成正常对象（收纳时挪走、重新烘焙时覆写）。
@@ -548,6 +556,12 @@ def show_snapshot(snap):
         snap.hide_set(False)
     except Exception:
         pass
+    # 用户是在源对象上点的「看快照」→ 开始监控焦点，离开时自动归位
+    try:
+        if src is not None and bpy.context.active_object is src:
+            _WATCHED_PREVIEWS.add(uid)
+    except Exception:
+        pass
     return True
 
 
@@ -572,6 +586,8 @@ def show_original(ob):
             o.hide_set(True)
         except Exception:
             pass
+    # 退出查看：不再监控该对象的焦点
+    _WATCHED_PREVIEWS.discard(uid)
 
     managed = False
     try:
@@ -605,10 +621,15 @@ def hide_all_snapshots(restore_originals=False):
     避免「退出预览后原对象也失踪」的死锁）。
     """
     restore = []
+    preview_uids = set()
     if restore_originals:
         for snap, src in active_previews():
             if src is not None and src not in restore:
                 restore.append(src)
+    for snap, _src in active_previews():
+        uid = snap_uid_of(snap)
+        if uid:
+            preview_uids.add(uid)
 
     n = 0
     for o in bpy.data.objects:
@@ -620,6 +641,10 @@ def hide_all_snapshots(restore_originals=False):
             n += 1
         except Exception:
             pass
+
+    # 退出预览后不再监控这些对象的焦点
+    for uid in preview_uids:
+        _WATCHED_PREVIEWS.discard(uid)
 
     if restore_originals:
         for src in restore:
@@ -646,6 +671,24 @@ def _find_by_uid(uid):
 def _find_source(uid):
     """按 uid 找源对象（同 _find_by_uid，语义化别名）。"""
     return _find_by_uid(uid)
+
+
+def current_preview_of(ob):
+    """该对象下当前可见（正在预览）的快照；没有返回 None。
+
+    纯只读查询：只认 `hide_viewport = False` 的非轮廓副本快照。
+    不读写任何自定义属性，可在 Panel.draw() / handler 里安全调用。
+    """
+    if ob is None:
+        return None
+    for s in list_snapshots(ob):
+        try:
+            if not s.hide_viewport:
+                return s
+        except Exception:
+            pass
+    return None
+
 
 
 # ---------------------------------------------------------------- 面板查询
@@ -863,6 +906,78 @@ def exit_all_previews(context=None):
             pass
     _auto_select_restored(context, restore)
     return len(previews)
+
+
+# ---------------------------------------------------------------- 焦点自动归位
+
+def auto_restore_unfocused_previews(context=None):
+    """焦点离开快照查看时，把被预览隐藏的源对象恢复回原对象。
+
+    规则（绝不抢占用户新选中的对象）：
+      · 焦点仍在源对象上 → 不动；
+      · 焦点是同一对象的快照对象 → 不动（用户在 Outliner 里点快照）；
+      · 其它任何情况（点选了别的物体 / 误点空白 / 删除对象导致 active=None）
+        → 恢复源对象显示。**不修改 active_object / 选区 / 模式**。
+
+    返回是否有对象被恢复。可在测试里独立调用。
+    """
+    global _IN_AUTO_RESTORE
+    if _IN_AUTO_RESTORE or not _WATCHED_PREVIEWS:
+        return False
+    if context is None:
+        try:
+            context = bpy.context
+        except Exception:
+            context = None
+    cur = getattr(context, 'active_object', None) if context is not None else None
+
+    _IN_AUTO_RESTORE = True
+    changed = False
+    try:
+        for uid in list(_WATCHED_PREVIEWS):
+            src = _find_source(uid)
+            if src is None or current_preview_of(src) is None:
+                # 对象已删除 / 已不在预览 → 清掉监控记录
+                _WATCHED_PREVIEWS.discard(uid)
+                _RETURN_TO_EDIT.discard(uid)
+                continue
+            if cur is src:
+                continue        # 焦点仍在原对象上
+            try:
+                if (cur is not None and is_snapshot(cur)
+                        and snap_uid_of(cur) == uid):
+                    continue    # 用户选中了该对象自己的快照，不隐藏
+            except Exception:
+                pass
+            # 其它情况：恢复源对象，但绝不碰 active / 选区 / 模式
+            _WATCHED_PREVIEWS.discard(uid)
+            _RETURN_TO_EDIT.discard(uid)
+            try:
+                if show_original(src):
+                    changed = True
+            except Exception:
+                pass
+    finally:
+        _IN_AUTO_RESTORE = False
+    return changed
+
+
+@bpy.app.handlers.persistent
+def on_depsgraph_update(scene, depsgraph):
+    """depsgraph 更新时检查焦点是否离开快照查看（空集合时零开销）。"""
+    if not _WATCHED_PREVIEWS or _IN_AUTO_RESTORE:
+        return
+    try:
+        auto_restore_unfocused_previews(bpy.context)
+    except Exception:
+        pass
+
+
+@bpy.app.handlers.persistent
+def on_load_post(*_args):
+    """切换文件 / 新建文件后清空监控状态（对象指针已失效）。"""
+    _WATCHED_PREVIEWS.clear()
+    _RETURN_TO_EDIT.clear()
 
 
 # ---------------------------------------------------------------- 应用
@@ -1461,6 +1576,12 @@ class CH_OT_snap_create(bpy.types.Operator):
             ob[SNAP_SEL] = snap.name
         except Exception:
             pass
+        # 用户看着旧快照点「拍快照」：拍的是原对象最新状态，随即切回「当前（最新）」
+        try:
+            if current_preview_of(ob) is not None:
+                show_original(ob)
+        except Exception:
+            pass
         ver = snap.get(SNAP_VERSION, '?')
         self.report({'INFO'}, f'已拍摄快照 v{ver}')
         return {'FINISHED'}
@@ -1470,7 +1591,8 @@ class CH_OT_snap_show(bpy.types.Operator):
     """显示选中的快照（隐藏其它版本和原对象）"""
     bl_idname = 'curve_hair.snap_show'
     bl_label = '显示快照'
-    bl_options = {'REGISTER', 'UNDO'}
+    # 纯切换查看：绝不写进 Ctrl+Z 撤销栈
+    bl_options = {'REGISTER'}
 
     name: bpy.props.StringProperty(default='')
     toggle: bpy.props.BoolProperty(
@@ -1490,7 +1612,7 @@ class CH_OT_snap_show(bpy.types.Operator):
             is_previewing = False
 
         if self.toggle and is_previewing:
-            # 再点一次：保持选定，立即切回原对象
+            # 兼容旧脚本：再点一次切回原对象（新面板使用纯单选，不传 toggle）
             if src is not None:
                 try:
                     src[SNAP_SEL] = snap.name
@@ -1507,6 +1629,28 @@ class CH_OT_snap_show(bpy.types.Operator):
                         pass
             return {'FINISHED'}
 
+        # ---- 编辑模式无缝往返：先提交编辑，再安全切回 OBJECT
+        if src is not None:
+            try:
+                active = getattr(context, 'active_object', None)
+                mode = str(getattr(context, 'mode', 'OBJECT') or 'OBJECT')
+                if active is src and mode.startswith('EDIT'):
+                    try:
+                        src.update_from_editmode()
+                    except Exception:
+                        pass
+                    _RETURN_TO_EDIT.add(uid)
+                    try:
+                        bpy.ops.object.mode_set(mode='OBJECT')
+                    except Exception:
+                        pass
+                    try:
+                        context.view_layer.objects.active = src
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
         if not show_snapshot(snap):
             return {'CANCELLED'}
         if src is not None:
@@ -1514,6 +1658,8 @@ class CH_OT_snap_show(bpy.types.Operator):
                 src[SNAP_SEL] = snap.name
             except Exception:
                 pass
+            # 进入查看：开始监控焦点，用户点选别的物体时自动归位
+            _WATCHED_PREVIEWS.add(uid)
         return {'FINISHED'}
 
 
@@ -1521,13 +1667,43 @@ class CH_OT_snap_show_original(bpy.types.Operator):
     """恢复显示原对象（隐藏所有快照）"""
     bl_idname = 'curve_hair.snap_show_original'
     bl_label = '显示原对象'
-    bl_options = {'REGISTER', 'UNDO'}
+    # 纯切换查看：绝不写进 Ctrl+Z 撤销栈
+    bl_options = {'REGISTER'}
+
+    name: bpy.props.StringProperty(default='')
 
     def execute(self, context):
-        ob = context.active_object
+        ob = None
+        name = getattr(self, 'name', '')
+        if name:
+            ob = bpy.data.objects.get(name)
+        if ob is None:
+            ob = getattr(context, 'active_object', None)
         if ob is None:
             return {'CANCELLED'}
+        if is_snapshot(ob):
+            ob = _find_source(snap_uid_of(ob)) or ob
         show_original(ob)
+        try:
+            uid = MK.curve_uid(ob)
+        except Exception:
+            uid = ''
+        if uid:
+            _WATCHED_PREVIEWS.discard(uid)
+            # 进入快照前在编辑模式 → 无缝切回 EDIT，让用户继续调点
+            if uid in _RETURN_TO_EDIT:
+                _RETURN_TO_EDIT.discard(uid)
+                try:
+                    visible = not ob.hide_viewport
+                except Exception:
+                    visible = False
+                if visible:
+                    try:
+                        if ob.name in context.view_layer.objects:
+                            context.view_layer.objects.active = ob
+                            bpy.ops.object.mode_set(mode='EDIT')
+                    except Exception:
+                        pass
         return {'FINISHED'}
 
 
@@ -1613,10 +1789,22 @@ class CH_OT_snap_delete(bpy.types.Operator):
             return {'CANCELLED'}
         uid = snap_uid_of(snap)
         ver = snap.get(SNAP_VERSION, '?')
+        # 删之前先记住：正在看的快照删掉后要切回原对象，避免视口变空
+        try:
+            was_previewing = not snap.hide_viewport
+        except Exception:
+            was_previewing = False
+        src = _find_source(uid)
         if not delete_snapshot(snap):
             self.report({'WARNING'}, '删除失败')
             return {'CANCELLED'}
+        _WATCHED_PREVIEWS.discard(uid)
         # delete_snapshot() 内部已经清理空集合，这里不再重复调用
+        if was_previewing and src is not None:
+            try:
+                show_original(src)
+            except Exception:
+                pass
         self.report({'INFO'}, f'已删除快照 v{ver}')
         return {'FINISHED'}
 
@@ -1763,21 +1951,43 @@ def _snap_label(snap):
     return f'v{ver} · {_short_time(snap.get(SNAP_TIME, ""))}'
 
 
-def _draw_preview_banner(layout, previews):
-    """最顶部醒目横幅：只要有任何快照在预览就显示。"""
-    box = layout.box()
-    box.alert = True
-    if len(previews) == 1:
-        snap, src = previews[0]
-        name = (src.name if src is not None
-                else str(snap.get(SNAP_SOURCE_NAME) or '原对象已删除'))
-        box.label(text=f'正在预览：{name} · v{_version_of(snap)}（只读）',
-                  icon='RESTRICT_VIEW_OFF')
-    else:
-        box.label(text=f'有 {len(previews)} 个对象正在预览快照（只读）',
-                  icon='RESTRICT_VIEW_OFF')
-    _op(box, 'curve_hair.snap_hide_all',
-        text='退出预览并恢复原对象', icon='LOOP_BACK')
+def _draw_current_row(parent, ob, preview_snap):
+    """列表第 1 行：「当前（最新）」= 原对象本身（单选语义）。"""
+    viewing_current = preview_snap is None
+    text = '当前（最新）'
+    managed = False
+    try:
+        managed = (HS.object_type(ob) is not None
+                   or HS.group_of_object(ob) is not None)
+    except Exception:
+        managed = False
+    if managed:
+        try:
+            if not HS.desired_visible(ob):
+                text = '当前（最新 · 视图隐藏）'
+        except Exception:
+            pass
+    row = parent.row(align=True)
+    op = _op(row, 'curve_hair.snap_show_original', text=text,
+             icon='RADIOBUT_ON' if viewing_current else 'RADIOBUT_OFF',
+             depress=viewing_current)
+    if op is not None:
+        op.name = ob.name
+
+
+def _draw_snapshot_row(parent, snap, preview_snap):
+    """一条快照：占满整行的单个按钮（编号完整，绝不截断）。"""
+    row = parent.row(align=True)
+    if snap_is_broken(snap):
+        row.alert = True
+    is_this = (preview_snap is not None
+               and snap.name == preview_snap.name)
+    op = _op(row, 'curve_hair.snap_show', text=_snap_label(snap),
+             icon='RADIOBUT_ON' if is_this else 'RADIOBUT_OFF',
+             depress=is_this)
+    if op is not None:
+        op.name = snap.name
+        op.toggle = False
 
 
 def _draw_selected_details(layout, snap):
@@ -1816,7 +2026,7 @@ def _draw_selected_actions(layout, snap):
 
 
 def _draw_no_snaps(layout, ob):
-    """没有快照时的空状态 + 曲线 ↔ 烘焙网格关联提示。"""
+    """没有快照时的空状态 + 曲线 ↔ 烘焙网格关联提示（竖排，窄栏不挤）。"""
     layout.label(text='这个对象还没有快照', icon='INFO')
     peer = related_object(ob)
     if peer is None:
@@ -1824,8 +2034,9 @@ def _draw_no_snaps(layout, ob):
     peer_snaps = list_snapshots(peer)
     if not peer_snaps:
         return
+    layout.label(text=f'关联的「{peer.name}」有 {len(peer_snaps)} 个快照',
+                 icon='INFO')
     row = layout.row(align=True)
-    row.label(text=f'关联的「{peer.name}」有 {len(peer_snaps)} 个快照', icon='INFO')
     op = _op(row, 'curve_hair.snap_select_object',
              text='切换过去', icon='OBJECT_DATA')
     if op is not None:
@@ -1885,7 +2096,7 @@ def _draw_overview(context, layout):
 
     box = layout.box()
     _op(box, 'curve_hair.snap_toggle_overview',
-        text=f'全部快照对象 ({total})',
+        text=f'全部快照 ({len(owners)} 对象 · {total} 版本)',
         icon='TRIA_DOWN' if is_open else 'TRIA_RIGHT')
     if not is_open:
         return
@@ -1936,11 +2147,6 @@ class CH_PT_object_snaps(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
 
-        # ---- 预览态横幅（无论当前选中什么对象，只要在预览就置顶）
-        previews = active_previews()
-        if previews:
-            _draw_preview_banner(layout, previews)
-
         ob = getattr(context, 'active_object', None)
 
         # ---- 当前对象
@@ -1968,63 +2174,32 @@ class CH_PT_object_snaps(bpy.types.Panel):
         box.label(text=f'当前：{ob.name}（{kind_label}）', icon='OBJECT_DATA')
 
         snaps = list_snapshots(ob)
-        selected_snap = get_selected_snapshot(ob, snaps)
+        preview_snap = current_preview_of(ob)
 
         if not snaps:
+            # 0 个快照：不画孤零零的「当前（最新）」，直接空状态 + 关联提示
             _draw_no_snaps(box, ob)
         else:
-            # 版本号倒序：最新在最上面（API 仍保持升序）
+            # 统一单选列表：第 1 行永远是「当前（最新）」，下面版本号倒序
             col = box.column(align=True)
+            _draw_current_row(col, ob, preview_snap)
             for s in list(reversed(snaps)):
-                ver = _version_of(s)
-                visible = not s.hide_viewport
-                selected = (selected_snap is not None
-                            and s.name == selected_snap.name)
-                if visible:
-                    icon = 'RESTRICT_VIEW_OFF'
-                    depress = True
-                elif selected:
-                    icon = 'RADIOBUT_ON'
-                    depress = False
-                else:
-                    icon = 'RADIOBUT_OFF'
-                    depress = False
+                _draw_snapshot_row(col, s, preview_snap)
 
-                # 一行只放一个占满宽度的按钮，彻底告别挤压
-                row = col.row(align=True)
-                if snap_is_broken(s):
-                    row.alert = True
-                op = _op(row, 'curve_hair.snap_show',
-                         text=_snap_label(s), icon=icon, depress=depress)
-                if op is not None:
-                    op.name = s.name
-                    op.toggle = True
+            if preview_snap is not None:
+                # 正在看某个版本：只读详情（时间 / 含轮廓 / 备注）
+                _draw_selected_details(box, preview_snap)
 
-            if selected_snap is not None:
-                _draw_selected_details(box, selected_snap)
-
-        # ---- 主操作栏（第 1 行）
-        row = layout.row(align=True)
-        _op(row, 'curve_hair.snap_create', text='拍快照', icon='ADD')
-        if selected_snap is not None:
-            previewing = not selected_snap.hide_viewport
-            if previewing:
-                text = '切回原对象'
-                icon = 'LOOP_BACK'
-                depress = True
-            else:
-                text = f'预览 v{_version_of(selected_snap)}'
-                icon = 'RESTRICT_VIEW_OFF'
-                depress = False
-            op = _op(row, 'curve_hair.snap_show',
-                     text=text, icon=icon, depress=depress)
-            if op is not None:
-                op.name = selected_snap.name
-                op.toggle = True
-
-        # ---- 选定快照操作栏（第 2 行）
-        if selected_snap is not None:
-            _draw_selected_actions(layout, selected_snap)
+        # ---- 操作栏：「所见即所选」
+        if preview_snap is None:
+            # 看「当前（最新）」：只提供拍快照
+            row = layout.row(align=True)
+            _op(row, 'curve_hair.snap_create', text='拍快照', icon='ADD')
+        else:
+            # 看某个快照：应用 / 备注 / 删除 + 仍可拍新快照
+            _draw_selected_actions(layout, preview_snap)
+            row = layout.row(align=True)
+            _op(row, 'curve_hair.snap_create', text='拍快照', icon='ADD')
 
         # ---- 底部全局总览
         _draw_overview(context, layout)
@@ -2045,11 +2220,40 @@ classes = (
 )
 
 
+def _add_handler(handlers, fn):
+    """幂等挂载 handler（避免重复注册导致双触发）。"""
+    try:
+        if not any(h is fn for h in handlers):
+            handlers.append(fn)
+    except Exception:
+        pass
+
+
+def _remove_handler(handlers, fn):
+    """按函数对象身份移除 handler（重复挂载也清干净）。"""
+    try:
+        while any(h is fn for h in handlers):
+            for h in list(handlers):
+                if h is fn:
+                    handlers.remove(h)
+                    break
+            else:
+                break
+    except Exception:
+        pass
+
+
 def register():
     for c in classes:
         bpy.utils.register_class(c)
+    _add_handler(bpy.app.handlers.depsgraph_update_post, on_depsgraph_update)
+    _add_handler(bpy.app.handlers.load_post, on_load_post)
 
 
 def unregister():
+    _remove_handler(bpy.app.handlers.depsgraph_update_post, on_depsgraph_update)
+    _remove_handler(bpy.app.handlers.load_post, on_load_post)
+    _WATCHED_PREVIEWS.clear()
+    _RETURN_TO_EDIT.clear()
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
