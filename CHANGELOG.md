@@ -1,3 +1,29 @@
+## [0.71.0] - 2026-12-13
+
+### 新增：曲线渐变扭转 / 拉匀倾斜 与「活动样条线」扩展子面板（`curve_tilt.py` / `profiles.py`）
+
+- **曲线渐变扭转（`CH_OT_curve_gradual_tilt`，原生左下角 Redo 实时调参）**
+  - 按每条样条线自身拓扑独立计算权重，绝不跨样条误伤其他发束；支持 NURBS、POLY 与 Bezier（含三选点标志兜底）及多样条同时编辑。
+  - 选点模式自动适配：
+    - 选单个末端（或起点）：沿样条向内渐变 `span_count` 个连续控制点（例如选中末端、`角度=60°`、`点数=4` 时，4 个控制点精确叠加 `15° / 30° / 45° / 60°`；`点数=0` 自动覆盖整条样条）。
+    - 选单个中间点：向两侧按 `span_count` 对称渐变衰减。
+    - 选多个点：取该样条选中起止区间做线性/曲线渐变（可勾选「反向」对调固定端与最大扭转端）。
+  - 支持「按序号 (`INDEX`) / 按弧长 (`ARC_LENGTH`)」两种分布、「线性 / 平滑 / 缓入 / 缓出」四种衰减曲线，采用相对增量叠加并配合 Blender 原生 Redo 面板拖拽实时预览，可随时 `Ctrl+Z` 一步撤回。
+
+- **拉匀倾斜（`CH_OT_curve_smooth_tilt`）**
+  - 在当前选中控制点范围内，以首尾选中点的现有 `tilt` 为基准线性（或平滑/缓入/缓出、按序号/按弧长）插值拉平中间点的扭转值，方便一键修顺手调歪的局部扭转。
+
+- **原生「活动样条线」子面板挂载（`CH_PT_active_spline_tools`）**
+  - 通过 `bl_parent_id = 'VIEW3D_PT_active_spline'`（`Item` 侧边栏，仅 `EDIT_CURVE` 显示）直接挂在 Blender 原生活动样条线面板下方，不覆盖原生 UI；集成「渐变扭转」「拉匀倾斜」以及「编辑轮廓」「实例化 Shape」入口，并注册进 `__init__.py` 与 `reload.MODULE_ORDER`。
+
+- **曲线编辑模式下就地「编辑轮廓」不退出编辑态（`profiles.py`）**
+  - 根因：`CH_OT_edit_curve_profile.execute()` 旧实现无条件将 `view_layer.objects.active` 切换为隐藏的轮廓对象，导致在 `EDIT_CURVE` 下点击「编辑轮廓」时被强制踢回物体模式。
+  - 修复：检测到当前处于 `EDIT_CURVE` 时跳过切换活动对象与选中轮廓，直接按 `profile=prof.name` 打开轮廓帧编辑器，编辑完帧后无缝留在原曲线编辑模式继续调点。
+
+### 测试
+- 新增 `tools/test_curve_tilt.py`（109 条断言全绿，覆盖 `15°/30°/45°/60°` 精确梯度、整条/起点/中点对称/多点区间/多曲线/Bezier/弧长/四衰减/反向/拉匀倾斜、编辑模式调用编辑轮廓保活、`Panel.draw()` AST 只读、`MODULE_ORDER` 与 Blender 5.2 图标枚举 `BAD_ICONS: []`）。
+- 关联回归套件全部通过：`test_frame_and_profiles_fixes.py` (61)、`test_profile_exclude.py` (18)、`test_instance_profile.py` (17)、`test_panel_slim.py` (20) 及装机版 `smoke_test.py` / `test_hot_reload.py`。
+
 ## [0.70.1] - 2026-12-13
 
 ### UI 重构：拆分「角色集合」与「头发管理」双面板、根治窄栏错位（`hair_outliner.py` / `hair_sets.py`）

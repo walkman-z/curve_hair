@@ -28,7 +28,7 @@ PKG = __name__.rsplit('.', 1)[0] if '.' in __name__ else __name__
 # 重新导入顺序（依赖在前）
 MODULE_ORDER = (
     'items', 'profiles', 'profile_frame', 'tube2', 'marks', 'hair', 'panel',
-    'hair_sets', 'hair_outliner', 'mesh_tools', 'hair_init',
+    'hair_sets', 'hair_outliner', 'mesh_tools', 'hair_init', 'curve_tilt',
     'reference', 'object_snapshots',
 )
 

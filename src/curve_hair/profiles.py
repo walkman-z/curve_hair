@@ -240,16 +240,21 @@ class CH_OT_edit_curve_profile(bpy.types.Operator):
         #   RuntimeError: 视图层 'ViewLayer' 不包含对象 'xxx'
         # 这里先确保它可见可访问，必要时自动把集合的 exclude 关掉。
         ensure_in_view_layer(prof)
-        try:
-            context.view_layer.objects.active = prof
-        except RuntimeError as e:
-            self.report({'WARNING'},
-                        f'无法激活轮廓「{prof.name}」：{e}')
-            return {'CANCELLED'}
-        try:
-            prof.select_set(True)
-        except RuntimeError:
-            pass
+        # v0.71.0：曲线编辑模式下直接就地打开帧编辑器。
+        # 此时把活动对象切成（通常还是隐藏的）轮廓，会把当前曲线踢出
+        # EDIT_CURVE，用户正在编辑的控制点 / 选择状态全部丢失。
+        # OBJECT 模式仍保持原有行为（设为活动轮廓，让 N 面板跟着走）。
+        if getattr(context, 'mode', 'OBJECT') != 'EDIT_CURVE':
+            try:
+                context.view_layer.objects.active = prof
+            except RuntimeError as e:
+                self.report({'WARNING'},
+                            f'无法激活轮廓「{prof.name}」：{e}')
+                return {'CANCELLED'}
+            try:
+                prof.select_set(True)
+            except RuntimeError:
+                pass
         # 把"正在为哪条曲线编辑"带进帧编辑器，供实例化轮廓使用
         curve_name = ''
         if curve_obj is not None and curve_obj != prof:
