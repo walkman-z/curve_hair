@@ -262,6 +262,8 @@ def apply_gradual_tilt(curve_obj, angle=math.radians(60.0), span_count=4,
         if touched:
             sp_cnt += 1
             pt_cnt += touched
+    if pt_cnt > 0 and hasattr(data, 'update_tag'):
+        data.update_tag()
     return sp_cnt, pt_cnt
 
 
@@ -304,7 +306,62 @@ def apply_smooth_tilt(curve_obj, spacing='INDEX', falloff='LINEAR'):
             pts[i].tilt = t0 + (t1 - t0) * _apply_falloff(t, falloff)
         sp_cnt += 1
         pt_cnt += len(idx_seq)
+    if pt_cnt > 0 and hasattr(data, 'update_tag'):
+        data.update_tag()
     return sp_cnt, pt_cnt
+
+
+# ------------------------------------------------------------------ 场景属性
+
+TILT_ANGLE_KEY = 'hc_tilt_angle'
+TILT_SPAN_KEY = 'hc_tilt_span_count'
+TILT_SPACING_KEY = 'hc_tilt_spacing'
+TILT_FALLOFF_KEY = 'hc_tilt_falloff'
+TILT_REVERSE_KEY = 'hc_tilt_reverse'
+
+_SCENE_PROP_KEYS = (
+    TILT_ANGLE_KEY, TILT_SPAN_KEY, TILT_SPACING_KEY,
+    TILT_FALLOFF_KEY, TILT_REVERSE_KEY,
+)
+
+_SPACING_ITEMS = [
+    ('INDEX', '按点数均匀', '按控制点序号等差分配'),
+    ('ARC_LENGTH', '按弧长均匀', '按控制点间距弧长比例分配'),
+]
+
+_FALLOFF_ITEMS = [
+    ('LINEAR', '线性', '均匀线性渐变'),
+    ('SMOOTH', '平滑', '首尾平滑过渡'),
+    ('EASE_IN', '缓入', '靠近末端变化更急'),
+    ('EASE_OUT', '缓出', '靠近起始变化更快'),
+]
+
+
+def _ensure_scene_props():
+    """幂等挂载 N 面板的渐变扭转参数到 bpy.types.Scene（热重载保留已有值）。"""
+    sc = bpy.types.Scene
+    if not hasattr(sc, TILT_ANGLE_KEY):
+        setattr(sc, TILT_ANGLE_KEY, bpy.props.FloatProperty(
+            name='扭转角度', subtype='ANGLE', unit='ROTATION',
+            default=math.radians(60.0),
+            soft_min=math.radians(-360.0), soft_max=math.radians(360.0),
+            step=500, precision=1,
+            description='末端控制点相对起始端的最大扭转角度（正负控制方向）'))
+    if not hasattr(sc, TILT_SPAN_KEY):
+        setattr(sc, TILT_SPAN_KEY, bpy.props.IntProperty(
+            name='影响点数', default=4, min=0, soft_max=32,
+            description='仅选单个控制点时生效：0 = 整条样条，'
+                        'N = 连续影响 N 个控制点（如 4 点扭 60° = 15°/30°/45°/60°）'))
+    if not hasattr(sc, TILT_SPACING_KEY):
+        setattr(sc, TILT_SPACING_KEY, bpy.props.EnumProperty(
+            name='分布方式', items=_SPACING_ITEMS, default='INDEX'))
+    if not hasattr(sc, TILT_FALLOFF_KEY):
+        setattr(sc, TILT_FALLOFF_KEY, bpy.props.EnumProperty(
+            name='衰减曲线', items=_FALLOFF_ITEMS, default='LINEAR'))
+    if not hasattr(sc, TILT_REVERSE_KEY):
+        setattr(sc, TILT_REVERSE_KEY, bpy.props.BoolProperty(
+            name='反转方向', default=False,
+            description='把高权重端换到另一侧'))
 
 
 # ------------------------------------------------------------------ 算子
@@ -332,22 +389,10 @@ class CH_OT_curve_gradual_tilt(bpy.types.Operator):
                     'N = 连续影响 N 个控制点（如 4 点扭 60° = 15°/30°/45°/60°）')
 
     spacing: bpy.props.EnumProperty(
-        name='分布方式',
-        items=[
-            ('INDEX', '按点数均匀', '按控制点序号等差分配'),
-            ('ARC_LENGTH', '按弧长均匀', '按控制点间距弧长比例分配'),
-        ],
-        default='INDEX')
+        name='分布方式', items=_SPACING_ITEMS, default='INDEX')
 
     falloff: bpy.props.EnumProperty(
-        name='衰减曲线',
-        items=[
-            ('LINEAR', '线性', '均匀线性渐变'),
-            ('SMOOTH', '平滑', '首尾平滑过渡'),
-            ('EASE_IN', '缓入', '靠近末端变化更急'),
-            ('EASE_OUT', '缓出', '靠近起始变化更快'),
-        ],
-        default='LINEAR')
+        name='衰减曲线', items=_FALLOFF_ITEMS, default='LINEAR')
 
     reverse: bpy.props.BoolProperty(
         name='反转方向', default=False,
@@ -380,6 +425,22 @@ class CH_OT_curve_gradual_tilt(bpy.types.Operator):
         if pt_cnt <= 0:
             self.report({'WARNING'}, '请先选中至少一个控制点')
             return {'CANCELLED'}
+        # 若用户在左下角 Redo 面板微调了数值，同步回 N 面板保持一致
+        sc = getattr(context, 'scene', None)
+        if sc is not None:
+            try:
+                if hasattr(sc, TILT_ANGLE_KEY):
+                    setattr(sc, TILT_ANGLE_KEY, self.angle)
+                if hasattr(sc, TILT_SPAN_KEY):
+                    setattr(sc, TILT_SPAN_KEY, self.span_count)
+                if hasattr(sc, TILT_SPACING_KEY):
+                    setattr(sc, TILT_SPACING_KEY, self.spacing)
+                if hasattr(sc, TILT_FALLOFF_KEY):
+                    setattr(sc, TILT_FALLOFF_KEY, self.falloff)
+                if hasattr(sc, TILT_REVERSE_KEY):
+                    setattr(sc, TILT_REVERSE_KEY, self.reverse)
+            except Exception:
+                pass
         self.report({'INFO'},
                     f'渐变扭转 {math.degrees(self.angle):.1f}°：'
                     f'{sp_cnt} 条样条，{pt_cnt} 个控制点')
@@ -395,22 +456,10 @@ class CH_OT_curve_smooth_tilt(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     spacing: bpy.props.EnumProperty(
-        name='分布方式',
-        items=[
-            ('INDEX', '按点数均匀', '按控制点序号等差分配'),
-            ('ARC_LENGTH', '按弧长均匀', '按控制点间距弧长比例分配'),
-        ],
-        default='INDEX')
+        name='分布方式', items=_SPACING_ITEMS, default='INDEX')
 
     falloff: bpy.props.EnumProperty(
-        name='衰减曲线',
-        items=[
-            ('LINEAR', '线性', '均匀线性渐变'),
-            ('SMOOTH', '平滑', '首尾平滑过渡'),
-            ('EASE_IN', '缓入', '靠近末端变化更急'),
-            ('EASE_OUT', '缓出', '靠近起始变化更快'),
-        ],
-        default='LINEAR')
+        name='衰减曲线', items=_FALLOFF_ITEMS, default='LINEAR')
 
     @classmethod
     def poll(cls, context):
@@ -468,13 +517,34 @@ class CH_PT_active_spline_tools(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
+        sc = getattr(context, 'scene', None)
 
-        # ---- 扭转区：两个并排按钮
+        # ---- 参数区：直接在 N 面板设置扭转角度 / 影响点数 / 分布 / 衰减 / 反转
+        if sc is not None and hasattr(sc, TILT_ANGLE_KEY):
+            col = layout.column(align=True)
+            col.prop(sc, TILT_ANGLE_KEY, text='扭转角度')
+            col.prop(sc, TILT_SPAN_KEY, text='影响点数')
+            row_opt = layout.row(align=True)
+            row_opt.prop(sc, TILT_SPACING_KEY, text='')
+            row_opt.prop(sc, TILT_FALLOFF_KEY, text='')
+            layout.prop(sc, TILT_REVERSE_KEY, text='反转方向')
+
+        # ---- 扭转执行按钮：将面板参数直接带入算子（点击后仍可在左下角 Redo 微调）
         row = layout.row(align=True)
-        _op(row, 'curve_hair.curve_gradual_tilt',
-            text='渐变扭转', icon='MOD_SIMPLEDEFORM')
-        _op(row, 'curve_hair.curve_smooth_tilt',
-            text='拉匀倾斜', icon='SMOOTHCURVE')
+        op_g = _op(row, 'curve_hair.curve_gradual_tilt',
+                   text='渐变扭转', icon='MOD_SIMPLEDEFORM')
+        if op_g is not None and sc is not None and hasattr(sc, TILT_ANGLE_KEY):
+            op_g.angle = getattr(sc, TILT_ANGLE_KEY)
+            op_g.span_count = getattr(sc, TILT_SPAN_KEY)
+            op_g.spacing = getattr(sc, TILT_SPACING_KEY)
+            op_g.falloff = getattr(sc, TILT_FALLOFF_KEY)
+            op_g.reverse = getattr(sc, TILT_REVERSE_KEY)
+
+        op_s = _op(row, 'curve_hair.curve_smooth_tilt',
+                   text='拉匀倾斜', icon='SMOOTHCURVE')
+        if op_s is not None and sc is not None and hasattr(sc, TILT_SPACING_KEY):
+            op_s.spacing = getattr(sc, TILT_SPACING_KEY)
+            op_s.falloff = getattr(sc, TILT_FALLOFF_KEY)
 
         # ---- 轮廓区：在曲线编辑模式下也能直接编辑它绑定的轮廓
         layout.separator()
@@ -511,8 +581,19 @@ classes = (
 def register():
     for c in classes:
         bpy.utils.register_class(c)
+    _ensure_scene_props()
 
 
-def unregister():
+def unregister(wheel_reload=False):
     for c in reversed(classes):
-        bpy.utils.unregister_class(c)
+        try:
+            bpy.utils.unregister_class(c)
+        except Exception:
+            pass
+    if not wheel_reload:
+        for key in _SCENE_PROP_KEYS:
+            try:
+                if hasattr(bpy.types.Scene, key):
+                    delattr(bpy.types.Scene, key)
+            except Exception:
+                pass

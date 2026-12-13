@@ -58,8 +58,11 @@ def check_weights(name, got, expected, tol=1e-5):
 # ------------------------------------------------------------------ 假 UI
 
 class _FakeOp:
+    def __init__(self):
+        object.__setattr__(self, 'attrs', {})
+
     def __setattr__(self, k, v):
-        pass
+        self.attrs[k] = v
 
 
 class FakeRow:
@@ -70,15 +73,16 @@ class FakeRow:
         self.alignment = 'LEFT'
 
     def operator(self, idname, **kwargs):
+        op = _FakeOp()
         self._s.append(('op', idname,
-                        kwargs.get('text', ''), kwargs.get('icon', '')))
-        return _FakeOp()
+                        kwargs.get('text', ''), kwargs.get('icon', ''), op))
+        return op
 
     def label(self, text='', icon='', **kwargs):
         self._s.append(('label', text, icon))
 
-    def prop(self, *a, **k):
-        self._s.append(('prop', '', ''))
+    def prop(self, data, prop_name, **k):
+        self._s.append(('prop', prop_name, k.get('text', '')))
 
     def row(self, align=False):
         return FakeRow(self._s)
@@ -654,6 +658,74 @@ def main():
     check('实例化按钮文字带共享数量', '2' in inst_op[2], inst_op[2])
     check('编辑按钮图标 MOD_CURVE', edit_op[3] == 'MOD_CURVE')
 
+    # 参数控件：面板直接展示 5 个可控参数并透传给按钮
+    props_drawn = [(it[1], it[2]) for it in lay._s if it[0] == 'prop']
+    prop_names = [p[0] for p in props_drawn]
+    check('面板绘制了扭转角度控件', 'hc_tilt_angle' in prop_names, str(props_drawn))
+    check('面板绘制了影响点数控件', 'hc_tilt_span_count' in prop_names, str(props_drawn))
+    check('面板绘制了分布方式控件', 'hc_tilt_spacing' in prop_names, str(props_drawn))
+    check('面板绘制了衰减曲线控件', 'hc_tilt_falloff' in prop_names, str(props_drawn))
+    check('面板绘制了反转方向控件', 'hc_tilt_reverse' in prop_names, str(props_drawn))
+    check('扭转角度控件带中文文字',
+          ('hc_tilt_angle', '扭转角度') in props_drawn, str(props_drawn))
+    check('影响点数控件带中文文字',
+          ('hc_tilt_span_count', '影响点数') in props_drawn, str(props_drawn))
+
+    sc_test = bpy.context.scene
+    sc_test.hc_tilt_angle = math.radians(-45.0)
+    sc_test.hc_tilt_span_count = 6
+    sc_test.hc_tilt_spacing = 'ARC_LENGTH'
+    sc_test.hc_tilt_falloff = 'SMOOTH'
+    sc_test.hc_tilt_reverse = True
+    lay_p = FakeLayout()
+
+    class SelfP:
+        layout = lay_p
+
+    cls.draw(SelfP(), bpy.context)
+    ops_p = [it for it in lay_p._s if it[0] == 'op']
+    grad_op = next(it for it in ops_p
+                   if it[1] == 'curve_hair.curve_gradual_tilt')[4].attrs
+    smooth_op = next(it for it in ops_p
+                     if it[1] == 'curve_hair.curve_smooth_tilt')[4].attrs
+    check('渐变扭转按钮透传角度',
+          abs(grad_op.get('angle', 0.0) - math.radians(-45.0)) < 1e-5, str(grad_op))
+    check('渐变扭转按钮透传影响点数',
+          grad_op.get('span_count') == 6, str(grad_op))
+    check('渐变扭转按钮透传分布方式',
+          grad_op.get('spacing') == 'ARC_LENGTH', str(grad_op))
+    check('渐变扭转按钮透传衰减曲线',
+          grad_op.get('falloff') == 'SMOOTH', str(grad_op))
+    check('渐变扭转按钮透传反转方向',
+          grad_op.get('reverse') is True, str(grad_op))
+    check('拉匀倾斜按钮透传分布与衰减',
+          smooth_op.get('spacing') == 'ARC_LENGTH'
+          and smooth_op.get('falloff') == 'SMOOTH', str(smooth_op))
+
+    # 热重载保留 Scene 参数值
+    CT.unregister(wheel_reload=True)
+    CT.register()
+    check('热重载保留扭转角度',
+          abs(sc_test.hc_tilt_angle - math.radians(-45.0)) < 1e-5)
+    check('热重载保留影响点数', sc_test.hc_tilt_span_count == 6)
+    check('热重载保留分布与衰减',
+          sc_test.hc_tilt_spacing == 'ARC_LENGTH'
+          and sc_test.hc_tilt_falloff == 'SMOOTH'
+          and sc_test.hc_tilt_reverse is True)
+
+    # 算子 Redo 执行后回写同步 Scene 参数
+    select_pts(hair0.data.splines[0], [5])
+    bpy.ops.curve_hair.curve_gradual_tilt(
+        angle=math.radians(90.0), span_count=3,
+        spacing='INDEX', falloff='EASE_IN', reverse=False)
+    check('算子执行后同步角度到面板',
+          abs(sc_test.hc_tilt_angle - math.radians(90.0)) < 1e-5)
+    check('算子执行后同步点数到面板', sc_test.hc_tilt_span_count == 3)
+    check('算子执行后同步分布/衰减/反转到面板',
+          sc_test.hc_tilt_spacing == 'INDEX'
+          and sc_test.hc_tilt_falloff == 'EASE_IN'
+          and sc_test.hc_tilt_reverse is False)
+
     # 无轮廓曲线
     hair2, hc2, hsp2 = new_curve(bpy, 'tct_hair2', coords6)
     exit_edit(bpy)
@@ -819,6 +891,9 @@ def main():
 
     cleanup(bpy)
     curve_hair.unregister()
+    check('完全卸载后清理 Scene 参数属性',
+          not hasattr(bpy.types.Scene, 'hc_tilt_angle')
+          and not hasattr(bpy.types.Scene, 'hc_tilt_span_count'))
     check('卸载干净', True)
 
 
