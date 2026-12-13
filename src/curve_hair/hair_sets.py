@@ -1598,6 +1598,22 @@ def adopt_new_objects():
                 gname = group_of_object(ob)
                 if gname:
                     ob[GROUP_OF] = gname
+            # P 分离 spline / Shift+D 复制会把原对象的全部自定义属性克隆过来。
+            # 若新对象的 hc_uid 与场景中另一个非快照对象重复，必须立刻清除
+            # 副本继承的 hc_uid 与快照状态（hc_snap_last_ver / hc_snap_sel），
+            # 避免新对象串台显示/误覆盖原对象的快照，并保证新对象拍照从 v1 起步。
+            try:
+                uid = ob.get('hc_uid')
+                if uid and any(
+                    o is not ob and not is_snapshot(o)
+                    and o.get('hc_uid') == uid
+                    for o in bpy.data.objects
+                ):
+                    for k in ('hc_uid', 'hc_snap_last_ver', 'hc_snap_sel'):
+                        if k in ob.keys():
+                            del ob[k]
+            except Exception:
+                pass
             # 刚复制/分离出来的对象：清掉继承的隐藏状态，让它【立刻可见】。
             #
             # v0.62.0：这里刻意【不】按当前视图模式重算 —— 用户刚复制/分离

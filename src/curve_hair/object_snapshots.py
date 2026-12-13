@@ -290,11 +290,19 @@ def _safe_name(s):
 # ---------------------------------------------------------------- 查询
 
 def list_snapshots(ob):
-    """某个源对象的所有快照对象，按版本号升序。"""
-    if ob is None:
+    """某个源对象的所有快照对象，按版本号升序。
+
+    若 ob 与另一个非快照对象撞了同一个 hc_uid（例如未走 hair_sets 纳管的
+    P 分离 / Shift+D 副本），只有真正的原主人返回快照列表，副本返回 []，
+    杜绝串台显示/预览/覆盖原对象的快照。
+    """
+    if ob is None or is_snapshot(ob):
         return []
     uid = MK.curve_uid(ob)
     if not uid:
+        return []
+    owner = _find_source(uid)
+    if owner is not None and owner is not ob:
         return []
     out = []
     for o in bpy.data.objects:
@@ -462,9 +470,19 @@ def create_snapshot(ob, note=''):
     if is_snapshot(ob):
         return None          # 不给快照再拍快照
 
+    old_uid = MK.curve_uid(ob)
     uid = MK.ensure_uid(ob)
     if not uid:
         return None
+    # 若 ensure_uid 检测到撞 UID 并给分离/复制副本分配了新 UID，
+    # 同步清掉从原对象继承来的版本号水位和选定记录，确保新对象从 v1 起步。
+    if old_uid and uid != old_uid:
+        for k in (SNAP_LAST_VER, SNAP_SEL):
+            try:
+                if k in ob.keys():
+                    del ob[k]
+            except Exception:
+                pass
 
     col = snap_collection(uid, create=True)
     if col is None:
@@ -743,16 +761,48 @@ def hide_all_snapshots(restore_originals=False):
     return n
 
 
+def _has_dup_suffix(name):
+    s = str(name or '')
+    i = s.rfind('.')
+    return i > 0 and s[i + 1:].isdigit()
+
+
 def _find_by_uid(uid):
-    """按 hc_uid 找对象（跳过快照/轮廓副本）。"""
+    """按 hc_uid 找对象（跳过快照/轮廓副本）。
+
+    当 P 分离 / Shift+D 产生重复 hc_uid 时，稳定挑选真正的原主人：
+      1) 名字匹配已有快照记录的 SNAP_SOURCE_NAME；
+      2) 名字匹配 UID 编码的原名（`name#1` 的 `name`）；
+      3) 不带 `.001` 后缀的对象优先于带后缀的副本。
+    """
     if not uid:
         return None
+    cands = [o for o in bpy.data.objects
+             if not is_snapshot(o) and MK.curve_uid(o) == uid]
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
+    snap_names = set()
     for o in bpy.data.objects:
-        if is_snapshot(o):
-            continue
-        if MK.curve_uid(o) == uid:
+        try:
+            if o.get(SNAP_OF) == uid and not is_profile_copy(o):
+                sn = o.get(SNAP_SOURCE_NAME)
+                if sn:
+                    snap_names.add(str(sn))
+        except Exception:
+            pass
+    base = str(uid).rsplit('#', 1)[0] if '#' in str(uid) else str(uid)
+    for o in cands:
+        if o.name in snap_names:
             return o
-    return None
+    for o in cands:
+        if o.name == base:
+            return o
+    for o in cands:
+        if not _has_dup_suffix(o.name):
+            return o
+    return cands[0]
 
 
 def _find_source(uid):

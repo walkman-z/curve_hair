@@ -1,3 +1,15 @@
+## [0.68.4] - 2026-12-13
+
+### 修复
+- **多 spline 曲线 `P` 分离或 `Shift+D` 复制后快照串台与首次拍照跳号**
+  - 根因：Blender 的 `curve.separate()` 与 `Shift+D` 会把原对象的 `hc_uid`、`hc_snap_last_ver`、`hc_snap_sel` 等全部自定义属性克隆给新对象；`hair_sets.adopt_new_objects()` 未清理这些重复属性，导致选中新对象时会列出/预览/覆盖/删除原对象的快照，且新对象首次拍照时版本号会沿用旧水位跳号（如直接从 `v3` 起步）。
+  - 修复（两道防线）：
+    - `hair_sets.adopt_new_objects()`：采纳新对象时若发现 `hc_uid` 与已有非快照对象重复，立即清除新对象继承来的 `hc_uid`、`hc_snap_last_ver`、`hc_snap_sel`，使新对象成为干净独立的 0 快照对象；
+    - `object_snapshots.py`：强化 `_find_by_uid()` 在撞 UID 时稳定选出真正原主人（按快照 `SNAP_SOURCE_NAME` / UID 原名 / 非 `.001` 后缀）；`list_snapshots()` 对非原主人的未纳管副本返回 `[]` 杜绝串台；`create_snapshot()` 在 `ensure_uid()` 重分配新 UID 时同步清除继承的 `hc_snap_last_ver` / `hc_snap_sel`，确保新对象首次拍照从 `v1` 开始。
+
+### 测试
+- `tools/test_object_snapshots_ux.py` 增至 119 条断言，新增真实 `bpy.ops.curve.separate()` 分离与未纳管 `copy()` 副本双场景回归；相关 6 个套件共 492 条断言及装机版 `smoke_test.py` / `test_hot_reload.py` 全部通过。
+
 ## [0.68.3] - 2026-12-12
 
 ### 修复

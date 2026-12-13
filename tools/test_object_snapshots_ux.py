@@ -798,6 +798,83 @@ def main():
     check('GUI 情况B：点选别的物体后立即自动归位',
           g_snaps[-1].hide_viewport is True and m_gui.hide_viewport is False)
 
+    # ============================================================ 8.6) 多 spline 分离与复制防串台/防跳号
+    P('\n=== 8.6) 多 spline 分离 (P) 与未纳管复制防串台 / 防跳号')
+    from curve_hair import hair_init as HI
+    res_sep = HI.create_initial_hair()
+    c_sep = res_sep['hair']
+    bpy.ops.object.mode_set(mode='OBJECT')
+    sp2 = c_sep.data.splines.new('NURBS')
+    sp2.points.add(2)
+    sp2.points[0].co = (1, 0, 0, 1)
+    sp2.points[1].co = (1, -0.5, 0, 1)
+    sp2.points[2].co = (1, -1.0, 0, 1)
+    sp2.use_endpoint_u = True
+    HS.ensure_group('分离测试组')
+    HS.migrate_object(c_sep, '分离测试组')
+    HS.apply_view_mode('CURVE')
+    HS.prime_known_objects()
+    bpy.context.view_layer.objects.active = c_sep
+    c_sep.select_set(True)
+
+    s_sep1 = OS.create_snapshot(c_sep, '合并v1')
+    s_sep2 = OS.create_snapshot(c_sep, '合并v2')
+    c_sep[OS.SNAP_SEL] = s_sep2.name
+    orig_uid = MK.curve_uid(c_sep)
+
+    # 进编辑模式分离第 2 条 spline
+    bpy.ops.object.mode_set(mode='EDIT')
+    for s in c_sep.data.splines:
+        for p in s.points:
+            p.select = False
+    for p in c_sep.data.splines[1].points:
+        p.select = True
+    bpy.ops.curve.separate()
+    bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.context.view_layer.update()
+    HS.adopt_new_objects()
+
+    sep_cands = [o for o in bpy.data.objects
+                 if o.type == 'CURVE' and o.name.startswith(c_sep.name)
+                 and o is not c_sep and not OS.is_snapshot(o)]
+    check('P 分离成功产生新曲线对象', len(sep_cands) == 1, str([o.name for o in sep_cands]))
+    if sep_cands:
+        c_new = sep_cands[0]
+        check('分离后原对象仍保留原 hc_uid 与 2 个快照',
+              MK.curve_uid(c_sep) == orig_uid and len(OS.list_snapshots(c_sep)) == 2)
+        check('分离出的新对象已清掉重复 hc_uid 与快照属性',
+              not c_new.get(MK.CURVE_UID)
+              and OS.SNAP_LAST_VER not in c_new.keys()
+              and OS.SNAP_SEL not in c_new.keys(),
+              str(dict(c_new.items())))
+        check('分离出的新对象 list_snapshots 为空（绝不串台）',
+              OS.list_snapshots(c_new) == [])
+        s_new1 = OS.create_snapshot(c_new, '新对象首版')
+        check('分离出的新对象首次拍照从 v1 起步（不跳号到 v3）',
+              s_new1 is not None and int(s_new1.get(OS.SNAP_VERSION, 0)) == 1,
+              str(s_new1.get(OS.SNAP_VERSION) if s_new1 else None))
+        check('新对象拍照不影响原对象快照数量',
+              len(OS.list_snapshots(c_sep)) == 2
+              and MK.curve_uid(c_new) != orig_uid)
+
+    # 未纳管对象直接 copy()（不经过 hair_sets.adopt_new_objects）：双保险兜底
+    m_raw = mk_mesh('ux.raw_orig')
+    OS.create_snapshot(m_raw, 'r1')
+    OS.create_snapshot(m_raw, 'r2')
+    m_dup = m_raw.copy()
+    m_dup.data = m_raw.data.copy()
+    bpy.context.scene.collection.objects.link(m_dup)
+    check('未纳管副本（撞 UID）list_snapshots 返回空不串台',
+          OS.list_snapshots(m_dup) == [])
+    check('未纳管原对象 list_snapshots 仍完整返回 2 个快照',
+          len(OS.list_snapshots(m_raw)) == 2)
+    s_dup1 = OS.create_snapshot(m_dup, '副本首版')
+    check('未纳管副本首次拍照获配新 UID 且从 v1 起步',
+          s_dup1 is not None
+          and int(s_dup1.get(OS.SNAP_VERSION, 0)) == 1
+          and MK.curve_uid(m_dup) != MK.curve_uid(m_raw),
+          str(s_dup1.get(OS.SNAP_VERSION) if s_dup1 else None))
+
     # ============================================================ 9) handlers
     P('\n=== 9) persistent handler 生命周期')
     def contains(coll, fn):
