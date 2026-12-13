@@ -109,6 +109,8 @@ class CH_OT_group_add(bpy.types.Operator):
 
     name: bpy.props.StringProperty(name='名称', default='新分组')
     parent: bpy.props.StringProperty(default='')
+    # v0.70.1：头发面板在还没有 hair 总组时，用 role='hair' 让新组直接归入头发
+    role: bpy.props.StringProperty(default='')
 
     def invoke(self, context, event):
         # 默认名自动递增，避免重复点「新建分组」时静默复用同名集合
@@ -131,18 +133,19 @@ class CH_OT_group_add(bpy.types.Operator):
             self.report({'WARNING'}, f'「{name}」是保留名（分组前缀为 {HS.GROUP_PREFIX}）')
             return {'CANCELLED'}
         parent = (self.parent or '').strip()
+        role = (self.role or '').strip() or None
         if parent:
             if HS.get_group(parent) is None:
                 self.report({'WARNING'}, f'父集合「{parent}」不存在')
                 return {'CANCELLED'}
-            col = HS.ensure_group(name, parent=parent)
+            col = HS.ensure_group(name, parent=parent, role=role)
             if col is None:
                 return {'CANCELLED'}
             HS.set_group_visible(name, True)
             set_expanded(parent, True)
             self.report({'INFO'}, f'已在「{parent}」下新建子集合「{name}」')
         else:
-            col = HS.ensure_group(name)
+            col = HS.ensure_group(name, role=role)
             if col is None:
                 return {'CANCELLED'}
             HS.set_group_visible(name, True)
@@ -178,6 +181,62 @@ class CH_OT_groups_init(bpy.types.Operator):
                         f'跳过已存在的 {len(existed)} 个')
         else:
             self.report({'INFO'}, f'已创建 {len(made)} 个分组：{", ".join(made)}')
+        return {'FINISHED'}
+
+
+class CH_OT_groups_init_character(bpy.types.Operator):
+    """只创建角色默认集合（body / head / cloth / item / 骨骼）"""
+    bl_idname = 'curve_hair.groups_init_character'
+    bl_label = '初始化角色集合'
+    bl_description = ('创建角色集合树所需的默认角色分组：'
+                      'body / head / cloth / item / 骨骼。'
+                      '只创建还不存在的，已有的不动；不会碰头发分组')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(HS.missing_character_groups())
+
+    def execute(self, context):
+        if not HS.missing_character_groups():
+            self.report({'INFO'}, '角色默认分组都已存在')
+            return {'CANCELLED'}
+        made, existed = HS.init_character_groups()
+        if existed:
+            self.report({'INFO'},
+                        f'已创建 {len(made)} 个角色分组（{", ".join(made)}），'
+                        f'跳过已存在的 {len(existed)} 个')
+        else:
+            self.report({'INFO'}, f'已创建 {len(made)} 个角色分组：{", ".join(made)}')
+        _redraw_all()
+        return {'FINISHED'}
+
+
+class CH_OT_groups_init_hair(bpy.types.Operator):
+    """只创建头发默认集合（hair 总组 + 5 个子组）"""
+    bl_idname = 'curve_hair.groups_init_hair'
+    bl_label = '初始化头发集合'
+    bl_description = ('创建头发集合树：hair 总组及其前发 / 侧发 / 后发 / 细节 / '
+                      '内层五个子组。只创建还不存在的，已有的不动；'
+                      '不会碰 body / head 等角色分组')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(HS.missing_hair_groups())
+
+    def execute(self, context):
+        if not HS.missing_hair_groups():
+            self.report({'INFO'}, '头发默认分组都已存在')
+            return {'CANCELLED'}
+        made, existed = HS.init_hair_groups()
+        if existed:
+            self.report({'INFO'},
+                        f'已创建 {len(made)} 个头发分组（{", ".join(made)}），'
+                        f'跳过已存在的 {len(existed)} 个')
+        else:
+            self.report({'INFO'}, f'已创建 {len(made)} 个头发分组：{", ".join(made)}')
+        _redraw_all()
         return {'FINISHED'}
 
 
@@ -607,85 +666,100 @@ class CH_OT_view_mode(bpy.types.Operator):
 
 def _draw_group_row(layout, context, col, depth=0, grp_objs=(),
                     active_ob=None, sel_set=(), solo_on=False):
-    """一个分组行（多层树）：缩进 | 箭头 | 眼睛 | 五角星 | 选中指示 | 名字 | 收纳 | 更多
+    """一个分组行（多层树）：[ 缩进 | 箭头 | 名字按钮（弹性撑满）] [ 右侧 4 图标 ]
 
-    控件数量严格受控，避免把窄 N 面板挤爆；低频操作（改色 / 新建子集合 /
-    重命名 / 删除）全部收进行尾「更多」弹出菜单。
+    v0.70.1：彻底修窄 N 面板下的左右错位 —— 名字控件不再用 LEFT 对齐的
+    label 撑宽度，而是放在左侧弹性 row 里；眼睛 / 五角星 / 收纳 / 更多
+    固定放进一个 alignment='RIGHT' 的右侧 row，无论名字多长都不会被挤出
+    面板右边界。
     """
     name = col.get(HS.GROUP_TAG) or HS.short_name(col)   # 短名（不含前缀）
 
     row = layout.row(align=True)
-    # 1) 树形缩进（每层一个空白图标，保持列对齐）
-    for _ in range(depth):
-        row.label(text='', icon='BLANK1')
+    # 用 split 硬切左右两区：左侧严格左对齐不居中乱飘，右侧 4 图标永远钉死贴右笔直对齐，
+    # 无论集合名多短或多长、缩进多少层，右侧图标绝不会被挤偏或顶出边界。
+    split = row.split(factor=0.62, align=True) if hasattr(row, 'split') else row
+
+    # ---- 左侧：缩进 + 折叠三角 + 名字按钮（严格左对齐）
+    left = split.row(align=True)
+    left.alignment = 'LEFT'
+    if depth > 0:
+        pad = left.row(align=True)
+        pad.ui_units_x = 0.65 * depth
+        pad.label(text='')
 
     has_kids = (bool(col.objects)
                 or any(c.get(HS.GROUP_TAG) for c in col.children))
-
-    # 2) 展开箭头（没有子项时用空白占位）
+    tri = left.row(align=True)
+    tri.ui_units_x = 0.9
     if has_kids:
         exp = is_expanded(name)
-        op = _op(row, 'curve_hair.group_toggle_expand', text='',
+        op = _op(tri, 'curve_hair.group_toggle_expand', text='',
                  icon=('DISCLOSURE_TRI_DOWN' if exp
                        else 'DISCLOSURE_TRI_RIGHT'),
                  emboss=False)
         if op is not None:
             op.group = name
     else:
-        row.label(text='', icon='BLANK1')
+        tri.label(text='', icon='BLANK1')
 
-    # 3) 眼睛（Solo 生效时，非独显组弱化显示，让用户一眼看出被谁压住）
+    # 名字按钮三态：本组活动 / 全选在本组 → 高亮；
+    #              部分选中 → 普通但可点；未命中 → 极简无框。
+    grp = set(grp_objs)
+    has_active = active_ob is not None and active_ob in grp
+    hit_cnt = sum(1 for ob in sel_set if ob in grp)
+    all_here = bool(sel_set) and all(ob in grp for ob in sel_set)
+    if has_active or all_here:
+        name_icon = 'COLLECTION_COLOR_04'
+        name_emboss = True
+        name_depress = True
+    elif hit_cnt > 0:
+        name_icon = 'OUTLINER_COLLECTION'
+        name_emboss = True
+        name_depress = False
+    else:
+        name_icon = 'OUTLINER_COLLECTION'
+        name_emboss = False
+        name_depress = False
+
     vis = HS.group_visible(name)
     eff = HS.group_effective_visible(name)
-    eye = row.row(align=True)
+    name_box = left.row(align=True)
+    name_box.active = eff
+    op = _op(name_box, 'curve_hair.group_select_objects', text=name,
+             icon=name_icon, emboss=name_emboss, depress=name_depress)
+    if op is not None:
+        op.group = name
+
+    # ---- 右侧：固定 4 个图标，整体贴右对齐（顺序固定，测试按此断言）
+    right = split.row(align=True)
+    right.alignment = 'RIGHT'
+
+    # 1) 眼睛（Solo 生效时，非独显组弱化显示，让用户一眼看出被谁压住）
+    eye = right.row(align=True)
+    eye.alignment = 'RIGHT'
     eye.active = not (solo_on and not eff)
     op = _op(eye, 'curve_hair.group_toggle_visible', text='',
              icon='HIDE_OFF' if vis else 'HIDE_ON', emboss=False)
     if op is not None:
         op.group = name
 
-    # 4) 五角星 Solo（累加语义，参考 rig_creator）
+    # 2) 五角星 Solo（累加语义，参考 rig_creator）
     is_solo = HS.group_solo(name)
-    op = _op(row, 'curve_hair.group_toggle_solo', text='',
+    op = _op(right, 'curve_hair.group_toggle_solo', text='',
              icon='SOLO_ON' if is_solo else 'SOLO_OFF',
              emboss=is_solo, depress=is_solo)
     if op is not None:
         op.group = name
 
-    # 5) 选中指示 & 一键选组（三态：本组活动 / 部分选中 / 未命中）
-    grp = set(grp_objs)
-    has_active = active_ob is not None and active_ob in grp
-    hit_cnt = sum(1 for ob in sel_set if ob in grp)
-    all_here = bool(sel_set) and all(ob in grp for ob in sel_set)
-    if has_active or all_here:
-        ind_icon = 'RESTRICT_SELECT_OFF'
-        ind_depress = True
-    elif hit_cnt > 0:
-        ind_icon = 'INDIRECT_ONLY_ON'
-        ind_depress = False
-    else:
-        ind_icon = 'RESTRICT_SELECT_ON'
-        ind_depress = False
-    op = _op(row, 'curve_hair.group_select_objects', text='',
-             icon=ind_icon, emboss=ind_depress, depress=ind_depress)
+    # 3) 收纳到此组（无框统一清爽风格）
+    op = _op(right, 'curve_hair.move_to_group', text='', icon='IMPORT',
+             emboss=False)
     if op is not None:
         op.group = name
 
-    # 6) 名字：活动对象在本组（含子组）时用醒目集合色图标，折叠也一眼定位
-    sub = row.row(align=True)
-    sub.alignment = 'LEFT'
-    sub.active = eff
-    sub.label(text=name,
-              icon='COLLECTION_COLOR_04' if has_active
-              else 'OUTLINER_COLLECTION')
-
-    # 7) 收纳到此组
-    op = _op(row, 'curve_hair.move_to_group', text='', icon='IMPORT')
-    if op is not None:
-        op.group = name
-
-    # 8) 行尾「更多」菜单（不再把色板/删除塞在行内挤宽度）
-    op = _op(row, 'curve_hair.group_actions_menu', text='',
+    # 4) 行尾「更多」菜单（改色 / 新建子集合 / 重命名 / 删除都在里面）
+    op = _op(right, 'curve_hair.group_actions_menu', text='',
              icon='DOWNARROW_HLT', emboss=False)
     if op is not None:
         op.group = name
@@ -694,16 +768,23 @@ def _draw_group_row(layout, context, col, depth=0, grp_objs=(),
 
 def _draw_object_row(layout, context, ob, group_name, depth=1,
                      active_ob=None, sel_set=()):
-    """组内对象行：缩进 + 类型图标 + 名字 + 眼睛。
+    """组内对象行：[ 缩进 | 对象按钮（弹性撑满）] [ 右侧眼睛 ]。
 
     v0.56.0：用户按 H 的结果会被 capture_user_hide 并入 hc_obj_hidden，
     所以眼睛图标直接反映 desired_visible() 即可 —— H 和对象行眼睛
     现在是同一个开关，不会再出现「视口里看不见但眼睛显示可见」。
     v0.70.0：活动/选中对象高亮，骨架使用 ARMATURE_DATA 图标。
+    v0.70.1：与集合行同构的左右对齐 —— 名字在左、眼睛贴右。
     """
     row = layout.row(align=True)
-    for _ in range(max(0, depth)):
-        row.label(text='', icon='BLANK1')       # 缩进
+    split = row.split(factor=0.86, align=True) if hasattr(row, 'split') else row
+
+    left = split.row(align=True)
+    left.alignment = 'LEFT'
+    pad = left.row(align=True)
+    pad.ui_units_x = 0.65 * (depth + 1)
+    pad.label(text='')
+
     kind = HS.object_type(ob)
     icon = {
         'curve': 'CURVE_DATA',
@@ -717,16 +798,17 @@ def _draw_object_row(layout, context, ob, group_name, depth=1,
     want = HS.eye_visible(ob, group_name)   # 插件开关判定（含 H 捕获）
     selected = ob is active_ob or ob in sel_set
 
-    sub = row.row(align=True)
-    sub.alignment = 'LEFT'
-    sub.active = want
-    op = _op(sub, 'curve_hair.select_object', text=ob.name, icon=icon,
+    name_box = left.row(align=True)
+    name_box.active = want
+    op = _op(name_box, 'curve_hair.select_object', text=ob.name, icon=icon,
              emboss=selected, depress=selected)
     if op is not None:
         op.name = ob.name
 
-    # 眼睛：和 desired_visible 同源
-    op = _op(row, 'curve_hair.object_toggle_visible', text='',
+    # 右侧：单个眼睛，贴右对齐
+    right = split.row(align=True)
+    right.alignment = 'RIGHT'
+    op = _op(right, 'curve_hair.object_toggle_visible', text='',
              icon='HIDE_OFF' if want else 'HIDE_ON', emboss=False)
     if op is not None:
         op.name = ob.name
@@ -882,79 +964,38 @@ def draw_mesh_tools(layout, context):
         op.angle = 30.0 if ang is None else ang
 
 
-def draw_outliner(layout, context):
-    """大纲主体：Solo 提示 → 工具条 → 视图模式 → 多层树 → 轮廓集合 → 统计。"""
-    sc = context.scene
-    flt = sc.get(FILTER_KEY, '')
+def _draw_solo_bar(layout, context):
+    """顶部 Solo 状态提示条（累加独显时可一键全部取消）。"""
+    solo_list = HS.solo_groups()
+    if not solo_list:
+        return
+    row = layout.row(align=True)
+    row.alert = True
+    row.label(text=f'独显中：{len(solo_list)} 个集合', icon='SOLO_ON')
+    _op(row, 'curve_hair.group_clear_solo', text='全部取消', icon='X')
 
-    # ---- 只读采集一次当前选择状态（每次重绘只遍历一次 selections）
+
+def _draw_group_tree(layout, context, items, flt, solo_on, empty_text):
+    """把扁平 DFS 列表按缩进画成树（两个面板共用）。
+
+    只读：不写任何 ID 数据块，所有状态都从 scene / collection 读取。
+    """
     active_ob = getattr(context, 'active_object', None)
     try:
         sel_set = set(getattr(context, 'selected_objects', ()) or ())
     except Exception:
         sel_set = set()
-    solo_list = HS.solo_groups()
-    solo_on = bool(solo_list)
 
-    # ---- 顶部 Solo 状态提示条（累加独显时可一键全部取消）
-    if solo_on:
-        row = layout.row(align=True)
-        row.alert = True
-        row.label(text=f'独显中：{len(solo_list)} 个集合', icon='SOLO_ON')
-        _op(row, 'curve_hair.group_clear_solo', text='全部取消', icon='X')
-
-    # ---- 视图模式（v0.57.0：全部 → 全部隐藏；独立网格在两种模式都显示）
-    box = layout.box()
-    box.label(text='视图', icon='RESTRICT_VIEW_OFF')
-    row = box.row(align=True)
-    cur = HS.current_view_mode()
-    for k, lab, _d in HS.VIEW_MODES:
-        op = _op(row, 'curve_hair.view_mode', text=lab, depress=(cur == k))
-        if op is not None:
-            op.mode = k
-
-    # ---- 分组着色开关（v0.65.2：以前是个只有图标的按钮，用户找不到）
-    tint_on = HS.color_tint_enabled()
-    r = box.row(align=True)
-    _op(r, 'curve_hair.color_tint_toggle',
-        text='分组着色：开' if tint_on else '分组着色：关',
-        icon='CHECKBOX_HLT' if tint_on else 'CHECKBOX_DEHLT',
-        depress=tint_on)
-
-    # ---- 工具条（全部走 _op 判空：算子未注册时不崩面板）
-    row = layout.row(align=True)
-    _op(row, 'curve_hair.create_initial_hair', text='初始化样条',
-        icon='CURVE_DATA')
-    _op(row, 'curve_hair.group_add', text='新建集合', icon='ADD')
-    _op(row, 'curve_hair.move_to_profiles', text='', icon='MOD_CURVE')
-    _op(row, 'curve_hair.bake_all_curves', text='', icon='MOD_MESHDEFORM')
-    # v0.52.0：去掉「收纳选中」按钮 —— 收纳统一走组行的收纳图标
-    # （选中对象后点目标分组行右侧的 IMPORT 图标）
-
-    # 还没有默认分组时，提供一个一键初始化入口
-    if HS.missing_default_groups():
-        row2 = layout.row(align=True)
-        _op(row2, 'curve_hair.groups_init', text='初始化角色集合',
-            icon='PRESET')
-
-    # ---- 过滤
-    r = layout.row(align=True)
-    r.prop(sc, FILTER_KEY, text='', icon='VIEWZOOM')
-
-    # ---- 头发细分 / 着色（只作用于头发集合）
-    draw_mesh_tools(layout, context)
-
-    # ---- 多层分组树：先把 iter_group_tree() 的扁平 DFS 组织成父子表
-    items = HS.iter_group_tree()
-    groups = [it['col'] for it in items]
-    by_name = {it['name']: it for it in items}
+    names = {it['name'] for it in items}
     children = {}
     for it in items:
         parent = it.get('parent')
         pname = (parent.get(HS.GROUP_TAG)
                  if parent is not None and parent.get(HS.GROUP_TAG)
                  else '')
-        children.setdefault(pname or '', []).append(it)
+        # 父节点不在本面板的树里（例如跨面板）就当根节点画
+        key = pname if pname in names else ''
+        children.setdefault(key, []).append(it)
     objs_by_name = {
         it['name']: sorted(it['col'].objects,
                            key=lambda o: (HS.object_type(o) or '', o.name))
@@ -1031,54 +1072,152 @@ def draw_outliner(layout, context):
     for top in children.get('', ()):
         draw_node(top)
 
-    if not groups:
-        layout.label(text='还没有集合，点「新建集合」或「初始化角色集合」开始',
-                     icon='INFO')
+    if not items:
+        layout.label(text=empty_text, icon='INFO')
     elif flt and drawn[0] == 0:
         layout.label(text='没有匹配的集合或对象', icon='INFO')
+    return drawn[0]
 
-    # ---- 轮廓集合（统一一个，永不显示）
+
+def draw_character_outliner(layout, context, solo_bar=True):
+    """角色集合面板：只画 body / head / cloth / item / 骨骼等角色集合。"""
+    sc = context.scene
+    flt = sc.get(FILTER_KEY, '')
+    solo_on = HS.any_solo_active()
+
+    # ---- 顶部工具条：新建角色集合 + 分组着色开关
+    row = layout.row(align=True)
+    _op(row, 'curve_hair.group_add', text='+ 新建', icon='ADD')
+    tint_on = HS.color_tint_enabled()
+    _op(row, 'curve_hair.color_tint_toggle',
+        text='着色：开' if tint_on else '着色：关',
+        icon='CHECKBOX_HLT' if tint_on else 'CHECKBOX_DEHLT',
+        depress=tint_on)
+
+    # ---- 缺默认角色分组时给一个一键初始化入口
+    if HS.missing_character_groups():
+        r = layout.row(align=True)
+        _op(r, 'curve_hair.groups_init_character', text='初始化角色集合',
+            icon='PRESET')
+
+    # ---- 搜索框
+    r = layout.row(align=True)
+    r.prop(sc, FILTER_KEY, text='', icon='VIEWZOOM')
+
+    # ---- Solo 状态条
+    if solo_bar:
+        _draw_solo_bar(layout, context)
+
+    # ---- 角色集合树
+    _draw_group_tree(layout, context, HS.iter_character_group_tree(), flt,
+                     solo_on, '点『初始化角色集合』创建默认分组')
+
+
+def draw_hair_outliner(layout, context, solo_bar=True):
+    """头发管理面板：视图模式 + 头发工具条 + 头发集合树 + 轮廓入口。"""
+    sc = context.scene
+    flt = sc.get(FILTER_KEY, '')
+    solo_on = HS.any_solo_active()
+
+    # ---- 视图切换（单行紧凑）
+    row = layout.row(align=True)
+    cur = HS.current_view_mode()
+    for k, lab, _d in HS.VIEW_MODES:
+        op = _op(row, 'curve_hair.view_mode', text=lab, depress=(cur == k))
+        if op is not None:
+            op.mode = k
+
+    # ---- 头发工具条（全部带中文文字，不再有无文字神秘图标）
+    row = layout.row(align=True)
+    _op(row, 'curve_hair.create_initial_hair', text='+ 样条',
+        icon='CURVE_DATA')
+    _op(row, 'curve_hair.bake_all_curves', text='批量烘焙',
+        icon='MOD_MESHDEFORM')
+    hair_root = HS.hair_root_collection()
+    op = _op(row, 'curve_hair.group_add', text='+ 组', icon='ADD')
+    if op is not None:
+        if hair_root is not None:
+            op.parent = (hair_root.get(HS.GROUP_TAG)
+                         or HS.short_name(hair_root))
+        else:
+            op.role = 'hair'
+
+    # ---- 缺头发默认分组时给一个一键初始化入口
+    if HS.missing_hair_groups():
+        r = layout.row(align=True)
+        _op(r, 'curve_hair.groups_init_hair', text='初始化头发集合',
+            icon='PRESET')
+
+    # ---- Solo 状态条
+    if solo_bar:
+        _draw_solo_bar(layout, context)
+
+    # ---- 头发集合树（hair 总组及其任意后代；旧文件平铺 hair_* 也在这里）
+    _draw_group_tree(layout, context, HS.iter_hair_group_tree(), flt,
+                     solo_on, '点『初始化头发集合』创建头发分组')
+
+    # ---- 底部轮廓集合入口（紧凑一行）
     pc = HS.profiles_collection(create=False)
-    if pc is not None and len(pc.objects):
-        layout.separator()
-        row = layout.row(align=True)
-        row.label(text=f'{HS.PROFILES_COLL_NAME}（永不显示）', icon='MOD_CURVE')
-        row.label(text=f'{len(pc.objects)} 个')
+    n_prof = len(pc.objects) if pc is not None else 0
+    row = layout.row(align=True)
+    row.label(text=f'{HS.PROFILES_COLL_NAME} ({n_prof})', icon='MOD_CURVE')
+    _op(row, 'curve_hair.move_to_profiles', text='移入轮廓', icon='MOD_CURVE')
 
-    # ---- 底部统计
+
+def draw_outliner(layout, context):
+    """兼容旧调用的合并大纲（弹窗 / 旧测试用）。
+
+    两个独立面板的内容都画一遍，细分与着色区跟随其后。
+    """
+    _draw_solo_bar(layout, context)
+    draw_character_outliner(layout, context, solo_bar=False)
     layout.separator()
-    n_curve = n_mesh = n_alone = 0
-    for g in groups:
-        for ob in g.objects:
-            t = HS.object_type(ob)
-            if t == HS.T_CURVE:
-                n_curve += 1
-            elif t == HS.T_MESH:
-                n_mesh += 1
-                if HS.is_standalone_mesh(ob):
-                    n_alone += 1
-    f = layout.row()
-    f.active = False
-    txt = f'{len(groups)} 个分组 · {n_curve} 条曲线 · {n_mesh} 个网格'
-    if n_alone:
-        txt += f'（独立 {n_alone}）'
-    f.label(text=txt)
+    draw_hair_outliner(layout, context, solo_bar=False)
+    layout.separator()
+    draw_mesh_tools(layout, context)
 
 
 # ---------------------------------------------------------------- 面板
 
 class CH_PT_sets(bpy.types.Panel):
-    """角色集合大纲（N 面板常驻）"""
+    """角色集合（N 面板常驻）：只管 body / head / cloth / item / 骨骼等"""
     bl_idname = 'CH_PT_sets'
     bl_label = '角色集合'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = '角色工具'
-    # v0.60.0：排到「轮廓 Shape」下面、且保持顺序稳定
+    # v0.70.1：「轮廓 Shape」(-2) 之后、「头发管理」(0) 之前
+    bl_order = -1
+
+    def draw(self, context):
+        draw_character_outliner(self.layout, context)
+
+
+class CH_PT_hair_sets(bpy.types.Panel):
+    """头发管理（N 面板常驻）：视图模式 + 头发工具条 + 头发集合树"""
+    bl_idname = 'CH_PT_hair_sets'
+    bl_label = '头发管理'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = '角色工具'
     bl_order = 0
 
     def draw(self, context):
-        draw_outliner(self.layout, context)
+        draw_hair_outliner(self.layout, context)
+
+
+class CH_PT_hair_mesh_tools(bpy.types.Panel):
+    """细分与着色（头发管理的可折叠子面板）"""
+    bl_idname = 'CH_PT_hair_mesh_tools'
+    bl_label = '细分与着色'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = '角色工具'
+    bl_parent_id = 'CH_PT_hair_sets'
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        draw_mesh_tools(self.layout, context)
 
 
 class CH_OT_outliner_popup(bpy.types.Operator):
@@ -1104,6 +1243,8 @@ class CH_OT_outliner_popup(bpy.types.Operator):
 classes = (
     CH_OT_group_add,
     CH_OT_groups_init,
+    CH_OT_groups_init_character,
+    CH_OT_groups_init_hair,
     CH_OT_group_remove,
     CH_OT_group_rename,
     CH_OT_group_toggle_visible,
@@ -1121,6 +1262,8 @@ classes = (
     CH_OT_object_toggle_visible,
     CH_OT_outliner_popup,
     CH_PT_sets,
+    CH_PT_hair_sets,
+    CH_PT_hair_mesh_tools,
 )
 
 

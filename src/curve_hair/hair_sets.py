@@ -401,6 +401,11 @@ DEFAULT_TREE = (
                       'hair_detail', 'hair_inside')),
 )
 
+# v0.70.1：角色集合与头发集合的默认名拆开维护（UI 双面板各管各的）
+CHARACTER_DEFAULT_GROUPS = ('body', 'head', 'cloth', 'item', '骨骼')
+HAIR_DEFAULT_GROUPS = ('hair', 'hair_front', 'hair_side', 'hair_back',
+                       'hair_detail', 'hair_inside')
+
 # 全部默认短名（顶层 6 个 + 头发子组 5 个）
 DEFAULT_GROUPS = tuple(
     [name for name, _role, _kids in DEFAULT_TREE]
@@ -478,6 +483,76 @@ def init_default_groups():
             walk(kids, col)
 
     walk(DEFAULT_TREE, root_collection(create=True))
+    return made, existed
+
+
+def missing_character_groups():
+    """还没创建的角色默认分组（body/head/cloth/item/骨骼）。"""
+    have = set(group_names())
+    return [g for g in CHARACTER_DEFAULT_GROUPS if g not in have]
+
+
+def missing_hair_groups():
+    """还没创建的头发默认分组（hair 总组 + 5 个子组）。"""
+    have = set(group_names())
+    return [g for g in HAIR_DEFAULT_GROUPS if g not in have]
+
+
+def init_character_groups():
+    """只创建角色默认分组（含 HC_Root），绝不动头发分组。
+
+    返回 (新建列表, 已存在列表)，顺序同 CHARACTER_DEFAULT_GROUPS。
+    """
+    made = []
+    existed = []
+    char_root_empty(create=True)
+    root = root_collection(create=True)
+    if root is None:
+        return made, existed
+    for name in CHARACTER_DEFAULT_GROUPS:
+        col = find_group_coll(name)
+        if col is not None:
+            existed.append(name)
+            continue
+        col = ensure_group(name, parent=root)
+        if col is None:
+            continue
+        made.append(name)
+    return made, existed
+
+
+def init_hair_groups():
+    """只创建头发默认分组（hair 总组 + 5 个子组），绝不动角色分组。
+
+    返回 (新建列表, 已存在列表)，顺序同 HAIR_DEFAULT_GROUPS。
+    """
+    made = []
+    existed = []
+    root = root_collection(create=True)
+    if root is None:
+        return made, existed
+
+    hair = find_group_coll('hair')
+    if hair is not None:
+        existed.append('hair')
+        # 头发总组必须带职能标记，否则面板会把整棵子树当成角色集合
+        if hair.get(GROUP_ROLE) != 'hair':
+            hair[GROUP_ROLE] = 'hair'
+    else:
+        hair = ensure_group('hair', parent=root, role='hair')
+        if hair is None:
+            return made, existed
+        made.append('hair')
+
+    for name in HAIR_DEFAULT_GROUPS[1:]:
+        col = find_group_coll(name)
+        if col is not None:
+            existed.append(name)
+            continue
+        col = ensure_group(name, parent=hair)
+        if col is None:
+            continue
+        made.append(name)
     return made, existed
 
 
@@ -596,16 +671,39 @@ def hair_root_collection():
     return None
 
 
+def _is_hair_group_name(col):
+    """短名是否具有头发分组特征（hair / hair_*）。"""
+    short = col.get(GROUP_TAG) or short_name(col)
+    return short == 'hair' or short.startswith('hair_')
+
+
 def is_hair_group(col_or_name):
-    """该分组是否为头发总组或它的任意后代子分组。"""
+    """该分组是否为头发总组或它的任意后代子分组。
+
+    v0.70.1：兼容旧文件里【平铺】的 hair_front / hair_side 等分组 ——
+    没有 `HC_hair` 总组时，短名等于 hair 或以 hair_ 开头的分组也算头发组。
+    另外，即使后来补建了 hair 总组，旧文件里仍平铺在角色根下的
+    hair_* 分组也保持头发归属，绝不在两个面板之间来回跳。
+    """
     col = (col_or_name if hasattr(col_or_name, 'children')
            else get_group(col_or_name))
     if col is None:
         return False
     if col.get(GROUP_ROLE) == 'hair':
         return True
-    return any(a.get(GROUP_ROLE) == 'hair'
-               for a in ancestor_group_colls(col))
+    if any(a.get(GROUP_ROLE) == 'hair'
+           for a in ancestor_group_colls(col)):
+        return True
+    if not _is_hair_group_name(col):
+        return False
+    # 没有头发总组：旧文件平铺的 hair / hair_* 直接归入头发面板
+    if hair_root_collection() is None:
+        return True
+    # 有头发总组但旧分组还平铺在根集合下（子树外）时也保持稳定归属
+    try:
+        return parent_group_of_coll(col) is None
+    except Exception:
+        return False
 
 
 def hair_group_collections():
@@ -614,6 +712,41 @@ def hair_group_collections():
     if hair is None:
         return []
     return [hair] + descendant_group_colls(hair)
+
+
+def iter_character_group_tree():
+    """角色集合树（排除头发分组及其全部后代）。
+
+    返回结构与 iter_group_tree() 完全一致：[{'col','name','depth','parent'}, ...]，
+    保持原树形顺序与深度。body / head / cloth / item / 骨骼 以及用户新建的
+    角色子集合都会出现，hair 子树绝不混进来。
+    """
+    out = []
+    for ent in iter_group_tree():
+        if is_hair_group(ent['col']):
+            continue
+        out.append(dict(ent))
+    return out
+
+
+def iter_hair_group_tree():
+    """头发集合树（只含头发分组及其后代）。
+
+    最顶层头发节点的 depth 归一化为 0，避免面板里出现无意义的左侧缩进。
+    旧文件里平铺的 hair_front / hair_side 等也会出现在这里。
+    """
+    out = []
+    for ent in iter_group_tree():
+        if not is_hair_group(ent['col']):
+            continue
+        out.append(dict(ent))
+    if not out:
+        return out
+    top = min(ent['depth'] for ent in out)
+    if top:
+        for ent in out:
+            ent['depth'] = max(0, ent['depth'] - top)
+    return out
 
 
 def _in_collection(ob, col):
