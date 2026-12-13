@@ -34,8 +34,8 @@
         ( 0.008042, -0.004730)
         ( 0.019531,  0.004730)
 
-按用户选择（v0.64.0）：
-  · 新曲线建到【根集合 HC 头发】，需要时用户自己收纳进分组
+按用户选择（v0.64.0 / v0.70.0）：
+  · 已有 hair 总组时新曲线直接进 HC_hair；否则建到角色根集合
   · 轮廓【每次新建独立的一份】（多条曲线各自独享，改形状互不影响）
   · 命名 hair_001 / hair_002 …；轮廓 profile_001 / profile_002 …
 """
@@ -270,8 +270,11 @@ def create_initial_hair():
 
     root = HS.root_collection(create=True)
     if root is None:
-        raise RuntimeError('无法创建根集合「HC 头发」')
+        raise RuntimeError('无法创建角色根集合「HC 角色」')
     pcol = HS.profiles_collection(create=True)
+    # v0.70.0：已有头发总组时直接建到 HC_hair 下（并打归属标记），
+    # 否则沿用旧行为建到角色根集合。
+    hair_col = HS.hair_root_collection()
 
     hair_name = next_named('hair')
     prof_name = next_named('profile')
@@ -282,7 +285,7 @@ def create_initial_hair():
         prof = _make_profile(prof_name)
         hair = _make_hair(hair_name)
 
-        # 轮廓进「HC 轮廓」集合（永不显示），曲线进根集合
+        # 轮廓进「HC 轮廓」集合（永不显示）
         for c in list(prof.users_collection):
             c.objects.unlink(prof)
         if pcol is not None:
@@ -290,12 +293,19 @@ def create_initial_hair():
         else:
             root.objects.link(prof)
 
+        # 曲线进头发总组（存在时）或根集合
         for c in list(hair.users_collection):
             c.objects.unlink(hair)
-        root.objects.link(hair)
+        if hair_col is not None:
+            hair_col.objects.link(hair)
+        else:
+            root.objects.link(hair)
 
         # 标记 + 显隐
         HS.tag_object(hair, HS.T_CURVE)
+        if hair_col is not None:
+            hair[HS.GROUP_OF] = (hair_col.get(HS.GROUP_TAG)
+                                 or HS.short_name(hair_col))
         prof.hide_viewport = True
         prof.hide_render = True
         # 曲线：让用户立刻能看见并编辑（不受当前视图模式影响）
@@ -320,6 +330,12 @@ def create_initial_hair():
 
         _sync_new_curve_color(hair)
 
+        # v0.70.0：场景已有 HC_Root 时自动挂入（轮廓绝不挂）
+        try:
+            HS.attach_to_char_root(hair, create_root=False)
+        except Exception:
+            pass
+
         # 登记，避免被 adopt_new_objects 误处理
         try:
             HS._remember(hair, prof)
@@ -342,7 +358,8 @@ def create_initial_hair():
         raise
 
     return {'hair': hair, 'profile': prof,
-            'group': HS.short_name(root)}
+            'group': HS.short_name(hair_col) if hair_col is not None
+            else HS.short_name(root)}
 
 
 # ---------------------------------------------------------------- 算子
@@ -353,7 +370,7 @@ class CH_OT_create_initial_hair(bpy.types.Operator):
     bl_label = '初始化样条'
     bl_description = ('一键创建可直接编辑的发型曲线：4 点 NURBS 样条 + '
                       '独立的 4 点闭合轮廓 + Curve to Tube 修改器。'
-                      '曲线建到「HC 头发」根集合，轮廓进「HC 轮廓」')
+                      '已有 hair 总组时曲线进 HC_hair，轮廓进「HC 轮廓」')
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):

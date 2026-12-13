@@ -32,7 +32,7 @@ def _root_plugin_objects():
     if root is None:
         return
     for ob in root.objects:
-        if HS.is_snapshot(ob):
+        if HS.is_snapshot(ob) or HS.is_char_root(ob):
             continue
         if HS.object_type(ob) == HS.T_PROFILE:
             continue
@@ -42,11 +42,23 @@ def _root_plugin_objects():
         yield ob
 
 
+def _scan_group_collections():
+    """细分/着色只扫头发子树；还没有 hair 总组时兼容旧的平铺分组。"""
+    cols = HS.hair_group_collections()
+    if cols:
+        return cols
+    return HS.group_collections()
+
+
 def managed_meshes():
-    """插件管理的全部网格对象（分组集合内 + 根集合未分组的、非轮廓）。"""
+    """插件管理的头发网格（头发子树 + 根集合未分组头发对象）。
+
+    v0.70.0：严格排除 body / head / cloth / item / 骨骼 等非头发集合，
+    避免一键细分或平滑误伤角色身体、头部、衣服、道具。
+    """
     out = []
     seen = set()
-    for g in HS.group_collections():
+    for g in _scan_group_collections():
         for ob in g.objects:
             if HS.is_snapshot(ob):
                 continue
@@ -69,15 +81,16 @@ def managed_meshes():
 
 
 def managed_curves():
-    """插件管理的全部发型曲线（分组集合内 + 根集合未分组的、非轮廓）。
+    """插件管理的发型曲线（头发子树 + 根集合未分组的、非轮廓）。
 
     v0.61.0：曲线也能加细分修改器（实测有效 —— 普通曲线 13→71 顶点、
     带倒角 288→4512、C&T 之后 39→602）。视图模式切到「只看曲线」时，
     0/1/2/3 档管的就是这些曲线的细分。
+    v0.70.0：只扫头发集合子树，非头发分组里的曲线（如衣服背带）不碰。
     """
     out = []
     seen = set()
-    for g in HS.group_collections():
+    for g in _scan_group_collections():
         for ob in g.objects:
             if HS.is_snapshot(ob):
                 continue

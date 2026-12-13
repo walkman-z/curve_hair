@@ -90,6 +90,11 @@ def toggle_expanded(group_name):
     sc[key] = not bool(sc.get(key, True))
 
 
+def set_expanded(group_name, expanded):
+    """显式设置展开状态（v0.70.0：新建子集合后自动展开父分组）。"""
+    bpy.context.scene[EXPAND_PREFIX + group_name] = bool(expanded)
+
+
 def _matches_filter(text, flt):
     return not flt or flt.lower() in text.lower()
 
@@ -97,12 +102,13 @@ def _matches_filter(text, flt):
 # ---------------------------------------------------------------- 算子
 
 class CH_OT_group_add(bpy.types.Operator):
-    """新建发型分组"""
+    """新建角色集合（可指定父分组，创建子集合）"""
     bl_idname = 'curve_hair.group_add'
-    bl_label = '新建分组'
+    bl_label = '新建集合'
     bl_options = {'REGISTER', 'UNDO'}
 
     name: bpy.props.StringProperty(name='名称', default='新分组')
+    parent: bpy.props.StringProperty(default='')
 
     def invoke(self, context, event):
         # 默认名自动递增，避免重复点「新建分组」时静默复用同名集合
@@ -124,19 +130,34 @@ class CH_OT_group_add(bpy.types.Operator):
         if name == HS.PROFILES_COLL_NAME or name.startswith(HS.GROUP_PREFIX):
             self.report({'WARNING'}, f'「{name}」是保留名（分组前缀为 {HS.GROUP_PREFIX}）')
             return {'CANCELLED'}
-        col = HS.ensure_group(name)
-        if col is None:
-            return {'CANCELLED'}
-        HS.set_group_visible(name, True)
-        self.report({'INFO'}, f'已创建分组「{name}」')
+        parent = (self.parent or '').strip()
+        if parent:
+            if HS.get_group(parent) is None:
+                self.report({'WARNING'}, f'父集合「{parent}」不存在')
+                return {'CANCELLED'}
+            col = HS.ensure_group(name, parent=parent)
+            if col is None:
+                return {'CANCELLED'}
+            HS.set_group_visible(name, True)
+            set_expanded(parent, True)
+            self.report({'INFO'}, f'已在「{parent}」下新建子集合「{name}」')
+        else:
+            col = HS.ensure_group(name)
+            if col is None:
+                return {'CANCELLED'}
+            HS.set_group_visible(name, True)
+            self.report({'INFO'}, f'已创建集合「{name}」')
+        _redraw_all()
         return {'FINISHED'}
 
 
 class CH_OT_groups_init(bpy.types.Operator):
-    """初始化默认分组（hair_front / hair_side / hair_back / hair_detail / hair_inside）"""
+    """初始化角色集合树（body / head / cloth / item / 骨骼 / hair 及头发子组）"""
     bl_idname = 'curve_hair.groups_init'
-    bl_label = '初始化分组'
-    bl_description = ('一键创建常用的五个分组：前发 / 侧发 / 后发 / 细节 / 内层。'
+    bl_label = '初始化角色集合'
+    bl_description = ('一键创建角色根空物体 HC_Root 与角色集合树：'
+                      'body / head / cloth / item / 骨骼 / hair'
+                      '（hair 下含前发 / 侧发 / 后发 / 细节 / 内层 五个子组）。'
                       '只创建还不存在的，已有的不动')
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -270,6 +291,172 @@ class CH_OT_group_toggle_expand(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class CH_OT_group_toggle_solo(bpy.types.Operator):
+    """切换分组的五角星 Solo（累加：不会自动关闭其它组）"""
+    bl_idname = 'curve_hair.group_toggle_solo'
+    bl_label = '独显集合'
+
+    group: bpy.props.StringProperty(default='')
+
+    def execute(self, context):
+        if not self.group:
+            return {'CANCELLED'}
+        HS.set_group_solo(self.group, not HS.group_solo(self.group))
+        _redraw_all()
+        return {'FINISHED'}
+
+
+class CH_OT_group_clear_solo(bpy.types.Operator):
+    """清除所有分组的 Solo，恢复各组原本的眼睛开关"""
+    bl_idname = 'curve_hair.group_clear_solo'
+    bl_label = '取消全部独显'
+
+    def execute(self, context):
+        HS.clear_all_solo()
+        _redraw_all()
+        return {'FINISHED'}
+
+
+def _group_subtree_objects(col):
+    """分组自身及所有后代子分组里的对象（去重、按类型/名字排序）。"""
+    if col is None:
+        return []
+    colls = [col] + HS.descendant_group_colls(col)
+    seen = set()
+    out = []
+    for c in colls:
+        for ob in c.objects:
+            try:
+                pid = ob.as_pointer()
+            except Exception:
+                pid = id(ob)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            out.append(ob)
+    out.sort(key=lambda o: (HS.object_type(o) or '', o.name))
+    return out
+
+
+class CH_OT_group_select_objects(bpy.types.Operator):
+    """一键选中分组（含后代子组）里的可见对象；再点一次取消选中"""
+    bl_idname = 'curve_hair.group_select_objects'
+    bl_label = '选中集合对象'
+
+    group: bpy.props.StringProperty(default='')
+
+    def execute(self, context):
+        col = HS.get_group(self.group) if self.group else None
+        if col is None:
+            return {'CANCELLED'}
+        vl = context.view_layer
+        try:
+            view_names = set(vl.objects.keys())
+        except Exception:
+            view_names = set()
+
+        targets = []
+        for ob in _group_subtree_objects(col):
+            if HS.is_snapshot(ob) or HS.is_char_root(ob):
+                continue
+            if HS.object_type(ob) == HS.T_PROFILE:
+                continue
+            # 不在视图层 / 被隐藏的对象安全跳过（不崩、不改选区）
+            try:
+                if ob.name not in view_names:
+                    continue
+                if ob.hide_viewport or ob.hide_get():
+                    continue
+            except Exception:
+                continue
+            targets.append(ob)
+
+        if not targets:
+            self.report({'WARNING'}, f'集合「{self.group}」里没有可选中的可见对象')
+            return {'CANCELLED'}
+
+        if context.mode != 'OBJECT':
+            try:
+                bpy.ops.object.mode_set(mode='OBJECT')
+            except Exception:
+                pass
+
+        # 已全部选中 → 取消选中
+        all_selected = True
+        for ob in targets:
+            try:
+                if not ob.select_get():
+                    all_selected = False
+                    break
+            except Exception:
+                all_selected = False
+                break
+
+        if all_selected:
+            for ob in targets:
+                try:
+                    ob.select_set(False)
+                except Exception:
+                    pass
+            self.report({'INFO'}, f'已取消选中「{self.group}」的 {len(targets)} 个对象')
+        else:
+            for ob in targets:
+                try:
+                    ob.select_set(True)
+                except Exception:
+                    pass
+            try:
+                vl.objects.active = targets[0]
+            except Exception:
+                pass
+            self.report({'INFO'}, f'已选中「{self.group}」的 {len(targets)} 个对象')
+        _redraw_all()
+        return {'FINISHED'}
+
+
+class CH_OT_group_actions_menu(bpy.types.Operator):
+    """集合行的「更多」菜单：新建子集合 / 改色 / 重命名 / 删除"""
+    bl_idname = 'curve_hair.group_actions_menu'
+    bl_label = '集合操作'
+
+    group: bpy.props.StringProperty(default='')
+
+    def invoke(self, context, event):
+        g = (self.group or '').strip()
+        if not g or HS.get_group(g) is None:
+            return {'CANCELLED'}
+        try:
+            color = HS.group_color(g)
+        except Exception:
+            color = HS.DEFAULT_GROUP_COLOR
+
+        def draw_menu(popup, _context):
+            # Blender popup_menu 传入的是 UIPopupMenu，控件必须画在 popup.layout 上
+            ml = getattr(popup, 'layout', popup)
+            # 全部走 _op() 判空：热重载缺算子时菜单也不能崩
+            op = _op(ml, 'curve_hair.group_add',
+                     text='新建子集合', icon='ADD')
+            if op is not None:
+                op.parent = g
+            op = _op(ml, 'curve_hair.group_color',
+                     text='修改颜色', icon='COLOR')
+            if op is not None:
+                op.group = g
+                op.color = color
+            op = _op(ml, 'curve_hair.group_rename',
+                     text='重命名', icon='GREASEPENCIL')
+            if op is not None:
+                op.group = g
+            op = _op(ml, 'curve_hair.group_remove',
+                     text='删除集合（保留对象）', icon='TRASH')
+            if op is not None:
+                op.group = g
+
+        context.window_manager.popup_menu(
+            draw_menu, title=f'集合：{g}', icon='OUTLINER_COLLECTION')
+        return {'FINISHED'}
+
+
 class CH_OT_group_color(bpy.types.Operator):
     """设置分组颜色（会自动开启「分组着色」并切到实体/物体着色）"""
     bl_idname = 'curve_hair.group_color'
@@ -335,7 +522,7 @@ class CH_OT_move_to_group(bpy.types.Operator):
         if not self.group:
             return {'CANCELLED'}
         objs = [o for o in context.selected_objects
-                if o.type in {'CURVE', 'MESH'}]
+                if o.type in {'CURVE', 'MESH', 'ARMATURE'}]
         if not objs:
             self.report({'WARNING'}, '先选中要收纳的曲线或网格')
             return {'CANCELLED'}
@@ -418,75 +605,123 @@ class CH_OT_view_mode(bpy.types.Operator):
 
 # ---------------------------------------------------------------- 绘制
 
-def _draw_group_row(layout, context, col):
-    """一个分组行：箭头 | 眼睛 | 色板 | 名字 | 移动到此组 | 删除
+def _draw_group_row(layout, context, col, depth=0, grp_objs=(),
+                    active_ob=None, sel_set=(), solo_on=False):
+    """一个分组行（多层树）：缩进 | 箭头 | 眼睛 | 五角星 | 选中指示 | 名字 | 收纳 | 更多
 
-    过滤判定放在调用方（draw_outliner）：分组名或组内对象名任一匹配都要
-    显示这一行，所以这里不能提前 return。
+    控件数量严格受控，避免把窄 N 面板挤爆；低频操作（改色 / 新建子集合 /
+    重命名 / 删除）全部收进行尾「更多」弹出菜单。
     """
     name = col.get(HS.GROUP_TAG) or HS.short_name(col)   # 短名（不含前缀）
 
     row = layout.row(align=True)
-    # 展开箭头
-    exp = is_expanded(name)
-    op = _op(row, 'curve_hair.group_toggle_expand', text='',
-             icon='DISCLOSURE_TRI_DOWN' if exp else 'DISCLOSURE_TRI_RIGHT',
-             emboss=False)
-    if op is not None:
-        op.group = name
+    # 1) 树形缩进（每层一个空白图标，保持列对齐）
+    for _ in range(depth):
+        row.label(text='', icon='BLANK1')
 
-    # 眼睛
+    has_kids = (bool(col.objects)
+                or any(c.get(HS.GROUP_TAG) for c in col.children))
+
+    # 2) 展开箭头（没有子项时用空白占位）
+    if has_kids:
+        exp = is_expanded(name)
+        op = _op(row, 'curve_hair.group_toggle_expand', text='',
+                 icon=('DISCLOSURE_TRI_DOWN' if exp
+                       else 'DISCLOSURE_TRI_RIGHT'),
+                 emboss=False)
+        if op is not None:
+            op.group = name
+    else:
+        row.label(text='', icon='BLANK1')
+
+    # 3) 眼睛（Solo 生效时，非独显组弱化显示，让用户一眼看出被谁压住）
     vis = HS.group_visible(name)
-    op = _op(row, 'curve_hair.group_toggle_visible', text='',
+    eff = HS.group_effective_visible(name)
+    eye = row.row(align=True)
+    eye.active = not (solo_on and not eff)
+    op = _op(eye, 'curve_hair.group_toggle_visible', text='',
              icon='HIDE_OFF' if vis else 'HIDE_ON', emboss=False)
     if op is not None:
         op.group = name
 
-    # 色板（改颜色会自动开启「分组着色」并切到实体/物体着色）
-    color = HS.group_color(name)
-    op = _op(row, 'curve_hair.group_color', text='', icon='COLOR')
+    # 4) 五角星 Solo（累加语义，参考 rig_creator）
+    is_solo = HS.group_solo(name)
+    op = _op(row, 'curve_hair.group_toggle_solo', text='',
+             icon='SOLO_ON' if is_solo else 'SOLO_OFF',
+             emboss=is_solo, depress=is_solo)
     if op is not None:
         op.group = name
-        op.color = color
 
-    # 名字（双击重命名走右键菜单里的入口）
+    # 5) 选中指示 & 一键选组（三态：本组活动 / 部分选中 / 未命中）
+    grp = set(grp_objs)
+    has_active = active_ob is not None and active_ob in grp
+    hit_cnt = sum(1 for ob in sel_set if ob in grp)
+    all_here = bool(sel_set) and all(ob in grp for ob in sel_set)
+    if has_active or all_here:
+        ind_icon = 'RESTRICT_SELECT_OFF'
+        ind_depress = True
+    elif hit_cnt > 0:
+        ind_icon = 'INDIRECT_ONLY_ON'
+        ind_depress = False
+    else:
+        ind_icon = 'RESTRICT_SELECT_ON'
+        ind_depress = False
+    op = _op(row, 'curve_hair.group_select_objects', text='',
+             icon=ind_icon, emboss=ind_depress, depress=ind_depress)
+    if op is not None:
+        op.group = name
+
+    # 6) 名字：活动对象在本组（含子组）时用醒目集合色图标，折叠也一眼定位
     sub = row.row(align=True)
     sub.alignment = 'LEFT'
-    sub.active = vis
-    sub.label(text=name, icon='OUTLINER_COLLECTION')
+    sub.active = eff
+    sub.label(text=name,
+              icon='COLLECTION_COLOR_04' if has_active
+              else 'OUTLINER_COLLECTION')
 
-    # 移动到此组
+    # 7) 收纳到此组
     op = _op(row, 'curve_hair.move_to_group', text='', icon='IMPORT')
     if op is not None:
         op.group = name
-    # 删除
-    op = _op(row, 'curve_hair.group_remove', text='', icon='X')
+
+    # 8) 行尾「更多」菜单（不再把色板/删除塞在行内挤宽度）
+    op = _op(row, 'curve_hair.group_actions_menu', text='',
+             icon='DOWNARROW_HLT', emboss=False)
     if op is not None:
         op.group = name
     return True
 
 
-def _draw_object_row(layout, context, ob, group_name):
-    """组内对象行：类型图标 + 名字 + 眼睛。
+def _draw_object_row(layout, context, ob, group_name, depth=1,
+                     active_ob=None, sel_set=()):
+    """组内对象行：缩进 + 类型图标 + 名字 + 眼睛。
 
     v0.56.0：用户按 H 的结果会被 capture_user_hide 并入 hc_obj_hidden，
     所以眼睛图标直接反映 desired_visible() 即可 —— H 和对象行眼睛
     现在是同一个开关，不会再出现「视口里看不见但眼睛显示可见」。
+    v0.70.0：活动/选中对象高亮，骨架使用 ARMATURE_DATA 图标。
     """
     row = layout.row(align=True)
-    row.label(text='', icon='BLANK1')       # 缩进
+    for _ in range(max(0, depth)):
+        row.label(text='', icon='BLANK1')       # 缩进
     kind = HS.object_type(ob)
-    icon = {'curve': 'CURVE_DATA', 'mesh': 'MESH_DATA',
-            'profile': 'MOD_CURVE'}.get(kind, 'OBJECT_DATA')
+    icon = {
+        'curve': 'CURVE_DATA',
+        'mesh': 'MESH_DATA',
+        'ind_mesh': 'MESH_DATA',
+        'armature': 'ARMATURE_DATA',
+        'profile': 'MOD_CURVE',
+    }.get(kind, 'OBJECT_DATA')
 
     # 刚采纳的对象强制可见：眼睛必须显示「睁开」，否则一点就消失
     want = HS.eye_visible(ob, group_name)   # 插件开关判定（含 H 捕获）
+    selected = ob is active_ob or ob in sel_set
 
     sub = row.row(align=True)
     sub.alignment = 'LEFT'
     sub.active = want
     op = _op(sub, 'curve_hair.select_object', text=ob.name, icon=icon,
-             emboss=False)
+             emboss=selected, depress=selected)
     if op is not None:
         op.name = ob.name
 
@@ -592,7 +827,9 @@ def draw_mesh_tools(layout, context):
 
     box = layout.box()
     row = box.row(align=True)
-    row.label(text=f'{kind_label}管理（{len(targets)} 个）', icon=kind_icon)
+    # 明确提示只影响头发集合（body 等其它集合不参与）
+    row.label(text=f'头发细分 / 着色 · {kind_label}管理（{len(targets)} 个）',
+              icon=kind_icon)
     if not targets:
         col = box.column(align=True)
         col.active = False
@@ -646,9 +883,25 @@ def draw_mesh_tools(layout, context):
 
 
 def draw_outliner(layout, context):
-    """大纲主体：工具条 → 视图模式 → 分组行（含组内对象）→ 轮廓集合 → 迁移按钮。"""
+    """大纲主体：Solo 提示 → 工具条 → 视图模式 → 多层树 → 轮廓集合 → 统计。"""
     sc = context.scene
     flt = sc.get(FILTER_KEY, '')
+
+    # ---- 只读采集一次当前选择状态（每次重绘只遍历一次 selections）
+    active_ob = getattr(context, 'active_object', None)
+    try:
+        sel_set = set(getattr(context, 'selected_objects', ()) or ())
+    except Exception:
+        sel_set = set()
+    solo_list = HS.solo_groups()
+    solo_on = bool(solo_list)
+
+    # ---- 顶部 Solo 状态提示条（累加独显时可一键全部取消）
+    if solo_on:
+        row = layout.row(align=True)
+        row.alert = True
+        row.label(text=f'独显中：{len(solo_list)} 个集合', icon='SOLO_ON')
+        _op(row, 'curve_hair.group_clear_solo', text='全部取消', icon='X')
 
     # ---- 视图模式（v0.57.0：全部 → 全部隐藏；独立网格在两种模式都显示）
     box = layout.box()
@@ -668,63 +921,121 @@ def draw_outliner(layout, context):
         icon='CHECKBOX_HLT' if tint_on else 'CHECKBOX_DEHLT',
         depress=tint_on)
 
-    # ---- 工具条
+    # ---- 工具条（全部走 _op 判空：算子未注册时不崩面板）
     row = layout.row(align=True)
-    row.operator('curve_hair.create_initial_hair', text='初始化样条',
-                 icon='CURVE_DATA')
-    row.operator('curve_hair.group_add', text='新建分组', icon='ADD')
-    row.operator('curve_hair.move_to_profiles', text='', icon='MOD_CURVE')
-    row.operator('curve_hair.bake_all_curves', text='', icon='MOD_MESHDEFORM')
+    _op(row, 'curve_hair.create_initial_hair', text='初始化样条',
+        icon='CURVE_DATA')
+    _op(row, 'curve_hair.group_add', text='新建集合', icon='ADD')
+    _op(row, 'curve_hair.move_to_profiles', text='', icon='MOD_CURVE')
+    _op(row, 'curve_hair.bake_all_curves', text='', icon='MOD_MESHDEFORM')
     # v0.52.0：去掉「收纳选中」按钮 —— 收纳统一走组行的收纳图标
     # （选中对象后点目标分组行右侧的 IMPORT 图标）
 
     # 还没有默认分组时，提供一个一键初始化入口
     if HS.missing_default_groups():
         row2 = layout.row(align=True)
-        row2.operator('curve_hair.groups_init', text='初始化分组',
-                      icon='PRESET')
+        _op(row2, 'curve_hair.groups_init', text='初始化角色集合',
+            icon='PRESET')
 
     # ---- 过滤
     r = layout.row(align=True)
     r.prop(sc, FILTER_KEY, text='', icon='VIEWZOOM')
 
-    # ---- 网格统一管理（细分 + 着色）
+    # ---- 头发细分 / 着色（只作用于头发集合）
     draw_mesh_tools(layout, context)
 
-    # ---- 分组列表
-    groups = HS.group_collections()
-    shown = 0
-    col = layout.column(align=True)
-    for g in groups:
-        # 折叠状态统一用【短名】作键（_draw_group_row 里也是短名）。
-        # 之前这里用的是 g.name（集合真名 HC_前发），和写入端(前发)对不上，
-        # 导致 is_expanded 永远返回默认 True —— 折叠按钮点了没反应。
-        short = g.get(HS.GROUP_TAG) or HS.short_name(g)
-        objs = sorted(g.objects, key=lambda o: (HS.object_type(o) or '', o.name))
-        if flt:
-            name_hit = _matches_filter(short, flt)
-            obj_hits = [ob for ob in objs if _matches_filter(ob.name, flt)]
-            # 组名和组内对象名都不匹配 → 整组跳过
-            if not name_hit and not obj_hits:
-                continue
-            # 组名命中 → 显示整组；否则只显示命中的对象
-            show_objs = objs if name_hit else obj_hits
-            _draw_group_row(col, context, g)
-            shown += 1
-            # 过滤时忽略折叠，否则命中的对象被折叠藏起来，看起来像搜不到
-            for ob in show_objs:
-                _draw_object_row(col, context, ob, short)
-            continue
+    # ---- 多层分组树：先把 iter_group_tree() 的扁平 DFS 组织成父子表
+    items = HS.iter_group_tree()
+    groups = [it['col'] for it in items]
+    by_name = {it['name']: it for it in items}
+    children = {}
+    for it in items:
+        parent = it.get('parent')
+        pname = (parent.get(HS.GROUP_TAG)
+                 if parent is not None and parent.get(HS.GROUP_TAG)
+                 else '')
+        children.setdefault(pname or '', []).append(it)
+    objs_by_name = {
+        it['name']: sorted(it['col'].objects,
+                           key=lambda o: (HS.object_type(o) or '', o.name))
+        for it in items
+    }
 
-        _draw_group_row(col, context, g)
-        shown += 1
-        if not is_expanded(short):
-            continue
+    _subtree_cache = {}
+
+    def subtree_objs(name):
+        if name in _subtree_cache:
+            return _subtree_cache[name]
+        out = set(objs_by_name.get(name, ()))
+        for child in children.get(name, ()):
+            out |= subtree_objs(child['name'])
+        _subtree_cache[name] = out
+        return out
+
+    _hit_cache = {}
+
+    def subtree_hit(name):
+        """自身名命中 OR 直接对象名命中 OR 任意后代节点命中。"""
+        if name in _hit_cache:
+            return _hit_cache[name]
+        res = _matches_filter(name, flt)
+        if not res:
+            res = any(_matches_filter(ob.name, flt)
+                      for ob in objs_by_name.get(name, ()))
+        if not res:
+            res = any(subtree_hit(ch['name'])
+                      for ch in children.get(name, ()))
+        _hit_cache[name] = res
+        return res
+
+    drawn = [0]
+
+    def draw_node(it):
+        name = it['name']
+        gcol = it['col']
+        depth = it['depth']
+        objs = objs_by_name.get(name, [])
+        grp_objs = subtree_objs(name)
+
+        if flt:
+            if not subtree_hit(name):
+                return
+            name_hit = _matches_filter(name, flt)
+            show_objs = objs if name_hit else [
+                ob for ob in objs if _matches_filter(ob.name, flt)]
+            _draw_group_row(col, context, gcol, depth=depth,
+                            grp_objs=grp_objs, active_ob=active_ob,
+                            sel_set=sel_set, solo_on=solo_on)
+            drawn[0] += 1
+            for ob in show_objs:
+                _draw_object_row(col, context, ob, name, depth=depth + 1,
+                                 active_ob=active_ob, sel_set=sel_set)
+            # 过滤时忽略折叠，保证深层对象一定能搜出来
+            for child in children.get(name, ()):
+                draw_node(child)
+            return
+
+        _draw_group_row(col, context, gcol, depth=depth,
+                        grp_objs=grp_objs, active_ob=active_ob,
+                        sel_set=sel_set, solo_on=solo_on)
+        drawn[0] += 1
+        if not is_expanded(name):
+            return
         for ob in objs:
-            _draw_object_row(col, context, ob, short)
+            _draw_object_row(col, context, ob, name, depth=depth + 1,
+                             active_ob=active_ob, sel_set=sel_set)
+        for child in children.get(name, ()):
+            draw_node(child)
+
+    col = layout.column(align=True)
+    for top in children.get('', ()):
+        draw_node(top)
 
     if not groups:
-        layout.label(text='还没有分组，点「新建分组」开始', icon='INFO')
+        layout.label(text='还没有集合，点「新建集合」或「初始化角色集合」开始',
+                     icon='INFO')
+    elif flt and drawn[0] == 0:
+        layout.label(text='没有匹配的集合或对象', icon='INFO')
 
     # ---- 轮廓集合（统一一个，永不显示）
     pc = HS.profiles_collection(create=False)
@@ -757,12 +1068,12 @@ def draw_outliner(layout, context):
 # ---------------------------------------------------------------- 面板
 
 class CH_PT_sets(bpy.types.Panel):
-    """发型集合大纲（N 面板常驻）"""
+    """角色集合大纲（N 面板常驻）"""
     bl_idname = 'CH_PT_sets'
-    bl_label = '发型集合'
+    bl_label = '角色集合'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = '曲线头发'
+    bl_category = '角色工具'
     # v0.60.0：排到「轮廓 Shape」下面、且保持顺序稳定
     bl_order = 0
 
@@ -771,10 +1082,10 @@ class CH_PT_sets(bpy.types.Panel):
 
 
 class CH_OT_outliner_popup(bpy.types.Operator):
-    """打开发型集合大纲（弹窗）"""
+    """打开角色集合大纲（弹窗）"""
     bl_idname = 'curve_hair.outliner_popup'
-    bl_label = '发型集合大纲'
-    bl_description = '打开发型集合大纲：分组管理、显隐、迁移'
+    bl_label = '角色集合大纲'
+    bl_description = '打开角色集合大纲：分组管理、显隐、独显、迁移'
 
     @classmethod
     def poll(cls, context):
@@ -797,6 +1108,10 @@ classes = (
     CH_OT_group_rename,
     CH_OT_group_toggle_visible,
     CH_OT_group_toggle_expand,
+    CH_OT_group_toggle_solo,
+    CH_OT_group_clear_solo,
+    CH_OT_group_select_objects,
+    CH_OT_group_actions_menu,
     CH_OT_group_color,
     CH_OT_color_tint_toggle,
     CH_OT_move_to_group,

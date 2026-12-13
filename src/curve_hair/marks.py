@@ -1762,6 +1762,9 @@ class CH_OT_c2t_bake_marked(bpy.types.Operator):
         try:
             from . import hair_sets as HS
             HS._remember(src, target)
+            # v0.70.0：已有 HC_Root 且新网格没有父级时自动挂入
+            if target.parent is None:
+                HS.attach_to_char_root(target, create_root=False)
             HS.prime_user_hide()
         except Exception:
             pass
@@ -1904,26 +1907,51 @@ class CH_OT_bake_all_curves(bpy.types.Operator):
 
 
 def _bake_targets(HS):
-    """所有能被烘焙的发型曲线（插件管理分组内、非轮廓、有管体来源）。
+    """所有能被烘焙的发型曲线（头发子树内、非轮廓、有管体来源）。
 
     只收「能生成实体管」的曲线：
       · 有 Curve to Tube 修改器，或
       · 曲线自带倒角（bevel_depth > 0 / bevel_object）
     普通无倒角曲线烘焙出来只有线条没有面，算子会报错中止，所以先筛掉。
+
+    v0.70.0：只扫头发集合（hair 总组及其后代），不碰衣服背带等非头发曲线；
+    还没有 hair 总组时兼容旧的「根集合 + 现有分组」行为。根集合里未分组的
+    头发曲线（初始化样条）始终纳入。
     """
     try:
         out = []
-        for g in HS.group_collections():
+        seen = set()
+
+        def add(ob):
+            if ob is None or ob.name in seen:
+                return
+            if ob.type != 'CURVE':
+                return
+            if HS.is_snapshot(ob):
+                return              # 快照不参与烘焙
+            if HS.object_type(ob) == HS.T_PROFILE:
+                return
+            if not _can_bake(ob):
+                return
+            seen.add(ob.name)
+            out.append(ob)
+
+        hair_cols = HS.hair_group_collections()
+        scan_cols = hair_cols if hair_cols else HS.group_collections()
+        for g in scan_cols:
             for ob in g.objects:
-                if ob.type != 'CURVE':
+                add(ob)
+
+        root = HS.root_collection(create=False)
+        if root is not None:
+            for ob in root.objects:
+                if HS.is_char_root(ob):
                     continue
-                if HS.is_snapshot(ob):
-                    continue        # 快照不参与烘焙
-                if HS.object_type(ob) == HS.T_PROFILE:
-                    continue
-                if not _can_bake(ob):
-                    continue
-                out.append(ob)
+                # 根集合只收明确的头发曲线（hc_type=curve / 旧 hc_haircurve）
+                if (ob.get(HS.TYPE_TAG) == HS.T_CURVE
+                        or ob.get('hc_haircurve')):
+                    add(ob)
+
         out.sort(key=lambda o: o.name)
         return out
     except Exception:

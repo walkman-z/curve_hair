@@ -1,15 +1,19 @@
-"""发型集合管理：分组集合、视图显示切换、迁移。
+"""角色集合管理：任意多层嵌套分组、角色根空物体、显隐与迁移。
 
-设计要点（v0.43.0）：
-- 【Collection 就是分组】，不另存一份模型。用户在 Outliner 里直接能看到、能拖拽。
+设计要点：
+- 【Collection 就是分组】，不另存一份模型。用户在 Outliner 里直接能看到、可拖拽。
   每个集合打 `hc_group` 标记，插件只认自己标记过的集合。
+- 【任意多层嵌套】（v0.70.0）：角色根集合 `HC 角色` 下可以是完整角色集合树，
+  头发只是其中一支（`HC_hair` 带 `hc_role='hair'`）。分组父子关系直接存在
+  Collection.children 里，绝不假设 LayerCollection 有 parent。
 - 【单分组】：一个对象只属于一个分组集合（移动时先 unlink 所有旧集合再 link）。
-- 【不嵌套】：分组平铺在根集合下。
 - 【轮廓统一放一个集合】，永不显示/渲染，但仍可在帧编辑器里编辑。
 - 显示切换走【对象级 hide_viewport + hide_set + hide_render】（不用 collection 的 hide 标志）。
 - 【单一真相】所有显隐写入都必须经过 desired_visible() 推导（v0.55.0）。
-  组眼睛、视图模式、对象行眼睛只改各自的开关状态，再由它统一算出该不该可见，
-  避免两套逻辑各写一遍导致视图层和开关状态对不上。
+  组眼睛（含父子继承）、五角星 Solo、视图模式、对象行眼睛只改各自的开关状态，
+  再由它统一算出该不该可见。
+- 角色根空物体 `HC_Root`（v0.70.0，仿 mmd_tools）：收纳的对象在【没有父级】时
+  自动挂到它下面，已有父级（骨架/骨骼等）绝不篡改。
 
 为什么不用 collection 的 hide 标志（HairMesh 实测踩过）：
     禁用 active collection 会让 Blender 把它从 active 里踢出去，行为不可控。
@@ -20,28 +24,37 @@ import bpy
 
 # ---------------------------------------------------------------- 标记常量
 
-ROOT_NAME = 'HC 头发'            # 根集合名
+ROOT_COLL_NAME = 'HC 角色'       # 角色根集合名（v0.70.0）
+ROOT_NAME = ROOT_COLL_NAME       # 向后兼容旧调用点
 GROUP_PREFIX = 'HC_'             # 分组集合名前缀（避免和用户的集合撞名）
 GROUP_TAG = 'hc_group'           # 分组集合上：组名【不含前缀】
 GROUP_ID = 'hc_group_id'         # 分组集合上：稳定 id（改名不影响）
+GROUP_ROLE = 'hc_role'           # 分组集合上：职能标记（'hair' = 头发总组）
+GROUP_SOLO = 'hc_solo'           # 分组集合上：五角星 Solo（累加）
 TYPE_TAG = 'hc_type'             # 对象上：'curve' / 'mesh' / 'profile'
 GROUP_OF = 'hc_group_of'         # 对象上：所属分组的【短名】
 
 PROFILES_COLL_NAME = 'HC 轮廓'    # 轮廓专用集合（永不显示）
 
+# 角色根空物体（仿 mmd_tools）
+CHAR_ROOT_NAME = 'HC_Root'
+CHAR_ROOT_TAG = 'hc_char_root'
+
 # 对象分类
-T_CURVE = 'curve'      # 发型曲线（NURBS）
-T_MESH = 'mesh'        # 由曲线烘焙出的网格
-T_PROFILE = 'profile'  # 轮廓曲线
+T_CURVE = 'curve'          # 发型曲线（NURBS）
+T_MESH = 'mesh'            # 由曲线烘焙出的网格
+T_PROFILE = 'profile'      # 轮廓曲线
+T_ARMATURE = 'armature'    # 骨架（v0.70.0）
 
 
 # ---------------------------------------------------------------- 根集合
 
 def root_collection(create=True):
-    """插件的根集合「HC 头发」。
+    """角色根集合「HC 角色」。
 
     v0.69.0：优先按 `hc_root` 标记查找。同名但【没有标记】的集合是用户
     自己的数据（或旧版本遗留），绝不复用 —— 创建时编号避让并打上标记。
+    v0.70.0：根集合升级为角色集合树，头发只是其中一支。
     """
     # 1) 标记优先（用户可能改了集合名）
     for c in bpy.data.collections:
@@ -64,6 +77,77 @@ def root_collection(create=True):
     bpy.context.scene.collection.children.link(col)
     col['hc_root'] = True
     return col
+
+
+def is_char_root(ob):
+    """是不是角色根空物体 `HC_Root`。"""
+    if ob is None:
+        return False
+    try:
+        return bool(ob.get(CHAR_ROOT_TAG))
+    except Exception:
+        return False
+
+
+def char_root_empty(create=False):
+    """取角色根空物体 `HC_Root`（仿 mmd_tools）。
+
+    只认带 `hc_char_root` 标记的 EMPTY，绝不返回/复用用户自己的同名物体。
+    create=True 时在角色根集合里新建一个（撞名自动编号）。
+    """
+    try:
+        for ob in bpy.data.objects:
+            if ob.type != 'EMPTY':
+                continue
+            if is_snapshot(ob):
+                continue
+            if is_char_root(ob):
+                return ob
+    except Exception:
+        return None
+    if not create:
+        return None
+    root = root_collection(create=True)
+    if root is None:
+        return None
+    # ID 撞名时 Blender 会自动加 .001 后缀 —— 我们绝不复用用户的同名物体
+    ob = bpy.data.objects.new(CHAR_ROOT_NAME, None)
+    ob.empty_display_type = 'PLAIN_AXES'
+    ob.empty_display_size = 0.5
+    ob[CHAR_ROOT_TAG] = True
+    if ob.name not in root.objects:
+        root.objects.link(ob)
+    return ob
+
+
+def attach_to_char_root(ob, create_root=True):
+    """把对象挂到 `HC_Root` 下（Keep Transform）。
+
+    保护规则：
+      · 快照 / 根空物体本身 / 轮廓曲线不挂
+      · 【已有父级绝不篡改】—— 绑在骨架或骨骼上的网格必须保持原父级
+    返回 True 表示本次真的设置了父级。
+    """
+    if ob is None:
+        return False
+    if is_snapshot(ob) or is_char_root(ob):
+        return False
+    if object_type(ob) == T_PROFILE:
+        return False
+    if ob.parent is not None:
+        return False
+    root_empty = char_root_empty(create=create_root)
+    if root_empty is None or root_empty is ob:
+        return False
+    try:
+        mw = ob.matrix_world.copy()
+        ob.parent = root_empty
+        ob.parent_type = 'OBJECT'
+        ob.matrix_parent_inverse = root_empty.matrix_world.inverted()
+        ob.matrix_world = mw
+        return True
+    except Exception:
+        return False
 
 
 def profiles_collection(create=True):
@@ -188,14 +272,47 @@ def find_group_coll(name):
     return None
 
 
-def group_collections():
-    """所有分组集合（根集合下、带 hc_group 标记的子集合），按名字排序。"""
+def _group_sort_key(col):
+    """同层分组排序：预设顺序优先，其余按短名。"""
+    tag = col.get(GROUP_TAG) or short_name(col)
+    return (_DEFAULT_ORDER.get(tag, 10000), tag or col.name)
+
+
+def iter_group_tree():
+    """深度优先遍历角色集合树。
+
+    返回 [{'col', 'name', 'depth', 'parent'}, ...]；顶层分组 depth=0。
+    同层按预设顺序（body/head/cloth/item/骨骼/hair）再按名字排。
+    只认带 GROUP_TAG 的集合 —— 用户自己的集合与轮廓集合都不会进来。
+    """
     root = root_collection(create=False)
     if root is None:
         return []
-    out = [c for c in root.children if c.get(GROUP_TAG)]
-    out.sort(key=lambda c: c.name)
+    out = []
+
+    def walk(parent, depth):
+        kids = [c for c in parent.children if c.get(GROUP_TAG)]
+        kids.sort(key=_group_sort_key)
+        for c in kids:
+            out.append({
+                'col': c,
+                'name': c.get(GROUP_TAG) or short_name(c),
+                'depth': depth,
+                'parent': parent,
+            })
+            walk(c, depth + 1)
+
+    walk(root, 0)
     return out
+
+
+def group_collections():
+    """树中所有分组集合（扁平列表，顺序同 iter_group_tree()）。
+
+    旧调用点只关心「所有组」，这个返回值的语义保持不变；只是现在会
+    自动包含任意深度的子分组。
+    """
+    return [item['col'] for item in iter_group_tree()]
 
 
 def group_names():
@@ -212,48 +329,174 @@ def get_group(short_name):
     return find_group_coll(short_name)
 
 
-# 默认分组（初始化用）
-DEFAULT_GROUPS = ('hair_front', 'hair_side', 'hair_back', 'hair_detail',
-                  'hair_inside')
+def _group_parent_map():
+    """分组集合名 → 父分组集合（顶层分组映射到 None）。
+
+    直接基于 Collection.children 递归构建 —— LayerCollection 没有 parent
+    属性，绝不能往上爬。
+    """
+    root = root_collection(create=False)
+    mapping = {}
+    if root is None:
+        return mapping
+
+    def walk(parent):
+        for c in parent.children:
+            if not c.get(GROUP_TAG):
+                continue
+            mapping[c.name] = parent if parent.get(GROUP_TAG) else None
+            walk(c)
+
+    walk(root)
+    return mapping
+
+
+def parent_group_of_coll(col):
+    """分组的父分组集合；顶层分组或无效输入返回 None。"""
+    if col is None:
+        return None
+    return _group_parent_map().get(col.name)
+
+
+def ancestor_group_colls(col):
+    """从最近父分组一路向上到顶层分组的祖先列表。"""
+    out = []
+    if col is None:
+        return out
+    mapping = _group_parent_map()
+    cur = mapping.get(col.name)
+    seen = set()
+    while cur is not None and cur.name not in seen:
+        seen.add(cur.name)
+        out.append(cur)
+        cur = mapping.get(cur.name)
+    return out
+
+
+def descendant_group_colls(col):
+    """分组下所有后代分组（深度优先，不含自身）。"""
+    if col is None:
+        return []
+    out = []
+
+    def walk(parent):
+        kids = [c for c in parent.children if c.get(GROUP_TAG)]
+        kids.sort(key=_group_sort_key)
+        for c in kids:
+            out.append(c)
+            walk(c)
+
+    walk(col)
+    return out
+
+
+# 角色默认集合树（初始化用）
+DEFAULT_TREE = (
+    ('body', None, ()),
+    ('head', None, ()),
+    ('cloth', None, ()),
+    ('item', None, ()),
+    ('骨骼', None, ()),
+    ('hair', 'hair', ('hair_front', 'hair_side', 'hair_back',
+                      'hair_detail', 'hair_inside')),
+)
+
+# 全部默认短名（顶层 6 个 + 头发子组 5 个）
+DEFAULT_GROUPS = tuple(
+    [name for name, _role, _kids in DEFAULT_TREE]
+    + [kid for _name, _role, kids in DEFAULT_TREE for kid in kids]
+)
+
+# 预设显示顺序（DFS 前序）
+_DEFAULT_ORDER = {}
+for _i, (_name, _role, _kids) in enumerate(DEFAULT_TREE):
+    _DEFAULT_ORDER[_name] = _i
+for _name, _role, _kids in DEFAULT_TREE:
+    for _j, _kid in enumerate(_kids):
+        _DEFAULT_ORDER[_kid] = len(DEFAULT_TREE) + _j
+
+# 分组默认颜色（实体模式按组上色）
+DEFAULT_GROUP_COLORS = {
+    'body': (0.62, 0.66, 0.74),
+    'head': (0.85, 0.72, 0.62),
+    'cloth': (0.48, 0.62, 0.86),
+    'item': (0.86, 0.76, 0.42),
+    '骨骼': (0.52, 0.82, 0.66),
+    'hair': (0.94, 0.56, 0.76),
+    'hair_front': (0.95, 0.58, 0.62),
+    'hair_side': (0.95, 0.68, 0.48),
+    'hair_back': (0.72, 0.60, 0.92),
+    'hair_detail': (0.62, 0.78, 0.96),
+    'hair_inside': (0.58, 0.88, 0.82),
+}
 
 
 def missing_default_groups():
-    """还没创建过的默认分组名列表。"""
+    """还没创建过的默认分组名列表（含顶层与头发子组）。"""
     have = set(group_names())
     return [g for g in DEFAULT_GROUPS if g not in have]
 
 
-def init_default_groups():
-    """创建默认分组（只创建不存在的）。
+def _resolve_parent_col(parent):
+    """把 parent 参数（None / 短名 / Collection）解析成父集合。"""
+    root = root_collection(create=True)
+    if root is None:
+        return None
+    if parent is None:
+        return root
+    if hasattr(parent, 'children') and hasattr(parent, 'objects'):
+        return parent
+    found = find_group_coll(parent)
+    return found if found is not None else root
 
-    返回 (新建列表, 已存在列表)。
+
+def init_default_groups():
+    """创建角色默认集合树（只创建不存在的）。
+
+    返回 (新建列表, 已存在列表)；顺序与 DEFAULT_GROUPS 一致。
     """
-    exist = set(group_names())
     made = []
     existed = []
-    for name in DEFAULT_GROUPS:
-        if name in exist:
-            existed.append(name)
-            continue
-        col = ensure_group(name)
-        if col is not None:
-            made.append(name)
+    char_root_empty(create=True)
+
+    def walk(spec, parent_col):
+        for item in spec:
+            if isinstance(item, str):
+                name, role, kids = item, None, ()
+            else:
+                name, role, kids = item
+            col = find_group_coll(name)
+            if col is not None:
+                existed.append(name)
+                if role and col.get(GROUP_ROLE) != role:
+                    col[GROUP_ROLE] = role
+            else:
+                col = ensure_group(name, parent=parent_col, role=role)
+                if col is None:
+                    continue
+                made.append(name)
+            walk(kids, col)
+
+    walk(DEFAULT_TREE, root_collection(create=True))
     return made, existed
 
 
-def ensure_group(name):
+def ensure_group(name, parent=None, role=None):
     """取得或创建分组集合。返回集合对象（失败返回 None）。
 
     安全规则（v0.43.1，修两个会破坏用户数据的 bug）：
       1) 只用【带前缀】的名字（HC_前发），绝不占用用户的同名集合
       2) 绝不把已存在的集合从用户的父集合里搬走
          —— 名字被非插件集合占着时，编号避让（HC_前发.001 → HC_前发 (2)）
+
+    v0.70.0：parent 可以是父分组短名、Collection，或 None（挂根集合下）。
+    已存在的分组直接返回（不重新挂父级）。
     """
     short = short_name((name or '').strip())
     if not short:
         return None
-    root = root_collection(create=True)
-    if root is None:
+    parent_col = _resolve_parent_col(parent)
+    if parent_col is None:
         return None
 
     # 已存在（带标记）→ 直接返回
@@ -262,6 +505,8 @@ def ensure_group(name):
         existing[GROUP_TAG] = short
         if GROUP_ID not in existing.keys():
             existing[GROUP_ID] = short
+        if role and existing.get(GROUP_ROLE) != role:
+            existing[GROUP_ROLE] = role
         return existing
 
     # 建新的：名字带前缀；撞名就编号避让，绝不复用别人的集合
@@ -272,38 +517,189 @@ def ensure_group(name):
         cand = f'{base} ({i})'
         i += 1
     col = bpy.data.collections.new(cand)
-    root.children.link(col)
+    parent_col.children.link(col)
     col[GROUP_TAG] = short
     col[GROUP_ID] = short
     col['hc_visible'] = True
+    if role:
+        col[GROUP_ROLE] = role
+    rgb = DEFAULT_GROUP_COLORS.get(short)
+    if rgb is not None:
+        col['hc_color'] = [float(rgb[0]), float(rgb[1]), float(rgb[2])]
     return col
 
 
 def remove_group(name, move_to_root=True):
-    """删除分组集合。组内对象默认上移到根集合（不删对象）。"""
+    """删除分组集合。不丢嵌套子组、不删对象。
+
+    - 直接子分组重链到被删分组的父集合（任意多层嵌套都保留）
+    - 组内对象默认上移到父集合（顶层分组则回根集合），并更新 GROUP_OF
+    """
     col = find_group_coll(short_name(name))
     if col is None:
         return False
     short = col.get(GROUP_TAG) or short_name(col)
     root = root_collection(create=False)
+    parent_col = parent_group_of_coll(col) or root
+
+    # 1) 子分组挂到父集合，别跟着一起被删
+    if parent_col is not None:
+        for child in list(col.children):
+            try:
+                if child.name not in parent_col.children:
+                    parent_col.children.link(child)
+                col.children.unlink(child)
+            except Exception:
+                pass
+
+    # 2) 对象：移到父集合（或清标记）
+    parent_short = (parent_col.get(GROUP_TAG)
+                    if parent_col is not None and parent_col.get(GROUP_TAG)
+                    else None)
     for ob in list(col.objects):
-        if move_to_root and root is not None:
-            if ob.name not in root.objects:
-                root.objects.link(ob)
+        if move_to_root and parent_col is not None:
+            if ob.name not in parent_col.objects:
+                parent_col.objects.link(ob)
         try:
             col.objects.unlink(ob)
         except Exception:
             pass
-        # 清掉归属标记（否则残留旧组名，UI 会误判）
-        if ob.get(GROUP_OF) == short:
-            try:
-                del ob[GROUP_OF]
-            except Exception:
-                pass
+        if move_to_root and parent_short:
+            ob[GROUP_OF] = parent_short
+        else:
+            # 清掉归属标记（否则残留旧组名，UI 会误判）
+            if ob.get(GROUP_OF) == short or not move_to_root:
+                try:
+                    del ob[GROUP_OF]
+                except Exception:
+                    pass
         # 组没了，显隐要按【当前视图模式/对象眼睛】重新算一遍
         sync_object_visibility(ob)
     bpy.data.collections.remove(col)
     return True
+
+
+# ---------------------------------------------------------------- 头发子树
+
+def hair_root_collection():
+    """头发总组（带 GROUP_ROLE == 'hair'）；没有返回 None。"""
+    for c in group_collections():
+        if c.get(GROUP_ROLE) == 'hair':
+            return c
+    # 兜底：遍历所有集合（分组可能在根树之外被用户拖走）
+    try:
+        for c in bpy.data.collections:
+            if c.get(GROUP_ROLE) == 'hair':
+                return c
+    except Exception:
+        pass
+    return None
+
+
+def is_hair_group(col_or_name):
+    """该分组是否为头发总组或它的任意后代子分组。"""
+    col = (col_or_name if hasattr(col_or_name, 'children')
+           else get_group(col_or_name))
+    if col is None:
+        return False
+    if col.get(GROUP_ROLE) == 'hair':
+        return True
+    return any(a.get(GROUP_ROLE) == 'hair'
+               for a in ancestor_group_colls(col))
+
+
+def hair_group_collections():
+    """头发总组及其所有后代子分组集合列表。"""
+    hair = hair_root_collection()
+    if hair is None:
+        return []
+    return [hair] + descendant_group_colls(hair)
+
+
+def _in_collection(ob, col):
+    if ob is None or col is None:
+        return False
+    try:
+        return any(c is col for c in ob.users_collection)
+    except Exception:
+        return False
+
+
+def is_in_hair_group(ob):
+    """对象是否位于头发集合子树里（或根集合里带头发特征的未分组对象）。"""
+    if ob is None:
+        return False
+    for c in hair_group_collections():
+        if _in_collection(ob, c):
+            return True
+    root = root_collection(create=False)
+    if root is not None and _in_collection(ob, root):
+        if (object_type(ob) == T_CURVE or ob.get('hc_baked_from')
+                or ob.get('hc_baked_from_name') or ob.get('hc_hair')):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- 五角星 Solo
+
+def group_solo(name_or_col):
+    """读分组的五角星 Solo 状态。"""
+    col = (name_or_col if hasattr(name_or_col, 'children')
+           else get_group(name_or_col))
+    if col is None:
+        return False
+    return bool(col.get(GROUP_SOLO, False))
+
+
+def solo_groups():
+    """当前所有点亮 Solo 的分组集合。"""
+    return [c for c in group_collections() if c.get(GROUP_SOLO)]
+
+
+def any_solo_active():
+    return bool(solo_groups())
+
+
+def set_group_solo(name_or_col, solo):
+    """点亮/熄灭一个分组的 Solo（累加语义：绝不自动关闭其它组）。"""
+    col = (name_or_col if hasattr(name_or_col, 'children')
+           else get_group(name_or_col))
+    if col is None:
+        return False
+    col[GROUP_SOLO] = bool(solo)
+    resync_all()
+    return True
+
+
+def clear_all_solo():
+    """清除所有 Solo 标记，恢复各组原本的眼睛开关。"""
+    for c in group_collections():
+        if GROUP_SOLO in c.keys():
+            try:
+                del c[GROUP_SOLO]
+            except Exception:
+                pass
+    resync_all()
+
+
+def group_effective_visible(col_or_name):
+    """分组在当前 Solo/父子眼睛状态下的有效可见性。
+
+    - 有 Solo 激活：自身或任意祖先点亮 Solo → 可见（穿透父组闭眼）
+    - 无 Solo：自身和全部祖先都没有闭眼 → 可见
+    """
+    col = (col_or_name if hasattr(col_or_name, 'children')
+           else get_group(col_or_name))
+    if col is None:
+        return True
+    ancestors = ancestor_group_colls(col)
+    if any_solo_active():
+        if col.get(GROUP_SOLO):
+            return True
+        return any(a.get(GROUP_SOLO) for a in ancestors)
+    if not bool(col.get('hc_visible', True)):
+        return False
+    return all(bool(a.get('hc_visible', True)) for a in ancestors)
 
 
 # ---------------------------------------------------------------- 对象归属
@@ -327,15 +723,20 @@ def is_snapshot(ob):
 
 
 def object_type(ob):
-    """对象的分类：curve / mesh / profile；未知返回 None。
+    """对象的分类：curve / mesh / profile / armature；未知返回 None。
 
     v0.53.0：加了按 ob.type 的回退 —— 老文件里的对象没有 hc_type 标记，
     之前会返回 None 导致「只看网格」跳过它们（用户反馈网格不显示）。
+    v0.70.0：骨架单独分类；角色根空物体永远返回 None（不参与管理）。
     """
     if ob is None:
         return None
+    if is_char_root(ob):
+        return None
     if is_snapshot(ob):
         return None
+    if ob.type == 'ARMATURE':
+        return T_ARMATURE
     t = ob.get(TYPE_TAG)
     if t:
         return t
@@ -585,6 +986,9 @@ def mode_allows(ob, mode=None):
         mode = current_view_mode()
     if mode == 'HIDEALL':
         return False
+    # 骨架随角色一起显示（同独立网格）：网格/曲线编辑时都需要看到它
+    if kind == T_ARMATURE:
+        return True
     # 独立网格（无源曲线的饰品）在任何非全隐藏模式都显示
     if is_standalone_mesh(ob):
         return True
@@ -669,12 +1073,17 @@ def desired_visible(ob, group_name=None):
         return False
 
     gname = group_name if group_name is not None else group_of_object(ob)
-    if gname and not group_visible(gname):
-        return False
+    if gname:
+        gcol = get_group(gname)
+        if gcol is not None and not group_effective_visible(gcol):
+            return False
 
     mode = current_view_mode()
     if mode == 'HIDEALL':
         return False
+    # 骨架在网格/曲线编辑模式下都要看得见
+    if kind == T_ARMATURE:
+        return True
     # 独立网格（无源曲线的饰品）在任何模式都显示
     if is_standalone_mesh(ob):
         return True
@@ -699,11 +1108,11 @@ def eye_visible(ob, group_name=None):
 
 
 def set_group_visible(group_name, on):
-    """显示/隐藏一个分组：组内所有对象一起切换（级联靠遍历实现，我们不做嵌套）。
+    """显示/隐藏一个分组：自身 + 所有后代子分组的对象一起切换。
 
     v0.55.0：先写组状态 `hc_visible`，再按 desired_visible 逐个同步 ——
     打开组眼睛不等于无脑点亮：当前若是「只看网格」，组里的曲线仍应隐藏。
-    这样组眼睛和视图模式两个开关不会互相覆盖。
+    v0.70.0：父组闭眼 = 整棵子树闭眼；递归同步每个后代分组里的对象。
     """
     col = get_group(group_name)
     if col is None:
@@ -711,15 +1120,17 @@ def set_group_visible(group_name, on):
     # 先落盘组状态，desired_visible 才能读到新值
     col['hc_visible'] = bool(on)
     n = 0
-    for ob in col.objects:
-        # 切组眼睛后恢复正常规则，「刚采纳」的临时可见状态失效
-        if ob.get(JUST_ADOPTED):
-            try:
-                del ob[JUST_ADOPTED]
-            except Exception:
-                pass
-        sync_object_visibility(ob, short_name(group_name))
-        n += 1
+    for target in [col] + descendant_group_colls(col):
+        short = target.get(GROUP_TAG) or short_name(target)
+        for ob in target.objects:
+            # 切组眼睛后恢复正常规则，「刚采纳」的临时可见状态失效
+            if ob.get(JUST_ADOPTED):
+                try:
+                    del ob[JUST_ADOPTED]
+                except Exception:
+                    pass
+            sync_object_visibility(ob, short)
+            n += 1
     return n
 
 
@@ -820,7 +1231,9 @@ def apply_view_mode(mode):
                 except Exception:
                     pass
             clear_individual_overrides(ob)
-            _set_visible(ob, mode_allows(ob, mode))
+            # 走单一真相：强制模式下组眼睛已全开，这里与 mode_allows 等价；
+            # 但若五角星 Solo 正点亮，它能继续约束在 Solo 子树内。
+            _set_visible(ob, desired_visible(ob, short))
 
     # v0.64.0：根集合里【还没分组的】插件对象也要跟着视图模式走。
     # 「初始化样条」按用户要求建在根集合（不自动进分组），如果不处理，
@@ -841,7 +1254,7 @@ def apply_view_mode(mode):
                 except Exception:
                     pass
             clear_individual_overrides(ob)
-            _set_visible(ob, mode_allows(ob, mode))
+            _set_visible(ob, desired_visible(ob))
 
     # 轮廓恒定隐藏（也清掉个体标记，避免它们干扰后续判定）
     pc = profiles_collection(create=False)
@@ -882,17 +1295,17 @@ _ORIG_COLOR_KEY = 'hc_orig_color'     # 对象：开启前的原始 ob.color（�
 
 
 def group_color(group_name):
-    """读分组颜色（3 元组）。没设过就用默认色。"""
-    col = get_group(group_name)
-    if col is None:
-        return DEFAULT_GROUP_COLOR
-    try:
-        c = col.get('hc_color')
-        if c and len(c) >= 3:
-            return (float(c[0]), float(c[1]), float(c[2]))
-    except Exception:
-        pass
-    return DEFAULT_GROUP_COLOR
+    """读分组颜色（3 元组）。没设过就用它的角色默认色。"""
+    short = short_name(group_name)
+    col = get_group(short)
+    if col is not None:
+        try:
+            c = col.get('hc_color')
+            if c and len(c) >= 3:
+                return (float(c[0]), float(c[1]), float(c[2]))
+        except Exception:
+            pass
+    return DEFAULT_GROUP_COLORS.get(short, DEFAULT_GROUP_COLOR)
 
 
 def set_group_color(group_name, color):
@@ -940,8 +1353,10 @@ def _iter_plugin_objects_for_color():
                 continue
             if is_snapshot(ob):
                 continue
-            if object_type(ob) == T_PROFILE:
+            if is_char_root(ob):
                 continue
+            if object_type(ob) in (T_PROFILE, T_ARMATURE):
+                continue        # 轮廓永远隐藏；骨架不刷实体颜色
             seen.add(ob.name)
             out.append((ob, short))
     root = root_collection(create=False)
@@ -949,9 +1364,9 @@ def _iter_plugin_objects_for_color():
         for ob in root.objects:
             if ob.name in seen:
                 continue
-            if is_snapshot(ob):
+            if is_snapshot(ob) or is_char_root(ob):
                 continue
-            if object_type(ob) == T_PROFILE:
+            if object_type(ob) in (T_PROFILE, T_ARMATURE):
                 continue
             if not (ob.get(TYPE_TAG) or ob.get('hc_baked_from')
                     or ob.get('hc_baked_from_name')):
@@ -1200,24 +1615,49 @@ def migrate_object(ob, group_name):
 
     - 曲线：连同它用的轮廓（进轮廓集合）和由它烘焙的网格（同组）
     - 网格：直接收进分组（有些发型本来就用网格做的，没有源曲线）
+    - 骨架：收进分组（通常是「骨骼」组）
     - 轮廓：不收进分组，统一进轮廓集合
 
-    返回 {'curve': bool, 'mesh': bool, 'profile': bool} 或 None。
+    返回 {'curve', 'mesh', 'profile', 'armature'} 布尔字典或 None。
     """
     from . import marks as MK
     from . import profiles as PR
 
     if ob is None or not group_name:
         return None
-    if is_snapshot(ob):
-        return None          # 快照不参与分组管理
+    if is_snapshot(ob) or is_char_root(ob):
+        return None          # 快照 / 角色根不参与分组管理
+    if object_type(ob) == T_PROFILE:
+        return None          # 轮廓统一进「HC 轮廓」，不归分组
 
     short = short_name(group_name)
     col = ensure_group(short)
     if col is None:
         return None
 
-    done = {'curve': False, 'mesh': False, 'profile': False}
+    done = {'curve': False, 'mesh': False, 'profile': False,
+            'armature': False}
+
+    # ---- 骨架：角色骨骼归「骨骼」组，不刷颜色
+    if ob.type == 'ARMATURE':
+        for c in list(ob.users_collection):
+            try:
+                c.objects.unlink(ob)
+            except Exception:
+                pass
+        if ob.name not in col.objects:
+            col.objects.link(ob)
+        tag_object(ob, T_ARMATURE, short)
+        if ob.get(JUST_ADOPTED):
+            try:
+                del ob[JUST_ADOPTED]
+            except Exception:
+                pass
+        sync_object_visibility(ob, short)
+        _remember(ob)
+        attach_to_char_root(ob)
+        done['armature'] = True
+        return done
 
     # ---- 网格：独立收纳（不必有源曲线）
     if ob.type == 'MESH':
@@ -1239,6 +1679,8 @@ def migrate_object(ob, group_name):
         sync_object_visibility(ob, short)
         _apply_group_color(ob, short)
         _remember(ob)
+        # 无父级才挂 HC_Root；已绑骨架/骨骼的保持原父级
+        attach_to_char_root(ob)
         done['mesh'] = True
         return done
 
@@ -1263,6 +1705,7 @@ def migrate_object(ob, group_name):
     sync_object_visibility(ob, short)
     _apply_group_color(ob, short)
     _remember(ob)
+    attach_to_char_root(ob)
     done['curve'] = True
 
     # 它用的轮廓 → 轮廓集合（统一一个集合，不进分组）
@@ -1307,6 +1750,7 @@ def migrate_object(ob, group_name):
         sync_object_visibility(m, short)
         _apply_group_color(m, short)
         _remember(m)
+        attach_to_char_root(m)
     done['mesh'] = bool(baked)
 
     return done
@@ -1318,14 +1762,14 @@ def migrate_curve(curve_obj, group_name):
 
 
 def migratable_objects(context):
-    """当前选中里可以收纳进分组的对象（曲线 + 网格，排除轮廓）。"""
+    """当前选中里可以收纳进分组的对象（曲线 / 网格 / 骨架，排除轮廓）。"""
     out = []
     for ob in context.selected_objects:
-        if is_snapshot(ob):
+        if is_snapshot(ob) or is_char_root(ob):
             continue
-        if ob.type not in {'CURVE', 'MESH'}:
+        if ob.type not in {'CURVE', 'MESH', 'ARMATURE'}:
             continue
-        if ob.get(TYPE_TAG) == T_PROFILE:
+        if object_type(ob) == T_PROFILE:
             continue
         out.append(ob)
     return out
@@ -1642,6 +2086,11 @@ def adopt_new_objects():
                 pid2 = _oid(ob)
                 if pid2 is not None:
                     _last_hide_get[pid2] = bool(ob.hide_get())
+            except Exception:
+                pass
+            # 空白场景没初始化 HC_Root 时不强行创建；已有根且对象无父级才挂
+            try:
+                attach_to_char_root(ob, create_root=False)
             except Exception:
                 pass
             adopted.append(ob.name)

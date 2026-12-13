@@ -64,7 +64,7 @@ def main():
     # ============ 3) 集合归属（按用户选择）
     P('\n=== 3) 集合归属')
     cols = [c.name for c in hair.users_collection]
-    check('曲线在根集合 HC 头发', cols == ['HC 头发'], str(cols))
+    check('曲线在角色根集合', cols == [HS.ROOT_COLL_NAME], str(cols))
     if prof:
         pcols = [c.name for c in prof.users_collection]
         check('轮廓在 HC 轮廓集合', pcols == ['HC 轮廓'], str(pcols))

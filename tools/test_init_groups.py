@@ -1,11 +1,12 @@
 """v0.50.0 初始化默认分组验证。
 
 验证：
-  1) 初次初始化创建 4 个分组：hair_front / hair_side / hair_back / hair_detail
+  1) 初次初始化创建角色默认树：顶层 body/head/cloth/item/骨骼/hair
+     + hair 下 hair_front/hair_side/hair_back/hair_detail/hair_inside
   2) 全都不存在时 poll 通过
   3) 部分存在时只创建缺的
   4) 都存在时 poll 失败（不可执行）
-  5) 分组带 HC_ 前缀，在根集合下
+  5) 分组带 HC_ 前缀，在正确的父集合下（顶层在角色根、头发子组在 hair 下）
   6) 不覆盖已有分组的内容
 
 blender -b --factory-startup -P tools/test_init_groups.py
@@ -73,13 +74,17 @@ def main():
     # ============ 2) 集合真名带前缀、在根集合下
     root = HS.root_collection(create=False)
     check('根集合存在', root is not None)
+    top_names = {name for name, _role, _kids in HS.DEFAULT_TREE}
+    hair_col = HS.get_group('hair')
     for g in HS.DEFAULT_GROUPS:
         col = HS.get_group(g)
         check(f'「{g}」集合存在', col is not None, g)
         if col is not None:
             check(f'「{g}」真名带 HC_ 前缀',
                   col.name == f'HC_{g}', col.name)
-            check(f'「{g}」在根集合下', col.name in root.children, col.name)
+            parent = root if g in top_names else hair_col
+            check(f'「{g}」在正确父集合下',
+                  parent is not None and col.name in parent.children, col.name)
 
     # ============ 3) 全部存在 → poll 失败
     check('全部齐后 poll 失败', cls.poll(bpy.context) is False)

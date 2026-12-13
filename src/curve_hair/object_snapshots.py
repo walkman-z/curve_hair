@@ -199,6 +199,164 @@ def is_profile_copy(ob):
         return False
 
 
+# 绑定型修改器：无论 target 是否已填，都视为「外部依赖」——
+# 它们的意义就是把网格绑到别的对象的数据上，快照复制不了那份数据。
+_BIND_MOD_TYPES = {'SURFACE_DEFORM', 'MESH_DEFORM', 'LAPLACIANDEFORM'}
+
+# 官方的自动平滑节点组按名字识别：它只有角度参数，没有对象 / 集合输入。
+_SMOOTH_BY_ANGLE_HINT = 'smooth by angle'
+
+
+def _mod_input_value(mod, ident):
+    """读取几何节点修改器输入端口的当前值（兼容 ['value'] 与 .value 两种结构）。"""
+    try:
+        io = mod.properties.inputs[ident]
+    except Exception:
+        return None
+    try:
+        return io['value']
+    except Exception:
+        pass
+    try:
+        return io.value
+    except Exception:
+        return None
+
+
+def _nodes_mod_object_deps(mod, ob):
+    """NODES 修改器：收集指向外部对象 / 集合的 INPUT socket 依赖。"""
+    deps = []
+    ng = getattr(mod, 'node_group', None)
+    if ng is None:
+        return deps
+    try:
+        if _SMOOTH_BY_ANGLE_HINT in ng.name.lower():
+            return deps      # Smooth by Angle 是纯局部修改器
+    except Exception:
+        pass
+    try:
+        items = list(ng.interface.items_tree)
+    except Exception:
+        return deps
+    for item in items:
+        try:
+            if getattr(item, 'item_type', None) != 'SOCKET':
+                continue
+            if getattr(item, 'in_out', '') != 'INPUT':
+                continue
+            if getattr(item, 'socket_type', '') not in {
+                    'NodeSocketObject', 'NodeSocketCollection'}:
+                continue
+        except Exception:
+            continue
+        ident = getattr(item, 'identifier', None)
+        if not ident:
+            continue
+        ref = _mod_input_value(mod, ident)
+        if ref is None:
+            continue
+        if isinstance(ref, bpy.types.Collection):
+            deps.append(f'{mod.name}(→ {ref.name})')
+        elif isinstance(ref, bpy.types.Object) and ref != ob:
+            deps.append(f'{mod.name}(→ {ref.name})')
+    return deps
+
+
+def _modifier_object_deps(ob):
+    """收集网格上所有修改器的外部对象 / 集合依赖（字符串列表）。"""
+    deps = []
+    try:
+        mods = list(ob.modifiers)
+    except Exception:
+        return deps
+    for m in mods:
+        try:
+            mtype = m.type
+        except Exception:
+            continue
+        if mtype in _BIND_MOD_TYPES:
+            # 绑定型：把已填的 target 名字带上（没有就只报修改器名）
+            label = m.name
+            for attr in ('target', 'object'):
+                try:
+                    ref = getattr(m, attr, None)
+                except Exception:
+                    ref = None
+                if isinstance(ref, bpy.types.Object):
+                    label = f'{m.name}(→ {ref.name})'
+                    break
+            deps.append(label)
+            continue
+        if mtype == 'NODES':
+            deps.extend(_nodes_mod_object_deps(m, ob))
+            continue
+        # 非 NODES：遍历 RNA，找出一切指向「别的对象」的指针属性。
+        # 覆盖 Armature.object / Mirror.mirror_object / Shrinkwrap.target /
+        # Boolean.object / Lattice.object / Curve.object / DataTransfer.object /
+        # Array.offset_object / SimpleDeform.origin / Cast.object / Hook.object /
+        # Warp.object_from / Warp.object_to ...
+        try:
+            props = list(m.bl_rna.properties)
+        except Exception:
+            continue
+        for prop in props:
+            ident = getattr(prop, 'identifier', '')
+            if not ident or ident == 'rna_type':
+                continue
+            try:
+                if prop.type != 'POINTER':
+                    continue
+            except Exception:
+                continue
+            try:
+                ref = getattr(m, ident, None)
+            except Exception:
+                continue
+            if isinstance(ref, bpy.types.Object) and ref != ob:
+                deps.append(f'{m.name}(→ {ref.name})')
+    return deps
+
+
+def mesh_snapshot_block_reason(ob):
+    """网格快照的只读前置校验：返回拦截原因，允许时返回 ''。
+
+    只针对 MESH —— 发型曲线 / 轮廓曲线的原有快照能力完全不变。
+
+    两条边界：
+      1) 父级只能是 None 或插件角色根 `HC_Root`（骨架 / 骨骼 / 普通空物体 /
+         别的网格都不支持：快照复制不了父级，应用时也无法安全还原局部变换）；
+      2) 修改器不得引用外部对象 / 集合（绑定型修改器一律视为外部依赖）。
+
+    **纯只读**：不写 ob / 不写 scene，可在 Panel.draw() 里安全调用。
+    """
+    if ob is None:
+        return ''
+    try:
+        if ob.type != 'MESH':
+            return ''
+    except Exception:
+        return ''
+
+    # ---- 父级
+    par = getattr(ob, 'parent', None)
+    if par is not None:
+        try:
+            allowed = HS.is_char_root(par)
+        except Exception:
+            allowed = False
+        if not allowed:
+            return f'暂不支持带外部父级的网格快照（父级：{par.name}）'
+
+    # ---- 修改器外部依赖（按出现顺序去重）
+    deps = []
+    for d in _modifier_object_deps(ob):
+        if d not in deps:
+            deps.append(d)
+    if deps:
+        return f'暂不支持含外部修改器依赖的网格：{"、".join(deps)}'
+    return ''
+
+
 def snap_uid_of(ob):
     """快照对象关联的源对象 uid。"""
     if ob is None:
@@ -469,6 +627,9 @@ def create_snapshot(ob, note=''):
         return None
     if is_snapshot(ob):
         return None          # 不给快照再拍快照
+    # 网格快照边界：外部父级 / 外部修改器依赖一律拒绝（曲线不受影响）
+    if ob.type == 'MESH' and mesh_snapshot_block_reason(ob):
+        return None
 
     old_uid = MK.curve_uid(ob)
     uid = MK.ensure_uid(ob)
@@ -1382,7 +1543,20 @@ def apply_snapshot(snap, target):
     _repoint_profile_refs(target, p_copy, orig_prof)
 
     # ---- 对象变换 + OBJECT 级材质槽
-    _copy_transform(snap, target)
+    #
+    # 防瞬移：只有在父级完全一致（对象 / parent_type / parent_bone）时才写回
+    # 快照的局部变换。用户若把对象从骨架改挂到空物体，局部坐标系已变，
+    # 照搬旧局部变换会让对象瞬移到别处。
+    try:
+        same_parent = (
+            getattr(snap, 'parent', None) == getattr(target, 'parent', None)
+            and getattr(snap, 'parent_type', '') == getattr(target, 'parent_type', '')
+            and getattr(snap, 'parent_bone', '') == getattr(target, 'parent_bone', '')
+        )
+    except Exception:
+        same_parent = False
+    if same_parent:
+        _copy_transform(snap, target)
     _restore_material_slots(snap, target)
 
     return True, '已应用'
@@ -1715,8 +1889,11 @@ class CH_OT_snap_create(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         ob = _resolve_panel_target(context)
-        return (ob is not None and ob.type in {'CURVE', 'MESH'}
-                and not is_snapshot(ob))
+        if ob is None or ob.type not in {'CURVE', 'MESH'} or is_snapshot(ob):
+            return False
+        if ob.type == 'MESH' and mesh_snapshot_block_reason(ob):
+            return False
+        return True
 
     def execute(self, context):
         ob = bpy.data.objects.get(self.name) if self.name else None
@@ -1725,6 +1902,11 @@ class CH_OT_snap_create(bpy.types.Operator):
         if ob is None:
             self.report({'WARNING'}, '没有选中的对象')
             return {'CANCELLED'}
+        if ob.type == 'MESH':
+            reason = mesh_snapshot_block_reason(ob)
+            if reason:
+                self.report({'WARNING'}, reason)
+                return {'CANCELLED'}
         snap = create_snapshot(ob, self.note)
         if snap is None:
             self.report({'WARNING'}, '创建快照失败')
@@ -2317,7 +2499,7 @@ class CH_PT_object_snaps(bpy.types.Panel):
     bl_label = '对象快照'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = '曲线头发'
+    bl_category = '角色工具'
     bl_order = 2
 
     def draw(self, context):
@@ -2335,6 +2517,12 @@ class CH_PT_object_snaps(bpy.types.Panel):
             _draw_snapshot_object(layout, ob)
             _draw_overview(context, layout)
             return
+        # 骨骼对象：快照复制不了骨架 / 骨骼绑定，直接给友好提示
+        if ob.type == 'ARMATURE':
+            box = layout.box()
+            box.label(text='骨骼对象暂不支持快照', icon='INFO')
+            _draw_overview(context, layout)
+            return
         # 只支持网格 / 曲线，摄像机和空物体不渲染创建 / 应用按钮
         if ob.type not in {'CURVE', 'MESH'}:
             box = layout.box()
@@ -2342,12 +2530,19 @@ class CH_PT_object_snaps(bpy.types.Panel):
             _draw_overview(context, layout)
             return
 
+        # 网格快照边界（纯只读）：外部父级 / 外部修改器依赖
+        block_reason = mesh_snapshot_block_reason(ob) if ob.type == 'MESH' else ''
+
         kind = HS.object_type(ob)
         kind_label = {'curve': '发型曲线', 'mesh': '网格',
                       'profile': '轮廓'}.get(kind, ob.type.lower())
         box = layout.box()
         # 顶部当前对象：单个 label 占满 100% 宽度，绝不两列平分
         box.label(text=f'当前：{ob.name}（{kind_label}）', icon='OBJECT_DATA')
+        if block_reason:
+            warn = box.row()
+            warn.alert = True
+            warn.label(text=block_reason, icon='ERROR')
 
         snaps = list_snapshots(ob)
         preview_snap = current_preview_of(ob)
@@ -2367,19 +2562,16 @@ class CH_PT_object_snaps(bpy.types.Panel):
                 _draw_selected_details(box, preview_snap)
 
         # ---- 操作栏：「所见即所选」
-        if preview_snap is None:
-            # 看「当前（最新）」：只提供拍快照
-            row = layout.row(align=True)
-            op = _op(row, 'curve_hair.snap_create', text='拍快照', icon='ADD')
-            if op is not None:
-                op.name = ob.name
-        else:
+        if preview_snap is not None:
             # 看某个快照：应用 / 备注 / 删除 + 仍可拍新快照
             _draw_selected_actions(layout, preview_snap)
-            row = layout.row(align=True)
-            op = _op(row, 'curve_hair.snap_create', text='拍快照', icon='ADD')
-            if op is not None:
-                op.name = ob.name
+        # 拍快照：被边界拦截时放进独立子容器真正禁用（按钮仍显示，原因在上方）
+        row = layout.row(align=True)
+        sub = row.row(align=True)
+        sub.enabled = not bool(block_reason)
+        op = _op(sub, 'curve_hair.snap_create', text='拍快照', icon='ADD')
+        if op is not None:
+            op.name = ob.name
 
         # ---- 底部全局总览
         _draw_overview(context, layout)

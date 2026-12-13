@@ -460,7 +460,7 @@ class CH_PT_reference(bpy.types.Panel):
     bl_label = '参考图'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = '曲线头发'
+    bl_category = '角色工具'
     bl_order = 1
 
     def draw(self, context):

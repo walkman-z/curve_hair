@@ -1,3 +1,33 @@
+## [0.70.0] - 2026-12-13
+
+### 架构升级：扩展为角色通用大纲与对象快照工具（「角色工具」/「角色集合」）
+
+- **侧边栏更名与默认角色集合树**（`hair_sets.py` / `hair_outliner.py` / `panel.py` / `reference.py` / `object_snapshots.py`）
+  - 4 个 N 面板侧边栏分类统一更名为「角色工具」，大纲面板更名为「角色集合」。
+  - 角色根集合更名为 `HC 角色`（带 `hc_root` 标记）；初始化自动创建角色根空物体 `HC_Root`（`hc_char_root=True`）及完整默认层级树：
+    `body`、`head`、`cloth`、`item`、`骨骼`、`hair`（`hc_role='hair'`，下辖 `hair_front` / `hair_side` / `hair_back` / `hair_detail` / `hair_inside`）。
+  - 取消旧单层限制，**支持任意多层集合嵌套**（`iter_group_tree()` / `ensure_group(name, parent=...)`）；删除中间层分组时，其子集合与对象自动上移一层到父集合，绝不删物体。
+  - 新增 `ARMATURE` 骨架类型纳管（`T_ARMATURE`），与独立网格一样在「只看网格 / 只看曲线」模式下保持可见，受组眼睛 / Solo / 全部隐藏 / 个体隐藏控制。
+
+- **统一根空物体父级（仿 `mmd_tools`）**（`hair_sets.py` / `hair_init.py` / `marks.py`）
+  - 新增 `attach_to_char_root()`：收纳、初始化样条、烘焙新网格与自动纳管时，仅对 `ob.parent is None` 的顶层物体设父级为 `HC_Root` 并保持世界变换（Keep Transform）；已有父级（如已绑定骨架/骨骼的网格）严格保护不篡改；`HC 轮廓` 绝不挂 `HC_Root`。
+
+- **五角星累加 Solo + 选中集合高亮 + 紧凑行尾菜单**（`hair_sets.py` / `hair_outliner.py`，参考 `rig_creator`）
+  - 五角星 Solo（`SOLO_ON` / `SOLO_OFF`）采用累加语义并融入 `desired_visible()` 单一真相：支持多组同时点亮独显、父组 Solo 显示全部子组、子组 Solo 穿透父组闭眼、取消全部 Solo 无损恢复原有眼睛状态；独显激活时顶部提供「全部取消」条。
+  - 分组行新增三态选中指示与一键选组/反选按钮（`CH_OT_group_select_objects`），即使分组折叠也能一眼看出活动对象与选区所在集合；组内选中对象行同步高亮。
+  - 改色 / 新建子集合 / 重命名 / 删除集合收进分组行尾「更多」弹出菜单（`popup.layout`），大幅减少行宽占用，多层缩进下窄 N 面板依旧清晰不挤压；过滤框升级为多层深树穿透搜索。
+
+- **头发工具作用域严格隔离**（`mesh_tools.py` / `marks.py` / `hair_init.py`）
+  - 细分 0/1/2/3、着色（平滑/平直/自动平滑）及批量烘焙仅作用于 `hair` 总组及其全部后代子集合（及根集合未分组头发），绝不误伤 `body` / `head` / `cloth` / `item` / `骨骼`。
+
+- **网格快照外部父级与修改器依赖前置拦截**（`object_snapshots.py` / `docs/object-snapshots.md`）
+  - 新增纯只读 `mesh_snapshot_block_reason(ob)`，网格快照仅允许「无父级或挂在 `HC_Root` 下」且「无任何外部对象/集合修改器依赖、无 `SURFACE_DEFORM`/`MESH_DEFORM`/`LAPLACIANDEFORM` 绑定型修改器」的自包含模型（局部修改器与 `Smooth by Angle` 及形态键 Shape Keys 完整支持）；超界时 API、算子与面板三层一致拦截并给出具体原因提示。
+  - `apply_snapshot()` 仅在父级完全一致时还原局部变换，防止父级变动后瞬移；`ARMATURE` 选中时友好提示暂不支持快照。
+
+### 测试
+- 新增 3 个专项回归套件，合计 384 条断言全部通过：`test_character_sets.py` (94)、`test_character_outliner_ui.py` (134)、`test_mesh_snapshot_guard.py` (156)。
+- 全量回归（全部自动化套件）与装机版 `smoke_test.py` / `test_hot_reload.py` 及全项目 Blender 5.2 图标枚举与 `Panel.draw()` 只读校验均 0 异常。
+
 ## [0.68.4] - 2026-12-13
 
 ### 修复
